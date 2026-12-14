@@ -9,7 +9,10 @@
     "typecheck": "tsc --noEmit",
     "test": "tsx --test services/__tests__/*.test.ts",
     "test:browser": "node scripts/test-browser.mjs",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "build:ipad": "tsc -p ipad && node scripts/build-ipad.mjs",
+    "preview:ipad": "node scripts/serve-ipad.mjs",
+    "test:ipad": "npm run build:ipad && node scripts/test-ipad.mjs"
   },
   "dependencies": {
     "compromise": "^14.15.0",
@@ -25,6 +28,7 @@
     "@types/react": "^18.3.33",
     "@types/react-dom": "^18.3.7",
     "@vitejs/plugin-react": "^5.0.0",
+    "acorn": "^8.19.2",
     "autoprefixer": "^10.7.1",
     "fake-indexeddb": "^6.2.9",
     "jszip": "3.10.1",

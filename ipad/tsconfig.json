@@ -1,0 +1,14 @@
+{
+  "compilerOptions": {
+    "target": "ES5",
+    "module": "none",
+    "moduleResolution": "node",
+    "lib": ["ES5", "DOM", "ES2015.Promise"],
+    "types": [],
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmitOnError": true,
+    "outFile": "../node_modules/.cache/worddrizzle-ipad.js"
+  },
+  "files": ["epub.ts", "reader.ts"]
+}

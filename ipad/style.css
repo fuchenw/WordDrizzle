@@ -1,0 +1,36 @@
+body { background: #f7f5ed; color: #193a35; font: 17px/1.6 -apple-system, "Helvetica Neue", sans-serif; margin: 0; }
+[hidden], p:empty { display: none !important; }
+main { max-width: 760px; margin: auto; padding: 0 5% 100px; }
+header, nav, .tools { padding: 14px 0; border-bottom: 1px solid #d2d9cf; line-height: 46px; }
+header strong, #term { font: bold 25px Georgia, serif; }
+header button, #close, #progress, #next { float: right; }
+h1 { margin: 40px 0 0; font-size: 32px; }
+p { margin: 12px 0 20px; }
+.hint, small { color: #546865; font-size: 15px; }
+#warning, #message { color: #a6431f; }
+button, select, .picker, textarea {
+  border: 1px solid #b8c8bf; font: inherit; background: #fffef9; border-radius: 9px;
+  color: #184d43; padding: 8px 14px; min-height: 46px; box-sizing: border-box;
+}
+button, select, .picker { cursor: pointer; }
+button:active, .primary, .picker { background: #126552; color: white; border-color: #126552; }
+button:disabled { opacity: .4; }
+#books button { display: block; width: 100%; padding: 22px; margin: 16px 0; text-align: left; font: bold 23px Georgia, serif; }
+#books small { display: block; margin-top: 10px; font: 15px -apple-system, sans-serif; }
+.picker { display: inline-block; position: relative; overflow: hidden; margin-top: 12px; }
+#file { position: absolute; top: 0; left: 0; width: 100%; height: 100%; opacity: 0; }
+#preferences label { display: block; padding: 8px 0; }
+input[type=checkbox] { height: 23px; width: 23px; vertical-align: middle; }
+textarea { display: block; width: 100%; margin: 12px 0; }
+#title { font: bold 20px Georgia, serif; margin-left: 10px; }
+#chapter { max-width: 63%; }
+article { font: 21px/2 Georgia, "Times New Roman", serif; color: #262f2b; word-wrap: break-word; }
+article span { cursor: pointer; border-radius: 3px; padding: 2px 0; }
+article em { font: normal .65em sans-serif; color: #57746b; margin-left: 2px; }
+.freq { background: #f7e7af; }
+.r1 { background: #a4c9de; } .r2 { background: #b8d8e9; } .r3 { background: #c9e4f3; }
+.r4 { background: #cee7d8; } .r5 { background: #e0eee3; }
+footer, aside { position: fixed; bottom: 0; left: 0; right: 0; background: #fffef9; padding: 12px 5%; border-top: 1px solid #c9d2cc; }
+aside { max-height: 60%; overflow: auto; box-shadow: 0 -4px 26px rgba(30, 58, 47, .12); }
+#ratings button { min-width: 46px; margin: 0 5px 6px 0; }
+@media (max-width: 520px) { header strong { font-size: 20px; } button, select { padding: 6px 9px; } }

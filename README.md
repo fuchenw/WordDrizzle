@@ -7,7 +7,43 @@
 | [main](https://github.com/fuchenw/WordDrizzle/tree/main) | 现代浏览器，完整的 EPUB 阅读、进度、注音和词书管理 |
 | [ipad-ios9](https://github.com/fuchenw/WordDrizzle/tree/ipad-ios9) | 面向 iOS 9.0 Safari 的轻量文字版，生成单文件 HTML |
 
-## 开始阅读
+## iOS 9.0 轻量版
+
+此分支保留现代版，并额外提供面向旧 iPad Safari 的单文件文字阅读器。使用 Node.js 22.12+ 或 24 在电脑上构建，不需要在 iPad 上安装 Node 或修改系统。
+
+```sh
+git clone --branch ipad-ios9 https://github.com/fuchenw/WordDrizzle.git
+cd WordDrizzle
+npm ci
+npm run build:ipad
+npm run preview:ipad -- --lan
+```
+
+在同一可信 Wi-Fi 下，用 iPad Safari 打开终端打印的电脑局域网地址，端口默认为 9090。预览服务只提供构建出的 HTML，按 Ctrl+C 停止。省略 `--lan` 时仅本机可访问。也可以把 `dist-ipad/index.html` 放到 iPad 已有的本地 HTTP 服务器，通过固定地址打开。文件预览器可能不执行脚本。
+
+### 带上自己的书
+
+默认构建包含两节原创短文，不带词典。若旧系统的文件选择器不能选择 EPUB，可以在电脑上将书打进同一个 HTML。以下命令会覆盖上次的构建文件。
+
+```sh
+npm run build:ipad -- "data/book.epub"
+npm run build:ipad -- --with-dictionary "data/book.epub"
+```
+
+第二条命令需要自备 `public/data/coca20000.json`，格式见下文。生成的文件含所选书籍及启用的词典，任何能访问预览地址的人都能取得这些内容。请仅在可信网络中使用，勿公开上传。旧设备内存有限，建议一次打包一本。
+
+### 阅读与备份
+
+- 点击单词查义并评级。设置中可改字号、词频门槛和行间释义。英文词形使用简单规则，不载入大型 StarDict。
+- 按 EPUB 阅读顺序逐节解析 XHTML，只显示文字。长章节按约 1,300 个字符分段，支持上下页和跳节。忽略插图、复杂版式及书内脚本，不支持 DRM 或桌面版 CFI 短语标注。
+- 进度以文件名和字节数识别，保存在当前站点的 localStorage。临时打开的书只在内存中，下次需重选文件。浏览器无法持久保存时会提示。轻量版与现代版不会自动同步。
+- 在“阅读设置 · 词书”复制 JSON 备份，或粘贴简单 YAML / JSON 后合并。合并会更新同名词条。文件换名、切换地址、清除站点数据可能导致进度不可见。
+
+### 兼容性验证
+
+构建时用 Acorn 以 ES5 语法检查完整脚本，包括 JSZip。测试需电脑已安装 Chrome，并运行 `npx playwright install webkit` 后执行 `npm run test:ipad`。测试使用现代 Chromium、WebKit 及触控模拟，禁用部分新 API，检查打开书籍、翻页、重载、词书和错误恢复。iOS 9.0 真机尚未验证。
+
+## 现代版开始阅读
 
 安装 Node.js 22.12+ 或 24，然后运行以下命令。
 

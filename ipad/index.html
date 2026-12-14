@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WordDrizzle · 随身阅读</title>
+  <style>/* STYLES */</style>
+</head>
+<body>
+  <main>
+    <header><strong>WordDrizzle</strong><button id="settings">阅读设置 · 词书</button></header>
+    <p id="warning" role="status"></p>
+    <p id="message" role="status">正在打开书架…</p>
+    <section id="shelf">
+      <h1>我的书架</h1>
+      <p>从上次读到的地方继续，点按单词标记熟悉度。装入词典后可查看释义。</p>
+      <div id="books"></div>
+      <label class="picker">临时打开 EPUB<input type="file" id="file"></label>
+      <p class="hint">本地选书只在本次打开时可用。再次选择同一文件可以恢复进度。</p>
+    </section>
+    <section id="preferences" hidden>
+      <h2>阅读设置</h2>
+      <label>正文字号 <select id="size"><option>18</option><option>21</option><option>24</option><option>28</option><option>32</option></select></label>
+      <label>高亮词频等级 <select id="level"><option value="0">2 千词以上</option><option value="1">5 千词以上</option><option value="2">9 千词以上</option><option value="3">1.5 万词以上</option><option value="4">关闭</option></select></label>
+      <label><input id="ruby" type="checkbox"> 显示行间释义</label>
+      <h2 id="word-count">个人词书</h2>
+      <p>长按复制下方 JSON，或粘贴桌面版导出的简易 YAML / JSON 后合并。相同词条以粘贴内容为准。</p>
+      <textarea id="wordbook" rows="6" spellcheck="false" aria-label="个人词书"></textarea>
+      <button id="merge">合并词书</button> <button id="done" class="primary">完成</button>
+    </section>
+    <section id="reader" hidden>
+      <nav><button id="back">书架</button> <span id="title"></span></nav>
+      <div class="tools"><select id="chapter" aria-label="章节"></select><span id="progress"></span></div>
+      <article id="content" lang="en"></article>
+      <footer><button id="prev">上一页</button> <button id="next" class="primary">下一页</button></footer>
+    </section>
+    <aside id="lookup" hidden>
+      <button id="close">关闭</button>
+      <strong id="term"></strong>
+      <p id="definition"></p>
+      <div id="ratings"></div>
+      <small>1–5 熟悉度　w 已掌握　i 忽略</small>
+    </aside>
+  </main>
+  <script id="data" type="application/json">DATA</script>
+  <script>/* RUNTIME */</script>
+</body>
+</html>

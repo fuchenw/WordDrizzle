@@ -1,0 +1,95 @@
+export interface Book {
+  id?: number;
+  hash: string;
+  title: string;
+  author?: string;
+  coverUrl?: string; // Data URL
+  data: ArrayBuffer; // Raw EPUB data
+  lastCfi: string; // Current reading position
+  addedDate: number;
+}
+
+export enum WordLevel {
+  Foundational = 0, // 0-2k
+  Intermediate = 1, // 2-5k
+  Advanced = 2,     // 5-9k
+  Expert = 3,       // 9-15k
+  Rare = 4          // 15k+
+}
+
+export type KnownWordStatus = '1' | '2' | '3' | '4' | '5' | 'w' | 'i';
+
+export type KnownWordsMap = Record<string, KnownWordStatus>;
+
+export interface HighlightPalette {
+  id: string;
+  label: string;
+  colors: string[];
+}
+
+export interface StarDictSource {
+  id: string;
+  label: string;
+  folder: string;
+  baseName: string;
+}
+
+export enum WordStatus {
+  Unknown = 'unknown',
+  Learning = 'learning',
+  Known = 'known',
+  Ignored = 'ignored'
+}
+
+export interface VocabWord {
+  id?: number;
+  word: string; // The lemma (root form)
+  level: WordLevel;
+  status: WordStatus;
+  translation?: string;
+  contextSentence?: string;
+  bookId?: number;
+  addedDate: number;
+}
+
+export interface UserSettings {
+  userLevel: WordLevel; // User ignores words below this level
+  showRuby: boolean;
+  showHighlights: boolean;
+  showKnownHighlights: boolean;
+  targetLang: string;
+  translationFontSize: number; // em scale for ruby text
+  translationColor: string; // hex or CSS color
+  highlightColors: string[]; // 5-level palette
+  knownHighlightColors: string[]; // palette for wordbook (1-5, w, i)
+  customHighlightPalettes: HighlightPalette[];
+  customKnownHighlightPalettes: HighlightPalette[];
+  shortcutShowRuby: string;
+  shortcutShowHighlights: string;
+  shortcutShowKnownHighlights: string;
+  knownWordsFileName: string;
+  knownWords: KnownWordsMap;
+  knownWordsUpdatedAt: number;
+  activeDictionaryId: string;
+}
+
+export interface UserSettingsRecord extends UserSettings {
+  id: string;
+}
+
+export interface Annotation {
+  id?: number;
+  bookId: number;
+  cfiRange: string;
+  text: string;
+  type: 'phrase';
+  status?: KnownWordStatus;
+  addedDate: number;
+}
+
+// Mock Dictionary Entry
+export interface DictEntry {
+  lemma: string;
+  level: WordLevel;
+  definition: string;
+}

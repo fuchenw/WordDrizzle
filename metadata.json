@@ -1,0 +1,5 @@
+{
+  "name": "WordDrizzle",
+  "description": "A local-first EPUB reader with vocabulary highlighting, inline translations and personal wordbooks.",
+  "requestFramePermissions": []
+}

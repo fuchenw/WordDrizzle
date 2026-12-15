@@ -65,7 +65,6 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     _grade.titleLabel.font = [UIFont boldSystemFontOfSize:16];
     _grade.tintColor = _word.textColor;
     _grade.backgroundColor = [UIColor colorWithRed:0.88 green:0.95 blue:0.92 alpha:1];
-    _grade.accessibilityIdentifier = @"wd.vocab.grade";
     UIStackView *heading = [[UIStackView alloc] initWithArrangedSubviews:@[_word, _grade]];
     heading.alignment = UIStackViewAlignmentCenter;
     heading.spacing = 12;
@@ -125,9 +124,13 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"导出 CSV";
+    self.tableView.accessibilityIdentifier = @"wd.vocab.csv.scope";
+    self.tableView.accessibilityLabel = @"选择生词导出范围";
     self.tableView.rowHeight = 56;
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
         target:self action:@selector(cancelExport)];
+    self.navigationItem.leftBarButtonItem.accessibilityIdentifier = @"wd.vocab.csv.cancel";
+    self.navigationItem.leftBarButtonItem.accessibilityLabel = @"取消导出";
 }
 - (void)cancelExport {
     self.choose = nil;
@@ -149,6 +152,9 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     cell.textLabel.text = key ? (self.catalog[key][@"title"] ?: @"原书不在书架") : @"导出全部生词";
     cell.detailTextLabel.text = key ?: @"包括未关联书籍的词条";
     cell.detailTextLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    cell.accessibilityIdentifier = key ? [NSString stringWithFormat:@"wd.vocab.csv.book.%ld", (long)path.row] : @"wd.vocab.csv.all";
+    cell.accessibilityLabel = key ? [NSString stringWithFormat:@"导出第 %ld 本书的生词，%@", (long)path.row, cell.textLabel.text]
+                                  : @"导出全部生词，包括未关联书籍的词条";
     return cell;
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)path {
@@ -188,7 +194,9 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"导出 CSV"
         style:UIBarButtonItemStylePlain target:self action:@selector(chooseCSVScope)];
     self.navigationItem.rightBarButtonItem.accessibilityIdentifier = @"wd.vocab.csv";
+    self.navigationItem.rightBarButtonItem.accessibilityLabel = @"导出生词本 CSV";
     self.tableView.accessibilityIdentifier = @"wd.vocab";
+    self.tableView.accessibilityLabel = @"生词本";
     self.tableView.estimatedRowHeight = 124;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     [self.tableView registerClass:[WDReviewCell class] forCellReuseIdentifier:@"review"];
@@ -471,10 +479,13 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     BOOL showBrief = !self.quiz.on || (self.showBrief.on && !expanded);
     NSString *title = self.catalog[bookID][@"title"];
     NSString *sentence = WDReviewText(row[@"context_sentence"]);
+    cell.accessibilityIdentifier = [NSString stringWithFormat:@"wd.vocab.row.%ld", (long)path.row];
     cell.word.text = key;
+    cell.word.accessibilityLabel = [@"词条：" stringByAppendingString:key];
     cell.book.text = title.length ? title : (bookID.length ? @"原书不在书架" : @"未关联书籍");
     cell.sentence.text = sentence.length ? sentence : @"暂无原句";
     cell.meaning.hidden = !showBrief;
+    cell.meaning.isAccessibilityElement = showBrief;
     cell.meaning.text = nil;
     if (showBrief) {
         NSString *brief = [[self dictionaryForBook:bookID] summaryForWord:key][@"brief_zh"];
@@ -482,12 +493,16 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     }
     cell.accessoryType = !self.quiz.on && bookID.length ? UITableViewCellAccessoryDisclosureIndicator : UITableViewCellAccessoryNone;
     cell.grade.hidden = self.quiz.on;
+    cell.grade.isAccessibilityElement = !self.quiz.on;
+    cell.grade.accessibilityIdentifier = [NSString stringWithFormat:@"wd.vocab.grade.%ld", (long)path.row];
+    cell.grade.accessibilityValue = self.quiz.on ? nil : row[@"rating"];
     [cell.grade setTitle:[@"评级 " stringByAppendingString:row[@"rating"]] forState:UIControlStateNormal];
     cell.grade.accessibilityLabel = [@"调整评级：" stringByAppendingString:key];
     cell.word.accessibilityHint = self.quiz.on ? (expanded ? @"点按收起答案" : @"点按揭晓答案") : @"点按返回原文";
     cell.answer.hidden = !expanded;
     cell.answer.accessibilityElementsHidden = !expanded;
     cell.definition.text = expanded ? self.definition : nil;
+    cell.definition.accessibilityValue = expanded ? self.definition : nil;
     cell.definition.contentOffset = CGPointZero;
     cell.ratings.selectedSegmentIndex = expanded ? (NSInteger)[WDReviewFilters() indexOfObject:row[@"rating"]] - 1 : UISegmentedControlNoSegment;
     cell.ratings.accessibilityLabel = [@"直接改评：" stringByAppendingString:key];

@@ -130,6 +130,9 @@ static NSString *WDDefinition(NSDictionary *entry) {
     cell.textLabel.text = [NSString stringWithFormat:@"%ld   %@", (long)indexPath.row + 1,
                             self.rows[indexPath.row][@"title"]];
     cell.accessoryType = (NSUInteger)indexPath.row == self.current ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    cell.accessibilityIdentifier = [NSString stringWithFormat:@"wd.chapter.row.%ld", (long)indexPath.row];
+    cell.accessibilityLabel = [NSString stringWithFormat:@"第 %ld 章，%@", (long)indexPath.row + 1, self.rows[indexPath.row][@"title"]];
+    cell.accessibilityValue = (NSUInteger)indexPath.row == self.current ? @"当前章节" : nil;
     return cell;
 }
 - (void)viewWillAppear:(BOOL)animated {
@@ -490,6 +493,8 @@ static NSString *WDDefinition(NSDictionary *entry) {
 - (void)buildToolbar {
     self.contentsButton = [[UIBarButtonItem alloc] initWithTitle:@"目录" style:UIBarButtonItemStylePlain
                                                           target:self action:@selector(showContents)];
+    self.contentsButton.accessibilityIdentifier = @"wd.reader.contents";
+    self.contentsButton.accessibilityLabel = @"打开章节目录";
     self.navigationItem.leftItemsSupplementBackButton = YES;
     self.navigationItem.leftBarButtonItem = self.contentsButton;
     self.appearanceButton = [[UIBarButtonItem alloc] initWithTitle:@"Aa" style:UIBarButtonItemStylePlain
@@ -550,6 +555,8 @@ static NSString *WDDefinition(NSDictionary *entry) {
         if (reader && index != reader.currentChapter && index < reader.chapters.count) [reader goToChapter:index];
     };
     list.modalPresentationStyle = UIModalPresentationPopover;
+    list.tableView.accessibilityIdentifier = @"wd.chapter.list";
+    list.tableView.accessibilityLabel = @"章节目录";
     list.preferredContentSize = CGSizeMake(380, 480);
     list.popoverPresentationController.barButtonItem = self.contentsButton;
     list.popoverPresentationController.delegate = self;
@@ -816,6 +823,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
     definition.textContainerInset = UIEdgeInsetsZero;
     definition.textContainer.lineFragmentPadding = 0;
     definition.accessibilityIdentifier = @"wd.lookup.detail";
+    definition.accessibilityLabel = @"词典释义";
     [card addSubview:definition];
 
     UILabel *rating = [[UILabel alloc] initWithFrame:CGRectZero];
@@ -1281,6 +1289,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.lookupWordCount = 0;
     self.lookupCard.hidden = YES;
     self.lookupDefinition.text = @"";
+    self.lookupDefinition.accessibilityValue = nil;
     self.lookupExcerpt.attributedText = nil;
     self.lookupExcerpt.accessibilityLabel = nil;
     self.lookupSentence = NSMakeRange(0, 0);
@@ -1367,6 +1376,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
         WDNeighbor(self.chapterLayout.text, self.lookupSentence, range, NO).length > 0;
     self.lookupDefinition.text = count > 1 && !entry ? @"词典未收录此短语。可参考上方原句，直接标记。"
                                                      : WDDefinition(entry);
+    self.lookupDefinition.accessibilityValue = self.lookupDefinition.text;
     [self.lookupDefinition setContentOffset:CGPointZero animated:NO];
     [self updateRatingLabel:[self.storage ratingForWord:key]];
     self.lookupCard.hidden = NO;

@@ -236,6 +236,52 @@ test('StarDict CLI imports byte ranges, merges normalized senses and optionally 
   }, true);
 });
 
+test('StarDict concise-bing keeps full definitions but shows short senses and prefers external > COCA > BNC', t => {
+  const path = sandbox(t);
+  const dog = '*[dɒg]   -K4\nn. 狗；丑女人；卑鄙的人；(俚)朋友\nvt. 跟踪；尾随\n\n[时态] dogged, dogging, dogs\n(中高 753/819)';
+  const convert = starDict(path, [
+    ['dog', dog],
+    ['river', '/ˈrɪvə/\r\n[复数] rivers\r\nn. 河，江; 河流\r\n(中高 664/876)'],
+    ['walk', '*[wɔːk]   -K4\n[时态] walked\nn.&v. 步行，走；散步\n(中高 458/0)']
+  ]);
+  const lookup = 'SELECT brief_zh, freq_rank FROM dictionary WHERE headword = ?';
+  convert();
+  withDb(path('dictionary.sqlite'), db => {
+    const query = db.prepare(lookup);
+    assert.deepEqual({ ...query.get('dog') }, { brief_zh: '狗', freq_rank: 819 });
+    assert.deepEqual({ ...query.get('river') }, { brief_zh: '河，江', freq_rank: 876 });
+    assert.deepEqual({ ...query.get('walk') }, { brief_zh: '步行，走', freq_rank: 458 });
+    assert.equal(db.prepare('SELECT detail_text FROM dictionary WHERE headword = ?').get('dog')?.detail_text, dog);
+  }, true);
+
+  writeFileSync(path('override.json'), JSON.stringify({ dog: 42 }));
+  convert('dictionary.sqlite', '--frequency', path('override.json'));
+  withDb(path('dictionary.sqlite'), db => {
+    const query = db.prepare(lookup);
+    assert.equal(query.get('dog')?.freq_rank, 42);
+    assert.equal(query.get('river')?.freq_rank, 876);
+    assert.equal(query.get('walk')?.freq_rank, 458);
+  }, true);
+});
+
+test('StarDict skips annotations, abbreviates long senses safely and falls back for English or phonetics only', t => {
+  const path = sandbox(t);
+  const capped = '灯'.repeat(15) + '𠮷';
+  starDict(path, [
+    ['beacon', 'signal\n(中高 0/0)\nn. 灯塔，指引船只安全航行的建筑物。'],
+    ['lamp', '*[læmp]\nn. ' + capped + '尾'],
+    ['pet', '/pet/\nn. a tame animal; a favourite'],
+    ['sound', '*[saʊnd]']
+  ])();
+  withDb(path('dictionary.sqlite'), db => {
+    const query = db.prepare('SELECT brief_zh, freq_rank FROM dictionary WHERE headword = ?');
+    assert.deepEqual({ ...query.get('beacon') }, { brief_zh: '灯塔', freq_rank: null });
+    assert.equal(query.get('lamp')?.brief_zh, capped);
+    assert.equal(query.get('pet')?.brief_zh, 'a tame animal');
+    assert.equal(query.get('sound')?.brief_zh, '*[saʊnd]');
+  }, true);
+});
+
 test('bad StarDict ranges, truncated records and invalid ranks cannot replace a good DB or cross database roles', t => {
   const path = sandbox(t);
   run(path, ['--sample']);

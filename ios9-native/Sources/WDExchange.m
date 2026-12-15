@@ -48,8 +48,9 @@ static BOOL WDTimestamp(NSString *value)
 
 static BOOL WDUnsignedInteger(NSNumber *number)
 {
+    // Reject JSON booleans without excluding numeric 0 and 1.
     if (![number isKindOfClass:[NSNumber class]] ||
-        number == @YES || number == @NO) return NO;
+        [number isMemberOfClass:[[NSNumber numberWithBool:YES] class]]) return NO;
     double n = number.doubleValue;
     return isfinite(n) && n >= 0 && n <= 9007199254740991.0 && trunc(n) == n &&
         [number isEqualToNumber:@((long long)n)];

@@ -33,4 +33,10 @@ article em.wd-gloss { font: normal .65em sans-serif; color: #57746b; margin-left
 footer, aside { position: fixed; bottom: 0; left: 0; right: 0; background: #fffef9; padding: 12px 5%; border-top: 1px solid #c9d2cc; }
 aside { max-height: 60%; overflow: auto; box-shadow: 0 -4px 26px rgba(30, 58, 47, .12); }
 #ratings button { min-width: 46px; margin: 0 5px 6px 0; }
+/* Created only in Bench; do not move the reader or intercept taps. */
+#wd-bench-panel {
+  position: fixed; top: 68px; right: 4px; z-index: 2; pointer-events: none;
+  background: rgba(25, 58, 53, .94); color: #fffef9; border-radius: 5px;
+  padding: 5px 8px; font: 11px/1.35 monospace; white-space: pre-line;
+}
 @media (max-width: 520px) { header strong { font-size: 20px; } button, select { padding: 6px 9px; } }

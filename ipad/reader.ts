@@ -10,7 +10,8 @@ namespace Ipad {
   const data = JSON.parse(byId('data').textContent!) as { books: PackedBook[]; words: Dictionary };
   byId('data').textContent = '';
   const owns = (obj: object, key: string) => Object.prototype.hasOwnProperty.call(obj, key);
-  const prefix = 'worddrizzle.ios9.';
+  const benchMode = document.body.getAttribute('data-wd-bench') === '1';
+  const prefix = benchMode ? 'worddrizzle.ios9.bench.' : 'worddrizzle.ios9.';
   const status = (message: string) => { byId('message').textContent = message; };
   const warn = () => { byId('warning').textContent = '无法使用本地存储。进度和词书可能只在本次阅读时有效。'; };
   const session: Record<string, string> = {};
@@ -35,14 +36,78 @@ namespace Ipad {
   let selected = '';
   let busy = false;
 
+  type MeasuredAction = 'lookup' | 'rating' | 'page' | 'chapter';
+  interface TapSample {
+    action: MeasuredAction;
+    touchend: number;
+    handlerStart: number;
+    handlerEnd: number;
+    nextRAF: number;
+  }
+  const bench = benchMode ? setupBench() : null;
+
+  function setupBench() {
+    const perf = window.performance;
+    let last = Date.now();
+    const time = perf && typeof perf.now === 'function'
+      ? () => perf.now() : () => { last = Math.max(last, Date.now()); return last; };
+    const panel = document.createElement('div');
+    panel.id = 'wd-bench-panel';
+    document.body.appendChild(panel);
+    const state = { time, panel, samples: [] as TapSample[], duplicateClicks: 0, cancelledGestures: 0 };
+    const snapshot = () => ({
+      samples: state.samples.map(sample => ({
+        action: sample.action, touchend: sample.touchend, handlerStart: sample.handlerStart,
+        handlerEnd: sample.handlerEnd, nextRAF: sample.nextRAF,
+      })),
+      duplicateClicks: state.duplicateClicks,
+      cancelledGestures: state.cancelledGestures,
+    });
+    Object.defineProperty(window, '__WD_METRICS__', { value: Object.freeze({ snapshot }) });
+    paintBench(state);
+    return state;
+  }
+
+  function paintBench(state: { panel: HTMLElement; samples: TapSample[]; duplicateClicks: number; cancelledGestures: number }) {
+    const samples = state.samples;
+    const latest = samples.length ? samples[samples.length - 1] : null;
+    const title = '触控诊断 · 样本 ' + samples.length;
+    const label = { lookup: '点词', rating: '评级', page: '同章', chapter: '跨章' };
+    const ms = (value: number) => value.toFixed(1) + 'ms';
+    state.panel.textContent = title + (latest
+      ? '\n' + label[latest.action] + ' · 抬手 → 下一帧 ' + ms(latest.nextRAF - latest.touchend) +
+        '\n等待 ' + ms(latest.handlerStart - latest.touchend) + ' · 处理 ' + ms(latest.handlerEnd - latest.handlerStart)
+      : '\n请轻点正文、评级或翻页') +
+      '\n拦截点击 ' + state.duplicateClicks + ' · 取消手势 ' + state.cancelledGestures;
+  }
+
+  function beginSample(action: MeasuredAction, touchend?: number): TapSample | undefined {
+    if (!bench || touchend === undefined) return;
+    const handlerStart = bench.time();
+    return { action, touchend, handlerStart, handlerEnd: handlerStart, nextRAF: handlerStart };
+  }
+
+  function finishSample(sample?: TapSample) {
+    const state = bench;
+    if (!sample || !state) return;
+    sample.handlerEnd = state.time();
+    // Ignore event/rAF-provided timestamps, which can use different origins on old WebKit.
+    window.requestAnimationFrame(() => {
+      sample.nextRAF = state.time();
+      state.samples.push(sample);
+      if (state.samples.length > 256) state.samples.shift();
+      paintBench(state);
+    });
+  }
+
   // One delegated tracker for the entire reader, including taps on a word's gloss.
   // Tracking across controls matters: a second finger can land outside the first one.
-  interface TapNode extends HTMLElement { wdTap?: (node: HTMLElement) => void }
+  interface TapNode extends HTMLElement { wdTap?: (node: HTMLElement, touchend?: number) => void }
   interface Tap { node: TapNode; id: number; x: number; y: number; at: number; cancelled: boolean }
   let tracking: Tap | null = null;
   let mouseDown: EventTarget | null = null;
   const recent: Tap[] = [];
-  function bindFastTap(node: TapNode, handler: (node: HTMLElement) => void) {
+  function bindFastTap(node: TapNode, handler: (node: HTMLElement, touchend?: number) => void) {
     node.wdTap = handler;
   }
   function nativeControl(target: EventTarget | null) {
@@ -67,12 +132,16 @@ namespace Ipad {
   }
   // Keep one short-lived click guard per gesture, including cancelled gestures.
   // Otherwise a late click can resurrect a long press or hit a newly exposed control.
-  function finishTap(now: number) {
+  function finishTap(now: number, cancelled: boolean) {
     if (!tracking) return;
     expireTaps(now);
     tracking.at = now;
     recent.push(tracking);
     tracking = null;
+    if (bench && cancelled) {
+      bench.cancelledGestures++;
+      paintBench(bench);
+    }
   }
   document.addEventListener('touchstart', event => {
     mouseDown = null;
@@ -93,10 +162,11 @@ namespace Ipad {
       tracking.cancelled = true;
     }
   }, true);
-  document.addEventListener('touchcancel', () => finishTap(Date.now()), true);
+  document.addEventListener('touchcancel', () => finishTap(Date.now(), true), true);
   document.addEventListener('touchend', event => {
     const tap = tracking;
     if (!tap) return;
+    const touchend = bench ? bench.time() : undefined;
     if (event.touches.length) {
       tap.cancelled = true;
       return;
@@ -105,10 +175,10 @@ namespace Ipad {
     const now = Date.now();
     const valid = !tap.cancelled && now - tap.at < 500 && event.changedTouches.length === 1 &&
       end.identifier === tap.id && near(tap, end) && tapNode(event.target) === tap.node;
-    finishTap(now);
+    finishTap(now, !valid);
     if (!valid) return;
     if (event.cancelable) event.preventDefault();
-    tap.node.wdTap!(tap.node);
+    tap.node.wdTap!(tap.node, touchend);
   }, true);
 
   // Optional positive mouse signal on hybrid devices. Legacy WebKit needs
@@ -129,6 +199,10 @@ namespace Ipad {
         if (recent[i].node === node || near(recent[i], event)) {
           if (event.cancelable) event.preventDefault();
           event.stopImmediatePropagation();
+          if (bench) {
+            bench.duplicateClicks++;
+            paintBench(bench);
+          }
           return;
         }
       }
@@ -174,10 +248,13 @@ namespace Ipad {
     gloss.hidden = !text;
     if (gloss.textContent !== text) gloss.textContent = text;
   }
-  function openWord(span: HTMLElement) {
+  function openWord(span: HTMLElement, touchend?: number) {
+    const sample = beginSample('lookup', touchend);
     showDefinition(span.getAttribute('data-word')!);
+    finishSample(sample);
   }
-  function rateWord(rating: string) {
+  function rateWord(rating: string, touchend?: number) {
+    const sample = beginSample('rating', touchend);
     const top = window.pageYOffset;
     words[selected] = rating;
     save('words', words);
@@ -195,6 +272,7 @@ namespace Ipad {
       }
       window.scrollTo(window.pageXOffset, top);
     }
+    finishSample(sample);
   }
 
   function renderPage() {
@@ -229,8 +307,9 @@ namespace Ipad {
     save(key, position);
   }
 
-  async function navigate(chapter: number, page: number) {
+  async function navigate(chapter: number, page: number, touchend?: number) {
     if (!book || busy || chapter < 0 || chapter >= book.chapters.length) return;
+    const sample = beginSample(chapter === position.chapter ? 'page' : 'chapter', touchend);
     busy = true;
     status('正在读取…');
     try {
@@ -238,6 +317,8 @@ namespace Ipad {
       position = { chapter, page: page < 0 ? pages.length - 1 : Math.min(page, pages.length - 1) };
       display('reader');
       renderPage();
+      // A chapter sample includes async load/decompression and DOM rendering.
+      finishSample(sample);
     } catch (error) {
       chapterMenu.selectedIndex = position.chapter;
       display('reader');
@@ -300,16 +381,16 @@ namespace Ipad {
     reader.readAsArrayBuffer(file);
   };
   byId('back').onclick = shelf;
-  function nextPage() {
-    if (position.page + 1 < pages.length) navigate(position.chapter, position.page + 1);
-    else navigate(position.chapter + 1, 0);
+  function nextPage(touchend?: number) {
+    if (position.page + 1 < pages.length) navigate(position.chapter, position.page + 1, touchend);
+    else navigate(position.chapter + 1, 0, touchend);
   }
-  function previousPage() {
-    if (position.page) navigate(position.chapter, position.page - 1);
-    else navigate(position.chapter - 1, -1);
+  function previousPage(touchend?: number) {
+    if (position.page) navigate(position.chapter, position.page - 1, touchend);
+    else navigate(position.chapter - 1, -1, touchend);
   }
-  bindFastTap(byId('next'), nextPage);
-  bindFastTap(byId('prev'), previousPage);
+  bindFastTap(byId('next'), (_, touchend) => nextPage(touchend));
+  bindFastTap(byId('prev'), (_, touchend) => previousPage(touchend));
   document.addEventListener('keydown', event => {
     if (byId('reader').hidden || !byId('lookup').hidden || busy || event.defaultPrevented ||
         event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
@@ -325,7 +406,7 @@ namespace Ipad {
   '12345wi'.split('').forEach(rating => {
     const button = document.createElement('button');
     button.textContent = rating;
-    bindFastTap(button, () => rateWord(rating));
+    bindFastTap(button, (_, touchend) => rateWord(rating, touchend));
     byId('ratings').appendChild(button);
   });
 

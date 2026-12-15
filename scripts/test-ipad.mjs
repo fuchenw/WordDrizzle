@@ -14,7 +14,10 @@ await once(server, 'listening');
 const url = 'http://127.0.0.1:' + server.address().port + '/';
 try {
   for (const engine of [chromium, webkit]) {
-    const browser = await engine.launch(engine === chromium ? { channel: 'chrome' } : {});
+    const chromiumOptions = process.env.BROWSER_CHANNEL === 'bundled'
+      ? {}
+      : { channel: process.env.BROWSER_CHANNEL || 'chrome' };
+    const browser = await engine.launch(engine === chromium ? chromiumOptions : {});
     try {
       const page = await browser.newPage({ viewport: { width: 768, height: 1024 }, hasTouch: true });
       page.setDefaultTimeout(15000);

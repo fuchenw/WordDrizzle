@@ -1,0 +1,108 @@
+# GPT Dot (`@狗蛋`) 跨轮任务队列与自动化契约 (`v1.1`)
+
+> 本文件用于支撑 **WordDrizzle · iOS 9 轻量触控优化与零 WSL 原生样机演进（M1 → M6）** 的单 PR 连续无人值守自动接力。
+> 完整背景与技术规格见 [docs/WordDrizzle-Execution-Plan.md](../WordDrizzle-Execution-Plan.md)。
+
+---
+
+## 0. 全局战略、预算与双闸门
+
+### 0.1 战略聚焦
+- 本阶段严格围绕 **iOS 9 轻量版触控与局部刷新优化（M1~M2）** 与 **零 WSL 跨端 SQLite 协议 / 原生 iOS 9 样机与云端 Theos CI（M3~M5）** 推进，**严禁擅自扩充需求**。
+- 全部自动化验收由 GitHub 托管 `ubuntu-latest` Runner 执行（公开仓库免费额度），**不依赖本地 Codex、不依赖 Windows WSL、不要求人工介入真机**。
+
+### 0.2 双闸门硬锁定区
+1. **`[GATE_GEMINI]`（主策划中继关口，仅主策划 Gemini / 人类主人可解锁）**：
+   - 位于 M2 之后的 **`G1`**：当 M1~M2 全部落地并通过云端无头测试后，停止推进 M3，等待主策划 Gemini 在本地留言板核查 A1–A7 基准报告、ES5/iOS 9 静态扫描结果与非破坏性约束后放行。
+2. **`[BLOCKED_BY_OWNER]`（终局硬锁，仅人类主人可解锁）**：
+   - **`M6`（iPad Air 2 真机实测对照、`.deb` 安装验证与大词典路线最终决策）全部处于 `[BLOCKED_BY_OWNER]` 状态**。队列完成 M5 或触及硬锁后必须立即停工交卷，云端 Agent 与主策划 Gemini 均严禁擅自解锁或宣称真机实测结果。
+
+### 0.3 本地 Codex 四重预算与救援策略（已禁用，纯云端推进）
+> 本项目采用纯云端推进 + 主策划 Gemini 异常兜底；本地 Codex 预算显式锁死为 `0`。
+
+```yaml
+track_mode: cloud_only            # 纯云端 GPT Dot 推进 + 主策划 Gemini 双时机介入
+codex_budget:
+  max_local_calls: 0              # 禁用高单价本地 Codex
+  max_local_tokens: 0             # 累计 Token 上限为 0
+  max_step_minutes: 0
+  max_same_step_retries: 3        # 单棒云端失败最多自愈重试（第2次触发 Gemini 诊断）
+rescue_policy: gemini_first       # 第2次连续失败由 CI 挂起请求主策划 Gemini 诊断并交接放行
+allow_runner_push_feat: false     # 禁止 Runner 主动向功能分支推代码
+```
+
+---
+
+## 1. 单 PR 连续自动接力与安全刹车铁律
+
+1. **单 PR 连续滚动推进**：
+   - 基于 `origin/ipad-ios9` 维护唯一工作分支 `feat/worddrizzle-ios9-marathon`（或当前唯一推进分支）及唯一一个指向 `ipad-ios9` 的 Draft PR。
+   - 按 `M1 → M2 → G1 → M3 → M4 → M5 → M6` 顺序严格推进，**不要做完一棒就停工等人类传话**。
+   - **每完成 1 棒**：
+     1) 将本表对应行状态更新为 `[DONE]`（附上短 SHA 与实测摘要）；
+     2) 跑通云端前置校验与离线回归：
+        `node scripts/smoke-guard.mjs && npm run typecheck && npm test && npm run build && npm run build:ipad && BROWSER_CHANNEL=bundled npm run test:ipad`；
+     3) 推送分支到约定功能分支，在 PR 评论区发 **蓝色交付卡片** 并在末尾单独起一行 `/smoke` 触发 `.github/workflows/nightly_smoke.yml`，随后挂起等待唤醒。
+   - **收到 `@狗蛋 实机验收通过` 时**：立即读取本表——若下一棒为 `[CLOUD]` 且为 `[TODO]`，**不问人类直接启动下一棒**。
+   - **收到 `GATE_GEMINI_PENDING` 或 `GEMINI_RESCUE_NEEDED` 时**：立即暂停本棒后续推进，等待主策划 Gemini 在本地留言板复核/诊断后通过 PR 评论 `@狗蛋 交接放行` 唤醒继续。
+   - **收到 `@狗蛋 实机验收失败` 时**：读取 Workflow 日志与失败阶段最后 80 行错误，修复问题并重跑本地云端全部命令后，推新 commit 并用蓝色交付卡片重发 `/smoke`。
+
+2. **仅在这 4 种情况停工并发黄色卡片（全文严禁出现 `/smoke`）**：
+   - `M1 ~ M5` **全部成为 `[DONE]`**，触及 `M6 [BLOCKED_BY_OWNER]`；
+   - 遇到 `[GATE_GEMINI]` 等待放行或 `GEMINI_RESCUE_NEEDED` 等待主策划诊断（此时暂停等 `@狗蛋 交接放行`）；
+   - 同一棒因同一根本原因连续失败达到 3 次；
+   - 触及隐私红线、架构冲突或不可恢复阻塞，必须由人类主人裁决。
+
+3. **工程红线与防阻塞铁律**：
+   - **严禁推送 `main` / `dev` / `ipad-ios9` 基线分支，严禁 `git push --force`**。
+   - **严禁覆盖或修改 `dist-ipad/WordDrizzle.html`**（基线 1,616,301 字节）；任何新增产物必须使用独立文件名，测试数据必须使用合成示例书与迷你词表。
+   - **严禁把任何 `.epub`、大词典、`data/`、`public/`、`*.deb`、`*.sdk/` 或私人学习记录纳入 Git 暂存区或提交**（所有 SQLite 测试产物严禁提交，唯一例外仅限 `ios9-native/Resources/sample_content.sqlite`）。
+   - **严禁使用现代浏览器/Node 不兼容 API 破坏 iOS 9 目标**：
+     - `ipad/*.ts` 必须严格编译为 ES5，禁止在 `ipad/` 中使用 `NodeList.prototype.forEach`、`Object.entries`、`Object.values`、`Array.prototype.includes`、`URLSearchParams`、`replaceChildren` 等 iOS 10+ 接口（遍历统一使用经典 `for (var i = 0; i < list.length; i++)`）。
+     - M3 预处理与测试优先使用 Node 24 原生内置的 `node:sqlite`（`DatabaseSync`），**严禁引入需要本地 C++/node-gyp 编译的第三方 SQLite 依赖**。
+     - M4 原生 `ios9-native/` 必须使用纯 Objective-C + UIKit + TextKit + `libsqlite3`，严禁裸用 `safeAreaLayoutGuide`、`safeAreaInsets`、`UIImpactFeedbackGenerator`、`UIGraphicsImageRenderer` 等 iOS 10+ API，严禁硬编码任何本机用户路径或提交 Apple SDK。
+   - **严禁修改或提交 `docs/TODO.md`**（仅本地参考），严禁读取或遍历未追踪的私人数据目录（`data/`、`public/`）。
+   - **真实性红线**：未在真实 iPad Air 2 上实测前，任何提交消息、文档与 PR 评论严禁宣称“真机实测提速”或“真机启动成功”，必须如实标注为“云端/无头浏览器/静态校验结果”。
+
+---
+
+## 2. PR 评论视觉区分规范
+
+1. **正常交付 / 触发云端验收（蓝色高亮卡片，末尾单独一行 `/smoke`）**：
+   ```markdown
+   > [!NOTE]
+   > ### 🤖 [GPT Dot · @狗蛋] M<编号> <一句话标题>
+   > **分支**：`feat/worddrizzle-ios9-marathon`（`<短SHA>`）｜ **动作**：已完成 M<编号>，发起云端验收并准备自动接力下一棒
+
+   - **改动要点**：...
+   - **云端自测**：...（如实注明仅覆盖云端无头/静态检查，实机体验留待 M6）
+
+   /smoke
+   ```
+
+2. **全队列收尾 / 连续失败达上限 / 红线阻塞停工（黄色高亮卡片，全文严禁出现 `/smoke`）**：
+   ```markdown
+   > [!WARNING]
+   > ### 🛑 [GPT Dot · @狗蛋] 已停工，等待人工确认
+   > **分支**：`feat/worddrizzle-ios9-marathon`（`<短SHA>`）｜ **原因**：<触及 M6 人工闸门 / 连续失败达上限 / 红线阻塞>
+
+   - **已落地里程碑**：...
+   - **需要人工确认/阻塞点**：...
+   ```
+
+---
+
+## 3. 连续任务看板（M1 → M6）
+
+| 棒次 | 执行域 | 类别 | 目标与核心体验升级 | 状态 | 文件白名单、模块落点与验收要求 |
+|---|---|---|---|---|---|
+| **M1** | `[CLOUD]` | 轻触控与局部刷新 | **实现 `ipad/reader.ts` 轻点状态机、防 Ghost Click 与局部 DOM 刷新，并落齐 A1–A6 自动化测试** | `[TODO]` | 白名单：`ipad/reader.ts`、`ipad/style.css`、`scripts/test-ipad.mjs`；实现 `bindFastTap`（单指追踪、`10px` 位移取消、`touchcancel`、`<500ms` 轻点、非表单按需 `preventDefault()`、`450ms` Ghost Click 防重、鼠标/键盘无回归）；词元挂载 `data-word` 与固定 `<em class="wd-gloss">` 仅在评级时局部更新；`scripts/test-ipad.mjs` 完整覆盖矩阵 A1–A6（含 ES5 解析与 iOS 10+ API 静态守卫）；`BROWSER_CHANNEL=bundled npm run test:ipad` 全绿 |
+| **M2** | `[CLOUD]` | 独立构建与基准 | **输出独立 `WordDrizzle-TouchOpt.html` 与带计时采集的 `-Bench.html`，落地 A7 无头基准** | `[TODO]` | 白名单：`ipad/reader.ts`、`ipad/index.html`、`ipad/style.css`、`scripts/build-ipad.mjs`、`scripts/bench-ipad.mjs`、`scripts/test-ipad.mjs`、`package.json`；严禁覆写 `dist-ipad/WordDrizzle.html`；保留 `dist-ipad/index.html` 兼容现有脚本，新增生成 `dist-ipad/WordDrizzle-TouchOpt.html` 与 `dist-ipad/WordDrizzle-TouchOpt-Bench.html`（使用独立 `localStorage` 前缀 `worddrizzle.ios9.bench.`、内置示例书、面板与只读 `window.__WD_METRICS__`）；新增 `scripts/bench-ipad.mjs` 在无头 WebKit 跑 30 次点词 + 30 次评级 + 10 次同章/跨章翻页，产出 `dist-ipad/bench-report.json` 与 `dist-ipad/bench-report.md` |
+| **G1** | `[GATE_GEMINI]` | **中继关口** | **主策划抽检轨道 A（M1~M2）触控改造、A1–A7 基准报告与非破坏性约束** | `[TODO]` | 核查 A1–A7 自动验证报告、`ipad/reader.ts` ES5 兼容性与 `WordDrizzle.html` 未受影响；由主策划 Gemini 写留言板裁决并发表 `@狗蛋 交接放行` 后解锁 M3 |
+| **M3** | `[CLOUD]` | 跨端数据契约 | **基于 Node 24 原生 `node:sqlite` 建立双库 Schema、EPUB 预处理工具与 JSON v1 同步单测** | `[TODO]` | 白名单：`scripts/prepare-native-db.mjs`、`services/nativeSync.ts`、`services/__tests__/nativeSync.test.ts`、`docs/specs/cross-platform-schema-v1.md`、`package.json`；使用 Node 24 内置 `node:sqlite`（禁原生 C++ 插件）；`content.sqlite` 含 `meta`/`chapters`/`paragraphs`/`dictionary`（稳定内容 SHA-256 `book_id`）；`user_state.sqlite` 含 `vocab`/`reading_progress`（锚点 `(book_id, chapter_index, char_offset)`）；JSON v1 导入导出含冲突日志与备份快照；在 `package.json` 注册 `test:sqlite` 并全绿 |
+| **M4** | `[CLOUD]` | 原生 iOS 9 MVP | **落地 `ios9-native/` Objective-C/UIKit/TextKit/libsqlite3 极简阅读器与合成样本库** | `[TODO]` | 白名单：`ios9-native/**`；含 `Makefile`、`control`（`Architecture: iphoneos-arm`，描述写明“源码公开，拟采用非商业许可”）、`Resources/Info.plist`（`MinimumOSVersion`=`9.0`）、`Resources/sample_content.sqlite`（由 M3 脚本基于合成示例书与迷你词表生成，不含隐私数据）、`Sources/`（`main.m`、`AppDelegate`、`WDStorage`、`WDTextLayout`、`WDReaderViewController`、`WDBenchLogger`）；零第三方依赖、零 iOS 10+ 裸调用、通过 `node scripts/smoke-guard.mjs` |
+| **M5** | `[CLOUD]` | 零 WSL 云端构建 | **上线 `.github/workflows/ios9-native.yml`（Ubuntu + Theos）与 `.deb`/Mach-O/iOS 9.0 二进制审计脚本** | `[TODO]` | 白名单：`.github/workflows/ios9-native.yml`、`scripts/audit-ios9-deb.mjs`、`scripts/smoke-guard.mjs`；实现 Ubuntu + Theos `arm64` / `-miphoneos-version-min=9.0` / `ldid` 伪签构建流水线；严格遵循合规规则：通过受控私有 Secret 注入 SDK，未配置 SDK 时优雅降级为源码/Plist/Control/Sample DB 静态审计并绿色通过；`audit-ios9-deb.mjs` 完整校验 `dpkg-deb` 结构、`Info.plist`、Mach-O `LC_VERSION_MIN_IPHONEOS` 9.0、iOS 9 符号黑名单与 SHA-256 审计报告输出 |
+| **M6** | `[BLOCKED_BY_OWNER]` | **人工真机终局闸门** | **iPad Air 2 实机对比测试（TouchOpt vs 原版）、`.deb` 安装恢复验证与路线定版** | `[BLOCKED_BY_OWNER]` | **严禁自动化解锁！** 等待人类主人拿真机执行 `WordDrizzle-TouchOpt-Bench.html` 10 次对照采样与 `com.fuchenw.worddrizzle_*.deb` 安装卸载测试 |
+
+> 执行域约定：`[CLOUD]` 云端主力 | `[GATE_GEMINI]` 主策划抽检关口 | `[BLOCKED_BY_OWNER]` 终局人工硬锁
+> 状态约定：`[TODO]` 待执行 | `[IN_PROGRESS]` 进行中 | `[DONE]` 云端验收通过 | `[BLOCKED_BY_OWNER]` 必须人工解锁

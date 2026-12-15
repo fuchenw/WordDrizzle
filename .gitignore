@@ -51,6 +51,8 @@ dist-ssr
 *.sqlite*
 *.yaml
 *.yml
+!.github/workflows/*.yml
+!.github/workflows/*.yaml
 *.jsonl
 *.json
 !package.json
@@ -63,3 +65,16 @@ dist-ssr
 /AGENTS.md
 /*.md
 !/README.md
+
+# Marathon local board & logs (never commit)
+/runtime/
+
+# Native iOS 9 build artifacts & SDKs
+ios9-native/.theos/
+ios9-native/packages/
+ios9-native/obj/
+*.deb
+*.ipa
+*.sdk/
+sdks/
+!ios9-native/Resources/sample_content.sqlite

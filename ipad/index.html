@@ -21,18 +21,37 @@
     <section id="preferences" hidden>
       <h2>阅读设置</h2>
       <label>正文字号 <select id="size"><option>18</option><option>21</option><option>24</option><option>28</option><option>32</option></select></label>
+      <label>单页长度
+        <select id="page-limit">
+          <option value="1300">轻量分页 · 1300 字</option>
+          <option value="3000">加长页 · 3000 字</option>
+          <option value="12000">整章滚读 · 最多 12000 字</option>
+        </select>
+      </label>
       <label>高亮词频等级 <select id="level"><option value="0">2 千词以上</option><option value="1">5 千词以上</option><option value="2">9 千词以上</option><option value="3">1.5 万词以上</option><option value="4">关闭</option></select></label>
-      <label><input id="ruby" type="checkbox"> 显示行间释义</label>
+      <label><input id="ruby" type="checkbox"> 显示词下译文</label>
+      <label><input id="pref-freq" type="checkbox"> 显示词频高亮</label>
+      <label><input id="pref-known" type="checkbox"> 显示词书标记</label>
       <h2 id="word-count">个人词书</h2>
       <p>长按复制下方 JSON，或粘贴桌面版导出的简易 YAML / JSON 后合并。相同词条以粘贴内容为准。</p>
       <textarea id="wordbook" rows="6" spellcheck="false" aria-label="个人词书"></textarea>
       <button id="merge">合并词书</button> <button id="done" class="primary">完成</button>
     </section>
     <section id="reader" hidden>
-      <nav><button id="back">书架</button> <span id="title"></span></nav>
-      <div class="tools"><select id="chapter" aria-label="章节"></select><span id="progress"></span></div>
+      <nav class="tools" aria-label="阅读工具">
+        <button id="back">书架</button>
+        <select id="chapter" aria-label="章节"></select>
+        <button id="toggle-ruby" class="wd-toggle" aria-pressed="true" aria-label="词下译文" title="词下译文 (A)">译</button>
+        <button id="toggle-freq" class="wd-toggle" aria-pressed="true" aria-label="词频高亮" title="词频高亮 (S)">频</button>
+        <button id="toggle-known" class="wd-toggle" aria-pressed="true" aria-label="词书标记" title="词书标记 (D)">词</button>
+        <button id="reader-settings">设置</button>
+      </nav>
       <article id="content" lang="en"></article>
-      <footer><button id="prev">上一页</button> <button id="next" class="primary">下一页</button></footer>
+      <footer>
+        <button id="prev">上一页</button>
+        <span class="wd-position"><span id="title"></span><span id="progress"></span></span>
+        <button id="next" class="primary">下一页</button>
+      </footer>
     </section>
     <aside id="lookup" hidden>
       <button id="close">关闭</button>

@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
-import { lstatSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import {
+  closeSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync,
+} from 'node:fs';
 import { basename, dirname, extname, join, posix, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Readable } from 'node:stream';
@@ -14,8 +16,11 @@ const ROOT = realpathSync(fileURLToPath(new URL('..', import.meta.url)));
 const VERSION = 1;
 const CONTENT_ID = 0x57444354; // WDCT
 const STATE_ID = 0x57445354; // WDST
+const DICTIONARY_ID = 0x57444449; // WDDI
 const MAX_ARCHIVE = 128 * 1024 * 1024;
 const MAX_XML = 16 * 1024 * 1024;
+const MAX_DICTIONARY = 2 ** 32;
+const MAX_DEFINITION = 8 * 1024 * 1024;
 const PRIVATE_DIRS = new Set(['local_private', 'runtime', 'data', 'public']);
 const BLOCK = /^(p|div|li|h[1-6]|br|blockquote|tr|section|pre|article|aside|dt|dd|figcaption|hr)$/;
 const SKIP = /^(script|style|rt|rp|svg|iframe|object|noscript|audio|video|template)$/;
@@ -123,17 +128,18 @@ function verifyExistingState(file) {
   try { return inspectState(db); } finally { db.close(); }
 }
 
-function verifyExistingContent(file) {
-  if (!file.stats) return;
+function verifyReplaceable(file, expectedId = CONTENT_ID) {
+  const kind = expectedId === CONTENT_ID ? 'content' : 'dictionary';
   if (['-journal', '-wal', '-shm'].some(suffix => lstatSync(file.path + suffix, { throwIfNoEntry: false }))) {
-    throw new Error('Close the existing content database before replacing it');
+    throw new Error('Close the existing ' + kind + ' database before replacing it');
   }
+  if (!file.stats) return;
   const db = new DatabaseSync(file.path, { readOnly: true });
   try {
     const { application_id } = db.prepare('PRAGMA application_id').get();
     const { user_version } = db.prepare('PRAGMA user_version').get();
-    if (application_id !== CONTENT_ID || user_version !== VERSION) {
-      throw new Error('Refusing to replace an unrecognized content database');
+    if (application_id !== expectedId || user_version !== VERSION) {
+      throw new Error('Refusing to replace an unrecognized ' + kind + ' database');
     }
   } finally { db.close(); }
 }
@@ -193,8 +199,95 @@ function dictionaryRows(entries) {
   });
 }
 
+function frequencyMap(file) {
+  const result = new Map();
+  if (!file) return result;
+  const data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(file.path)));
+  if (!data || typeof data !== 'object') throw new Error('Expected a COCA rank object or array');
+  const rows = Array.isArray(data) ? data : Object.entries(data).map(([headword, freq_rank]) => ({ headword, freq_rank }));
+  for (const row of rows) {
+    const word = typeof row?.headword === 'string' && keyFor(row.headword);
+    const lemma = row?.lemma == null ? word : typeof row.lemma === 'string' && keyFor(row.lemma);
+    if (!word || !lemma || !word.isWellFormed() || !lemma.isWellFormed() ||
+        word.includes('\0') || lemma.includes('\0') || result.has(word) ||
+        !Number.isSafeInteger(row.freq_rank) || row.freq_rank < 1) throw new Error('Invalid or duplicate COCA rank');
+    result.set(word, { lemma, rank: row.freq_rank });
+  }
+  return result;
+}
+
+// The desktop reader uses 32-bit StarDict byte ranges and UTF-8 text. Keep the
+// compact index in memory, but never load a whole multi-hundred-MB .dict.
+function importStarDict(db, index, fd, fileSize, frequencies) {
+  db.exec('PRAGMA application_id = ' + DICTIONARY_ID + '; PRAGMA user_version = ' + VERSION);
+  db.exec('CREATE TABLE dictionary (headword TEXT PRIMARY KEY NOT NULL, lemma TEXT NOT NULL,' +
+    ' freq_rank INTEGER, brief_zh TEXT NOT NULL, detail_text TEXT NOT NULL' +
+    ' CHECK(length(CAST(detail_text AS BLOB)) <= ' + MAX_DEFINITION + '))');
+  const insert = db.prepare('INSERT INTO dictionary VALUES (?, ?, ?, ?, ?) ON CONFLICT(headword) DO NOTHING');
+  const append = db.prepare('UPDATE dictionary SET detail_text = detail_text || char(10) || ? WHERE headword = ?' +
+    ' AND instr(char(10) || detail_text || char(10), char(10) || ? || char(10)) = 0');
+  const decode = new TextDecoder('utf-8', { fatal: true });
+  let buffer = Buffer.allocUnsafe(64 * 1024);
+  let entries = 0, bytesRequested = 0;
+  for (let start = 0; start < index.length;) {
+    const end = index.indexOf(0, start);
+    if (end <= start || end - start > 1024 || end + 9 > index.length) throw new Error('Invalid StarDict index');
+    const word = keyFor(decode.decode(index.subarray(start, end)));
+    const offset = index.readUInt32BE(end + 1);
+    const size = index.readUInt32BE(end + 5);
+    start = end + 9;
+    // A malformed index can reference a large definition over and over.
+    bytesRequested += size;
+    if (!word || !size || size > MAX_DEFINITION || offset + size > fileSize || bytesRequested > MAX_DICTIONARY) {
+      throw new Error('Invalid StarDict entry or definition range');
+    }
+    if (size > buffer.length) buffer = Buffer.allocUnsafe(size);
+    let read = 0;
+    while (read < size) {
+      const n = readSync(fd, buffer, read, size - read, offset + read);
+      if (!n) throw new Error('Incomplete StarDict definition');
+      read += n;
+    }
+    const detail = decode.decode(buffer.subarray(0, size)).replace(/\0$/, '').trim();
+    if (!detail || detail.includes('\0')) throw new Error('Expected a plain-text StarDict definition');
+    const brief = detail.match(/^[^\r\n]{1,64}/u)[0].trim();
+    const frequency = frequencies.get(word);
+    if (insert.run(word, frequency?.lemma ?? word, frequency?.rank ?? null, brief, detail).changes) entries++;
+    else append.run(detail, word, detail);
+  }
+  if (!entries) throw new Error('Empty StarDict index');
+  db.exec('CREATE INDEX dictionary_lemma ON dictionary(lemma); CREATE INDEX dictionary_freq ON dictionary(freq_rank)');
+  return { entries };
+}
+
+export function prepareStarDict({ idxPath, dictPath, dictionaryPath, frequencyPath } = {}) {
+  if (!idxPath || !dictPath || !dictionaryPath) throw new Error('StarDict requires --idx, --dict and --dictionary');
+  const idx = inputFile(idxPath, '.idx', 128 * 1024 * 1024);
+  const dict = inputFile(dictPath, '.dict', MAX_DICTIONARY);
+  const frequency = frequencyPath ? inputFile(frequencyPath, '.json', MAX_XML) : null;
+  const target = destination(dictionaryPath);
+  rejectAliases([idx, dict, frequency, target].filter(Boolean));
+  verifyReplaceable(target, DICTIONARY_ID);
+  const frequencies = frequencyMap(frequency);
+  const scratch = mkdtempSync(join(dirname(target.path), '.worddrizzle-dict-'));
+  try {
+    const staged = join(scratch, 'dictionary.sqlite');
+    const db = new DatabaseSync(staged);
+    let result;
+    try {
+      const fd = openSync(dict.path, 'r');
+      try {
+        result = transaction(db, () => importStarDict(db, readFileSync(idx.path), fd, dict.stats.size, frequencies));
+      } finally { closeSync(fd); }
+    } finally { db.close(); }
+    verifyReplaceable(destination(target.path), DICTIONARY_ID);
+    renameSync(staged, target.path);
+    return result;
+  } finally { rmSync(scratch, { recursive: true, force: true }); }
+}
+
 function archivePath(base, raw) {
-  const href = decodeURIComponent(raw.split(/[?#]/)[0]);
+  const href = decodeURIComponent(raw.trim().split(/[?#]/)[0]);
   if (!href || /^[a-z][a-z0-9+.-]*:|^\/|[\\\0]/i.test(href)) throw new Error('Invalid EPUB archive path');
   const path = posix.normalize(posix.join(posix.dirname(base), href));
   if (path === '..' || path.startsWith('../')) throw new Error('EPUB path leaves the archive root');
@@ -254,6 +347,66 @@ function extractParagraphs(body) {
   return paragraphs;
 }
 
+function tocNavigation(doc) {
+  const navs = doc.getElementsByTagNameNS('*', 'nav');
+  let fallback = null;
+  for (let i = 0; i < navs.length; i++) {
+    const nav = navs[i];
+    const type = nav.getAttributeNS('http://www.idpf.org/2007/ops', 'type') ||
+      nav.getAttribute('epub:type') || nav.getAttribute('role');
+    if (/(^|\s)(toc|doc-toc)(\s|$)/.test(type)) return nav;
+    if (!type && !fallback) fallback = nav;
+  }
+  return fallback;
+}
+
+async function chapterTitles(opfPath, manifestItems, spine, readXml) {
+  const items = [...manifestItems.values()];
+  const nav = items.find(item => /(^|\s)nav(\s|$)/.test(item.getAttribute('properties')));
+  const ncx = manifestItems.get(spine.getAttribute('toc')) ||
+    items.find(item => item.getAttribute('media-type') === 'application/x-dtbncx+xml');
+  const titles = new Map();
+  // Match physical spine files, not basenames, fragments or TOC order. EPUB3
+  // takes precedence; a legacy NCX can still fill in missing labels.
+  for (const [item, legacy] of [[nav, false], [ncx, true]]) {
+    if (!item) continue;
+    let path, doc;
+    try {
+      path = archivePath(opfPath, item.getAttribute('href'));
+      doc = await readXml(path);
+    } catch (error) {
+      if (error instanceof RangeError) throw error; // Never suppress extraction limits.
+      continue; // Missing/broken navigation is optional; spine files are not.
+    }
+    const root = legacy ? child(doc, 'navMap') : tocNavigation(doc);
+    if (!root) continue;
+    const links = root.getElementsByTagNameNS('*', legacy ? 'navPoint' : 'a');
+    for (let i = 0; i < links.length; i++) {
+      const link = links[i];
+      const ref = legacy ? child(link, 'content')?.getAttribute('src') : link.getAttribute('href');
+      const label = legacy ? child(link, 'navLabel') : link;
+      const title = textFor(label?.textContent || '');
+      if (!ref || !title) continue;
+      let target;
+      try { target = archivePath(path, ref); }
+      catch { continue; } // Bad, external or escaping link: keep valid neighbors.
+      if (!titles.has(target)) titles.set(target, title);
+    }
+  }
+  return titles;
+}
+
+function firstHeading(body) {
+  const elements = body.getElementsByTagName('*');
+  for (let i = 0; i < elements.length; i++) {
+    if (/^h[1-3]$/i.test(elements[i].localName)) {
+      const title = textFor(elements[i].textContent);
+      if (title) return title;
+    }
+  }
+  return '';
+}
+
 async function bookFromEpub(bytes) {
   const zip = await JSZip.loadAsync(bytes);
   let extracted = 0;
@@ -267,7 +420,7 @@ async function bookFromEpub(bytes) {
     for await (const chunk of Readable.wrap(file.nodeStream('nodebuffer'))) {
       extracted += chunk.length;
       size += chunk.length;
-      if (size > MAX_XML || extracted > MAX_ARCHIVE) throw new Error('EPUB text exceeds the extraction limit');
+      if (size > MAX_XML || extracted > MAX_ARCHIVE) throw new RangeError('EPUB text exceeds the extraction limit');
       buffers.push(chunk);
     }
     const bytes = Buffer.concat(buffers, size);
@@ -289,6 +442,7 @@ async function bookFromEpub(bytes) {
     if (!id || manifestItems.has(id)) throw new Error('Invalid or repeated EPUB manifest ID');
     manifestItems.set(id, item);
   }
+  const titles = await chapterTitles(opfPath, manifestItems, spine, readXml);
   const chapters = [];
   for (let ref = spine.firstChild; ref; ref = ref.nextSibling) {
     if (ref.nodeType !== 1 || ref.localName !== 'itemref') continue;
@@ -296,12 +450,13 @@ async function bookFromEpub(bytes) {
     if (!item || !/(?:application\/xhtml\+xml|text\/html)$/i.test(item.getAttribute('media-type'))) {
       throw new Error('EPUB spine must reference text XHTML chapters');
     }
-    const html = await readXml(archivePath(opfPath, item.getAttribute('href')));
+    const path = archivePath(opfPath, item.getAttribute('href'));
+    const html = await readXml(path);
     const body = child(html, 'body'), head = child(html, 'head');
     if (html.localName !== 'html' || !body) throw new Error('EPUB chapter has no XHTML body');
     const paragraphs = extractParagraphs(body);
-    const header = head && child(head, 'title') || child(body, 'h1') || child(body, 'h2');
-    const title = (header && textFor(header.textContent)) || 'Chapter ' + (chapters.length + 1);
+    const title = titles.get(path) || firstHeading(body) || (head && textFor(child(head, 'title')?.textContent || '')) ||
+      'Chapter ' + (chapters.length + 1);
     chapters.push({ title, paragraphs });
   }
   if (!chapters.length || !chapters.some(chapter => chapter.paragraphs.length)) throw new Error('EPUB has no readable text');
@@ -352,7 +507,7 @@ export async function prepareNativeDb({
   const dict = dictionaryPath ? inputFile(dictionaryPath, '.json', MAX_XML) : null;
   rejectAliases([content, state, input, dict].filter(Boolean));
   verifyExistingState(state);
-  verifyExistingContent(content);
+  verifyReplaceable(content);
   const dictionary = dictionaryRows(dict
     ? JSON.parse(readFileSync(dict.path, 'utf8').replace(/^\uFEFF/, ''))
     : sample ? sampleDictionary : []);
@@ -362,7 +517,7 @@ export async function prepareNativeDb({
   try {
     const staged = join(scratch, 'content.sqlite');
     const paragraphs = writeContent(staged, book, dictionary);
-    verifyExistingContent(destination(content.path));
+    verifyReplaceable(destination(content.path));
     initUserState(state.path);
     renameSync(staged, content.path);
     return { bookId: book.bookId, title: book.title, chapters: book.chapters.length,
@@ -375,10 +530,19 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     const { values } = parseArgs({ options: {
       help: { type: 'boolean' }, sample: { type: 'boolean' }, epub: { type: 'string' },
       dict: { type: 'string' }, content: { type: 'string' }, state: { type: 'string' },
+      idx: { type: 'string' }, dictionary: { type: 'string' }, frequency: { type: 'string' },
     } });
     if (values.help) {
       console.log('Usage: node scripts/prepare-native-db.mjs (--sample | --epub <book.epub>) ' +
-        '[--dict <mini.json>] [--content content.sqlite] [--state user_state.sqlite]');
+        '[--dict <mini.json>] [--content content.sqlite] [--state user_state.sqlite]\n' +
+        '   or: node scripts/prepare-native-db.mjs --idx <words.idx> --dict <words.dict> ' +
+        '--dictionary dictionary.sqlite [--frequency <coca.json>]');
+    } else if ('idx' in values || 'dictionary' in values || 'frequency' in values) {
+      if (['sample', 'epub', 'content', 'state'].some(key => key in values)) {
+        throw new Error('StarDict and book conversion options cannot be combined');
+      }
+      console.log(JSON.stringify(prepareStarDict({ idxPath: values.idx, dictPath: values.dict,
+        dictionaryPath: values.dictionary, frequencyPath: values.frequency })));
     } else {
       console.log(JSON.stringify(await prepareNativeDb({ sample: values.sample, epubPath: values.epub,
         dictionaryPath: values.dict, contentPath: values.content, statePath: values.state })));

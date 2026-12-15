@@ -1,9 +1,12 @@
 #import "WDStorage.h"
 #import <sqlite3.h>
+#import <errno.h>
+#import <sys/stat.h>
 #import <limits.h>
 #import <string.h>
 
 static const int WDContentID = 1464091476; // WDCT
+static const int WDDictionaryID = 0x57444449; // WDDI
 static const int WDStateID = 1464095572;   // WDST
 static const sqlite3_int64 WDMaxEpoch = 9007199254740991LL;
 
@@ -137,41 +140,156 @@ static BOOL WDTableShape(sqlite3 *db, const char *pragma, NSArray<NSString *> *e
     return matches;
 }
 
-static sqlite3 *WDOpenState(void)
-{
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSURL *support = [[fm URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask] firstObject];
-    NSURL *folder = [support URLByAppendingPathComponent:@"com.fuchenw.worddrizzle" isDirectory:YES];
-    if (!folder || ![fm createDirectoryAtURL:folder withIntermediateDirectories:YES attributes:nil error:NULL]) return NULL;
-    NSString *path = [folder URLByAppendingPathComponent:@"user_state.sqlite" isDirectory:NO].path;
-    const char *filename = path.fileSystemRepresentation;
-    if (!filename) return NULL;
+// Never use an outside URL as a SQLite filename. Examine each component under
+// the system-provided sandbox directory, including dangling links and sidecars.
+typedef NS_ENUM(NSInteger, WDFileKind) { WDInvalid, WDMissing, WDDirectory, WDRegular };
 
-    BOOL existing = [fm fileExistsAtPath:path];
+static WDFileKind WDKind(NSURL *url)
+{
+    NSString *path = url.path;
+    // A trailing slash makes lstat follow a directory symlink on POSIX.
+    while (path.length > 1 && [path hasSuffix:@"/"]) path = [path substringToIndex:path.length - 1];
+    if (!url.isFileURL || !path.length || !path.fileSystemRepresentation) return WDInvalid;
+    struct stat st;
+    if (lstat(path.fileSystemRepresentation, &st) != 0) return errno == ENOENT ? WDMissing : WDInvalid;
+    if (S_ISDIR(st.st_mode)) return WDDirectory;
+    if (S_ISREG(st.st_mode) && st.st_nlink == 1) return WDRegular;
+    return WDInvalid;
+}
+
+static NSURL *WDFolder(NSURL *parent, NSString *name)
+{
+    NSURL *folder = [parent URLByAppendingPathComponent:name isDirectory:YES];
+    if (WDKind(folder) == WDMissing)
+        [[NSFileManager defaultManager] createDirectoryAtURL:folder withIntermediateDirectories:NO attributes:nil error:NULL];
+    return WDKind(folder) == WDDirectory ? folder : nil;
+}
+
+static NSURL *WDLibrary(void)
+{
+    NSURL *documents = [[NSFileManager defaultManager] URLForDirectory:NSDocumentDirectory
+        inDomain:NSUserDomainMask appropriateForURL:nil create:YES error:NULL];
+    return WDKind(documents) == WDDirectory ? WDFolder(documents, @"WordDrizzle") : nil;
+}
+
+static BOOL WDNoSidecars(NSURL *url)
+{
+    for (NSString *suffix in @[@"-wal", @"-shm", @"-journal"]) {
+        if (WDKind([NSURL fileURLWithPath:[url.path stringByAppendingString:suffix] isDirectory:NO]) != WDMissing) return NO;
+    }
+    return YES;
+}
+
+static sqlite3 *WDOpenExisting(NSURL *url, int appID, BOOL writable)
+{
+    if (WDKind(url) != WDRegular || !WDNoSidecars(url) || !url.path.fileSystemRepresentation) return NULL;
     sqlite3 *db = NULL;
-    int flags = SQLITE_OPEN_READWRITE | (existing ? 0 : SQLITE_OPEN_CREATE);
-    if (sqlite3_open_v2(filename, &db, flags, NULL) != SQLITE_OK) {
+    int flags = writable ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY;
+    if (sqlite3_open_v2(url.path.fileSystemRepresentation, &db, flags, NULL) != SQLITE_OK ||
+        WDScalar(db, "PRAGMA application_id").intValue != appID ||
+        WDScalar(db, "PRAGMA user_version").intValue != 1) {
         sqlite3_close(db);
         return NULL;
     }
-    if (!existing) {
-        NSNumber *idNumber = WDScalar(db, "PRAGMA application_id");
-        NSNumber *version = WDScalar(db, "PRAGMA user_version");
-        NSNumber *objects = WDScalar(db, "SELECT count(*) FROM sqlite_master");
-        if (!idNumber || idNumber.intValue != 0 || !version || version.intValue != 0 ||
-            !objects || objects.intValue != 0 || sqlite3_exec(db, WDStateSchema, NULL, NULL, NULL) != SQLITE_OK) {
-            sqlite3_close(db);
-            return NULL;
-        }
-    }
-    if (WDScalar(db, "PRAGMA application_id").intValue != WDStateID ||
-        WDScalar(db, "PRAGMA user_version").intValue != 1 ||
-        !WDTableShape(db, "PRAGMA table_info(vocab)", @[
+    return db;
+}
+
+static BOOL WDStateShape(sqlite3 *db)
+{
+    return WDTableShape(db, "PRAGMA table_info(vocab)", @[
             @"word_key:TEXT:1:1", @"rating:TEXT:1:0", @"context_sentence:TEXT:0:0", @"book_id:TEXT:0:0",
-            @"chapter_index:INTEGER:0:0", @"char_offset:INTEGER:0:0", @"updated_at:INTEGER:1:0"]) ||
-        !WDTableShape(db, "PRAGMA table_info(reading_progress)", @[
+            @"chapter_index:INTEGER:0:0", @"char_offset:INTEGER:0:0", @"updated_at:INTEGER:1:0"]) &&
+        WDTableShape(db, "PRAGMA table_info(reading_progress)", @[
             @"book_id:TEXT:1:1", @"chapter_index:INTEGER:1:0", @"para_index:INTEGER:1:0",
-            @"char_offset:INTEGER:1:0", @"updated_at:INTEGER:1:0"])) {
+            @"char_offset:INTEGER:1:0", @"updated_at:INTEGER:1:0"]) &&
+        [WDScalar(db, "SELECT count(*) FROM sqlite_master WHERE type IN ('trigger','view')") isEqual:@0];
+}
+
+// Publish a complete new state file with a non-replacing move. A prior MVP
+// database stays untouched. Never infer "new installation" from a failed read.
+static BOOL WDCreateState(NSURL *folder, NSURL *target, sqlite3 *legacy)
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *tmp = [folder URLByAppendingPathComponent:[NSUUID UUID].UUIDString isDirectory:YES];
+    if (![fm createDirectoryAtURL:tmp withIntermediateDirectories:NO attributes:nil error:NULL]) return NO;
+    NSURL *file = [tmp URLByAppendingPathComponent:@"user_state.sqlite" isDirectory:NO];
+    sqlite3 *db = NULL;
+    BOOL ok = file.path.fileSystemRepresentation &&
+        sqlite3_open_v2(file.path.fileSystemRepresentation, &db, SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE, NULL) == SQLITE_OK;
+    if (ok && legacy) {
+        sqlite3_backup *backup = sqlite3_backup_init(db, "main", legacy, "main");
+        ok = backup && sqlite3_backup_step(backup, -1) == SQLITE_DONE;
+        if (backup && sqlite3_backup_finish(backup) != SQLITE_OK) ok = NO;
+    } else if (ok) {
+        ok = sqlite3_exec(db, WDStateSchema, NULL, NULL, NULL) == SQLITE_OK;
+    }
+    if (sqlite3_close(db) != SQLITE_OK) ok = NO;
+    ok = ok && WDNoSidecars(file) && WDKind(target) == WDMissing && WDNoSidecars(target) &&
+        [fm moveItemAtURL:file toURL:target error:NULL];
+    [fm removeItemAtURL:tmp error:NULL];
+    return ok;
+}
+
+static sqlite3 *WDOpenState(NSURL *folder, BOOL writable)
+{
+    NSURL *target = [folder URLByAppendingPathComponent:@"user_state.sqlite" isDirectory:NO];
+    if (WDKind(target) == WDMissing) {
+        NSURL *support = [[[NSFileManager defaultManager] URLsForDirectory:NSApplicationSupportDirectory
+                                                                 inDomains:NSUserDomainMask] firstObject];
+        WDFileKind supportKind = WDKind(support);
+        if (supportKind != WDDirectory && supportKind != WDMissing) return NULL;
+        NSURL *oldFolder = [support URLByAppendingPathComponent:@"com.fuchenw.worddrizzle" isDirectory:YES];
+        NSURL *old = [oldFolder URLByAppendingPathComponent:@"user_state.sqlite" isDirectory:NO];
+        WDFileKind kind = WDKind(oldFolder);
+        if (kind != WDDirectory && kind != WDMissing) return NULL;
+        sqlite3 *legacy = NULL;
+        if (WDKind(old) != WDMissing) {
+            legacy = WDOpenExisting(old, WDStateID, NO);
+            if (!legacy || !WDStateShape(legacy)) {
+                sqlite3_close(legacy);
+                return NULL;
+            }
+        } else if (!WDNoSidecars(old)) return NULL;
+        if (!writable) return legacy;
+        BOOL created = WDCreateState(folder, target, legacy);
+        sqlite3_close(legacy);
+        if (!created) return NULL;
+    }
+    sqlite3 *db = WDOpenExisting(target, WDStateID, writable);
+    if (db && !WDStateShape(db)) {
+        sqlite3_close(db);
+        return NULL;
+    }
+    return db;
+}
+
+static BOOL WDDictionaryShape(sqlite3 *db, BOOL shared)
+{
+    return WDTableShape(db, "PRAGMA table_info(dictionary)", @[
+        @"headword:TEXT:1:1", @"lemma:TEXT:1:0", @"freq_rank:INTEGER:0:0",
+        @"brief_zh:TEXT:1:0", shared ? @"detail_text:TEXT:1:0" : @"detail_json:TEXT:1:0"]);
+}
+
+static sqlite3 *WDOpenBook(NSURL *books, NSURL *bookURL)
+{
+    NSURL *url;
+    if (bookURL) {
+        NSString *name = bookURL.lastPathComponent;
+        if (!books || !bookURL.isFileURL || ![name.pathExtension.lowercaseString isEqualToString:@"sqlite"]) return NULL;
+        url = [books URLByAppendingPathComponent:name isDirectory:NO];
+        if (![url.path isEqualToString:bookURL.path]) return NULL;
+    } else {
+        url = [[NSBundle mainBundle] URLForResource:@"sample_content" withExtension:@"sqlite"];
+    }
+    sqlite3 *db = WDOpenExisting(url, WDContentID, NO);
+    if (!db) return NULL;
+    if (!WDTableShape(db, "PRAGMA table_info(meta)", @[@"key:TEXT:1:1", @"value:TEXT:1:0"]) ||
+        !WDTableShape(db, "PRAGMA table_info(chapters)", @[
+            @"chapter_index:INTEGER:0:1", @"title:TEXT:1:0", @"char_count:INTEGER:1:0"]) ||
+        !WDTableShape(db, "PRAGMA table_info(paragraphs)", @[
+            @"chapter_index:INTEGER:1:1", @"para_index:INTEGER:1:2", @"char_offset:INTEGER:1:0", @"text:TEXT:1:0"]) ||
+        !WDDictionaryShape(db, NO) || ![WDMeta(db, @"schema_version") isEqualToString:@"1"] ||
+        !WDBookID(WDMeta(db, @"book_id")) || !WDMeta(db, @"title").length) {
         sqlite3_close(db);
         return NULL;
     }
@@ -185,6 +303,94 @@ static sqlite3_int64 WDNowMilliseconds(void)
     return ms >= (double)WDMaxEpoch ? WDMaxEpoch : (sqlite3_int64)ms;
 }
 
+static NSDictionary *WDCatalogEntry(NSURL *books, NSURL *bookURL, sqlite3 *state)
+{
+    sqlite3 *db = WDOpenBook(books, bookURL);
+    if (!db) return nil;
+    NSString *bookID = WDMeta(db, @"book_id"), *title = WDMeta(db, @"title");
+    NSString *author = WDMeta(db, @"author");
+    NSArray *chapters = WDReadChapters(db);
+    sqlite3_close(db);
+    if (!WDBookID(bookID) || !title.length || !chapters.count) return nil;
+    NSMutableDictionary *row = [@{@"bookID": bookID, @"title": title, @"author": author ?: @"",
+                                   @"chapterCount": @(chapters.count)} mutableCopy];
+    if (bookURL) row[@"bookURL"] = bookURL;
+    sqlite3_stmt *statement = NULL;
+    if (state && sqlite3_prepare_v2(state,
+        "SELECT chapter_index,char_offset,updated_at FROM reading_progress WHERE book_id=?1",
+        -1, &statement, NULL) == SQLITE_OK && WDBindText(statement, 1, bookID) && sqlite3_step(statement) == SQLITE_ROW) {
+        NSNumber *index = WDInteger(statement, 0), *offset = WDInteger(statement, 1), *updated = WDInteger(statement, 2);
+        if (index && offset && updated && updated.longLongValue <= WDMaxEpoch &&
+            index.unsignedLongLongValue < chapters.count &&
+            offset.unsignedLongLongValue <= [chapters[index.unsignedIntegerValue][@"char_count"] unsignedLongLongValue]) {
+            row[@"chapterIndex"] = index;
+            row[@"updatedAt"] = updated;
+        }
+    }
+    sqlite3_finalize(statement);
+    return [row copy];
+}
+
+// Exact spelling always wins within each source. Derive a handful of English
+// alternatives only; keep the original normalized word as the user's rating key.
+static NSArray<NSString *> *WDHeadwords(NSString *key)
+{
+    if (key.length < 3 || key.length > 64 ||
+        [key rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:
+            @"abcdefghijklmnopqrstuvwxyz’'"] invertedSet]].location != NSNotFound) return @[key];
+
+    NSMutableOrderedSet *words = [NSMutableOrderedSet orderedSetWithObject:key];
+    NSString *irregular = @{@"went": @"go", @"gone": @"go", @"was": @"be", @"were": @"be",
+        @"had": @"have", @"did": @"do", @"children": @"child", @"mice": @"mouse",
+        @"men": @"man", @"women": @"woman", @"feet": @"foot", @"teeth": @"tooth"}[key];
+    if (irregular) [words addObject:irregular];
+    if ([key hasSuffix:@"'s"] || [key hasSuffix:@"’s"]) {
+        [words addObject:[key substringToIndex:key.length - 2]];
+    } else if ([key hasSuffix:@"s"] && ![key hasSuffix:@"ss"]) {
+        if (key.length > 4 && [key hasSuffix:@"ies"])
+            [words addObject:[[key substringToIndex:key.length - 3] stringByAppendingString:@"y"]];
+        [words addObject:[key substringToIndex:key.length - 1]];
+        if (key.length > 3 && [key hasSuffix:@"es"]) [words addObject:[key substringToIndex:key.length - 2]];
+    } else if ([key hasSuffix:@"ed"] || [key hasSuffix:@"ing"]) {
+        NSUInteger suffix = [key hasSuffix:@"ed"] ? 2 : 3;
+        if (key.length >= suffix + 2) {
+            NSString *stem = [key substringToIndex:key.length - suffix];
+            if (suffix == 2 && [stem hasSuffix:@"i"])
+                [words addObject:[[stem substringToIndex:stem.length - 1] stringByAppendingString:@"y"]];
+            [words addObject:stem];
+            [words addObject:[stem stringByAppendingString:@"e"]];
+            if (stem.length > 2 && [stem characterAtIndex:stem.length - 1] == [stem characterAtIndex:stem.length - 2])
+                [words addObject:[stem substringToIndex:stem.length - 1]];
+        }
+    }
+    return words.array;
+}
+
+static NSDictionary *WDLookup(sqlite3 *db, BOOL shared, NSArray<NSString *> *words)
+{
+    const char *query = shared ?
+        "SELECT headword,lemma,freq_rank,brief_zh,detail_text FROM dictionary WHERE headword=?1" :
+        "SELECT headword,lemma,freq_rank,brief_zh,detail_json FROM dictionary WHERE headword=?1";
+    sqlite3_stmt *statement = NULL;
+    NSDictionary *result = nil;
+    if (db && sqlite3_prepare_v2(db, query, -1, &statement, NULL) == SQLITE_OK) {
+        for (NSString *word in words) {
+            if (sqlite3_reset(statement) != SQLITE_OK || !WDBindText(statement, 1, word)) break;
+            if (sqlite3_step(statement) != SQLITE_ROW) continue;
+            NSString *headword = WDText(statement, 0), *lemma = WDText(statement, 1);
+            id rank = sqlite3_column_type(statement, 2) == SQLITE_NULL ? [NSNull null] : WDInteger(statement, 2);
+            NSString *brief = WDText(statement, 3), *detail = WDText(statement, 4);
+            if ([headword isEqualToString:word] && lemma.length && rank && brief && detail) {
+                result = @{@"headword": headword, @"lemma": lemma, @"freq_rank": rank,
+                           @"brief_zh": brief, (shared ? @"detail_text" : @"detail_json"): detail};
+                break;
+            }
+        }
+    }
+    sqlite3_finalize(statement);
+    return result;
+}
+
 @interface WDStorage ()
 - (BOOL)validChapter:(NSInteger)chapterID offset:(NSUInteger)offset;
 - (nullable NSNumber *)paragraphIndexForChapter:(NSInteger)chapterID offset:(NSUInteger)offset;
@@ -193,33 +399,72 @@ static sqlite3_int64 WDNowMilliseconds(void)
 @implementation WDStorage {
     sqlite3 *_content;
     sqlite3 *_state;
+    sqlite3 *_dictionary;
+    BOOL _triedDictionary;
     NSArray<NSDictionary<NSString *, id> *> *_chapters;
+}
+
++ (NSArray<NSDictionary<NSString *, id> *> *)bookCatalogWithError:(NSError **)error
+{
+    if (error) *error = nil;
+    NSURL *folder = WDLibrary(), *books = WDFolder(folder, @"books");
+    NSError *failure = nil;
+    NSArray *files = books ? [[NSFileManager defaultManager] contentsOfDirectoryAtURL:books
+        includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:&failure] : nil;
+    sqlite3 *state = WDOpenState(folder, NO);
+    NSMutableDictionary *byID = [NSMutableDictionary dictionary];
+    for (NSURL *file in files) {
+        @autoreleasepool {
+            NSDictionary *item = WDCatalogEntry(books, file, state);
+            if (item) {
+                NSString *key = item[@"bookID"];
+                NSURL *old = byID[key][@"bookURL"];
+                if (!old || [file.lastPathComponent compare:old.lastPathComponent] == NSOrderedAscending)
+                    byID[key] = item;
+            }
+        }
+    }
+    if (!byID.count) {
+        NSDictionary *sample = WDCatalogEntry(nil, nil, state);
+        if (sample) byID[sample[@"bookID"]] = sample;
+    }
+    sqlite3_close(state);
+    if (error && (!files || !byID.count)) {
+        *error = failure ?: [NSError errorWithDomain:@"com.fuchenw.worddrizzle.storage" code:2 userInfo:@{
+            NSLocalizedDescriptionKey: byID.count ? @"无法访问书架目录，暂时展示示例书。" : @"无法读取书架或示例书。"
+        }];
+    }
+    return [byID.allValues sortedArrayUsingDescriptors:@[
+        [NSSortDescriptor sortDescriptorWithKey:@"updatedAt" ascending:NO],
+        [NSSortDescriptor sortDescriptorWithKey:@"title" ascending:YES],
+        [NSSortDescriptor sortDescriptorWithKey:@"bookID" ascending:YES]
+    ]];
 }
 
 - (instancetype)initWithError:(NSError **)error
 {
+    return [self initWithBookURL:nil error:error];
+}
+
+- (instancetype)initWithBookURL:(NSURL *)bookURL error:(NSError **)error
+{
     self = [super init];
     if (!self) return nil;
     if (error) *error = nil;
-    NSString *path = [[NSBundle mainBundle] pathForResource:@"sample_content" ofType:@"sqlite"];
-    if (path.length &&
-        sqlite3_open_v2(path.fileSystemRepresentation, &_content, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
-        WDScalar(_content, "PRAGMA application_id").intValue == WDContentID &&
-        WDScalar(_content, "PRAGMA user_version").intValue == 1 &&
-        [WDMeta(_content, @"schema_version") isEqualToString:@"1"]) {
-        NSString *bookID = WDMeta(_content, @"book_id");
-        NSString *title = WDMeta(_content, @"title");
+    NSURL *folder = WDLibrary();
+    _content = WDOpenBook(bookURL ? WDFolder(folder, @"books") : nil, bookURL);
+    if (_content) {
+        _bookID = [WDMeta(_content, @"book_id") copy];
+        _title = [WDMeta(_content, @"title") copy];
         _chapters = WDReadChapters(_content);
-        if (WDBookID(bookID) && title.length && _chapters.count) {
-            _bookID = [bookID copy];
-            _title = [title copy];
-            _state = WDOpenState(); // State failure never blocks reading bundled content.
+        if (WDBookID(_bookID) && _title.length && _chapters.count) {
+            _state = WDOpenState(folder, YES); // State failure must not block reading.
             return self;
         }
     }
     if (error) {
         *error = [NSError errorWithDomain:@"com.fuchenw.worddrizzle.storage" code:1 userInfo:@{
-            NSLocalizedDescriptionKey: @"无法读取内置示例书。"
+            NSLocalizedDescriptionKey: bookURL ? @"书籍已移动或格式无效，请刷新书架。" : @"无法读取内置示例书。"
         }];
     }
     return nil;
@@ -227,8 +472,9 @@ static sqlite3_int64 WDNowMilliseconds(void)
 
 - (void)dealloc
 {
-    if (_state) sqlite3_close(_state);
-    if (_content) sqlite3_close(_content);
+    sqlite3_close(_dictionary);
+    sqlite3_close(_state);
+    sqlite3_close(_content);
 }
 
 - (BOOL)canSaveState { return _state != NULL; }
@@ -273,22 +519,18 @@ static sqlite3_int64 WDNowMilliseconds(void)
 {
     NSString *key = WDWordKey(word);
     if (!key.length) return @[];
-    sqlite3_stmt *statement = NULL;
-    NSArray *result = @[];
-    if (sqlite3_prepare_v2(_content,
-            "SELECT headword,lemma,freq_rank,brief_zh,detail_json FROM dictionary WHERE headword=?1",
-            -1, &statement, NULL) == SQLITE_OK && WDBindText(statement, 1, key) &&
-        sqlite3_step(statement) == SQLITE_ROW) {
-        NSString *headword = WDText(statement, 0), *lemma = WDText(statement, 1);
-        id rank = sqlite3_column_type(statement, 2) == SQLITE_NULL ? [NSNull null] : WDInteger(statement, 2);
-        NSString *brief = WDText(statement, 3), *detail = WDText(statement, 4);
-        if (headword.length && lemma.length && rank && brief && detail) {
-            result = @[@{@"headword": headword, @"lemma": lemma, @"freq_rank": rank,
-                         @"brief_zh": brief, @"detail_json": detail}];
+    if (!_triedDictionary) {
+        _triedDictionary = YES;
+        NSURL *url = [WDLibrary() URLByAppendingPathComponent:@"dictionary.sqlite" isDirectory:NO];
+        _dictionary = WDOpenExisting(url, WDDictionaryID, NO);
+        if (_dictionary && !WDDictionaryShape(_dictionary, YES)) {
+            sqlite3_close(_dictionary);
+            _dictionary = NULL;
         }
     }
-    sqlite3_finalize(statement);
-    return result;
+    NSArray *words = WDHeadwords(key);
+    NSDictionary *entry = WDLookup(_dictionary, YES, words) ?: WDLookup(_content, NO, words);
+    return entry ? @[entry] : @[];
 }
 
 - (NSString *)ratingForWord:(NSString *)word

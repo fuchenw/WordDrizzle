@@ -2,19 +2,26 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-// A main-thread reader over the bundled content and the app-private learning state.
+// One reader instance per open book. Keep its SQLite handles on the creating thread.
 @interface WDStorage : NSObject
 
 @property(nonatomic, readonly, copy) NSString *title;
 @property(nonatomic, readonly, copy) NSString *bookID;
 @property(nonatomic, readonly) BOOL canSaveState;
 
-- (nullable instancetype)initWithError:(NSError * _Nullable * _Nullable)error NS_DESIGNATED_INITIALIZER;
+// A refresh may run on a serial worker; only immutable metadata crosses threads.
+// Rows: title, author, chapterCount, bookID, bookURL (absent for sample), and
+// chapterIndex/updatedAt when valid progress exists. Folder errors may accompany a fallback.
++ (NSArray<NSDictionary<NSString *, id> *> *)bookCatalogWithError:(NSError * _Nullable * _Nullable)error;
+- (nullable instancetype)initWithBookURL:(nullable NSURL *)bookURL
+                                  error:(NSError * _Nullable * _Nullable)error NS_DESIGNATED_INITIALIZER;
+- (nullable instancetype)initWithError:(NSError * _Nullable * _Nullable)error;
 - (instancetype)init NS_UNAVAILABLE;
 
 // Results use the schema v1 column names; empty means no result or a read error.
 - (NSArray<NSDictionary<NSString *, id> *> *)chapters;
 - (NSArray<NSDictionary<NSString *, id> *> *)paragraphsForChapterID:(NSInteger)chapterID;
+// Shared definitions provide plain detail_text; book-local results keep detail_json.
 - (NSArray<NSDictionary<NSString *, id> *> *)definitionsForWord:(NSString *)word;
 
 - (nullable NSString *)ratingForWord:(NSString *)word;

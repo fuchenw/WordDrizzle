@@ -291,6 +291,12 @@ static UIColor *WDRatingColor(NSString *rating) {
     [self persistVisiblePosition];
 }
 
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    // Returning to the shelf may interrupt scrolling before its final callback.
+    if (self.isMovingFromParentViewController) [self persistVisiblePosition];
+}
+
 - (void)scrollViewDidEndDragging:(UIScrollView *)scrollView willDecelerate:(BOOL)decelerate {
     if (scrollView == self.reader && !decelerate) [self persistVisiblePosition];
 }

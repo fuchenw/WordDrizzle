@@ -113,6 +113,7 @@ function checkTrackedPrivacy(files, violations) {
 const nativeRoot = 'ios9-native';
 const nativeSources = [
   'AppDelegate.h', 'AppDelegate.m', 'WDBenchLogger.h', 'WDBenchLogger.m',
+  'WDBookshelfViewController.h', 'WDBookshelfViewController.m',
   'WDReaderViewController.h', 'WDReaderViewController.m', 'WDStorage.h', 'WDStorage.m',
   'WDTextLayout.h', 'WDTextLayout.m', 'main.m'
 ];

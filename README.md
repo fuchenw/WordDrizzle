@@ -2,6 +2,8 @@
 
 一款在浏览器本地运行的英文 EPUB 阅读器。阅读时可以点词查义、标记熟悉度、给短语加高亮，也可以带着自己的词书换一本书继续读。
 
+[项目现状、iPad 实测与 Windows 原生开发方案](docs/WordDrizzle.md)
+
 | 分支 | 使用场景 |
 | --- | --- |
 | [main](https://github.com/fuchenw/WordDrizzle/tree/main) | 现代浏览器，完整的 EPUB 阅读、进度、注音和词书管理 |
@@ -41,7 +43,9 @@ npm run build:ipad -- --with-dictionary "data/book.epub"
 
 ### 兼容性验证
 
-构建时用 Acorn 以 ES5 语法检查完整脚本，包括 JSZip。测试需电脑已安装 Chrome，并运行 `npx playwright install webkit` 后执行 `npm run test:ipad`。测试使用现代 Chromium、WebKit 及触控模拟，禁用部分新 API，检查打开书籍、翻页、重载、词书和错误恢复。iOS 9.0 真机尚未验证。
+构建时用 Acorn 以 ES5 语法检查完整脚本，包括 JSZip。测试需电脑已安装 Chrome，并运行 `npx playwright install webkit` 后执行 `npm run test:ipad`。测试使用现代 Chromium、WebKit 及触控模拟，禁用部分新 API，检查打开书籍、翻页、重载、词书和错误恢复。
+
+已在 iPad Air 2 的 iFile 网页查看器中打开轻量版并完成首轮按钮触控对照。iOS 9.0 Safari 兼容性和真机查词、评级、翻页的响应时间仍待单独验证。
 
 ## 现代版开始阅读
 

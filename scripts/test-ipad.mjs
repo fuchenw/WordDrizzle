@@ -1,3 +1,5 @@
+import JSZip from 'jszip';
+import { parse } from 'acorn';
 import { webkit, chromium } from 'playwright';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
@@ -5,13 +7,261 @@ import { once } from 'node:events';
 import { strict as assert } from 'node:assert';
 import { sampleBook } from './fixture.mjs';
 
-const html = await readFile('dist-ipad/index.html');
+// A1: Check the executable in the shipped HTML, not comments, dictionary text or the Node harness.
+function checkRuntime(html) {
+  const runtime = html.match(/<script>([\s\S]*?)<\/script>/i)?.[1];
+  assert.ok(runtime, 'Missing embedded reader');
+  const ast = parse(runtime, { ecmaVersion: 5, locations: true });
+  const member = n => n.type === 'MemberExpression' && (n.computed ? n.property.value : n.property.name);
+  const lists = new Set(['NodeList']);
+  const isList = n => n && (lists.has(n.name) || member(n) === 'childNodes' ||
+    (member(n) === 'prototype' && n.object.name === 'NodeList') ||
+    (n.type === 'CallExpression' && member(n.callee) === 'querySelectorAll'));
+  function visit(n) {
+    if (!n || !n.type) return;
+    if (n.type === 'VariableDeclarator' && isList(n.init)) lists.add(n.id.name);
+    if (n.type === 'AssignmentExpression' && n.left.type === 'Identifier' && isList(n.right)) lists.add(n.left.name);
+    const key = member(n);
+    if (n.name === 'URLSearchParams' || ['URLSearchParams', 'replaceChildren', 'includes'].includes(key) ||
+      (['entries', 'values'].includes(key) && (n.object.name === 'Object' || member(n.object) === 'Object')) ||
+      (key === 'forEach' && isList(n.object))) {
+      throw new Error('A1: unsupported iOS 9 API ' + (key || n.name) + ' at line ' + n.loc.start.line);
+    }
+    for (const child of Object.values(n)) {
+      if (Array.isArray(child)) child.forEach(visit);
+      else visit(child);
+    }
+  }
+  visit(ast);
+}
+
+// Longer synthetic chapter: repeated normalized terms, real scroll, three pages before the ZIP boundary.
+// Change only the embedded data, leaving the built CSS and runtime byte-for-byte intact.
+async function matrixBook(html) {
+  const zip = await JSZip.loadAsync(await sampleBook());
+  const chapter = 'book/one.xhtml';
+  const xml = await zip.file(chapter).async('string');
+  zip.file(chapter, xml.replace('</body>', "<p>Dog and the dog's friend.</p>" +
+    '<p>Clouds pass above the meadow.</p>'.repeat(100) + '</body>'));
+  const buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  const book = { name: 'Matrix.epub', size: buffer.length, source: buffer.toString('base64') };
+  const data = { words: { dog: [2, '犬；小狗'], river: [1, '河流'] }, books: [book] };
+  return html.replace(/(<script id="data" type="application\/json">)[\s\S]*?(<\/script>)/,
+    (_, open, close) => open + JSON.stringify(data) + close);
+}
+
+// Observe actual handler effects, including duplicates with identical final DOM/storage values.
+// Dispatch bubbling events on real descendants (WebKit lacks a portable Touch constructor).
+function observeGestures() {
+  const $ = s => document.querySelector(s);
+  const calls = { lookup: 0, rate: 0, turn: 0 };
+  const record = mutations => { calls.lookup += mutations.length; };
+  const observer = new MutationObserver(record);
+  observer.observe($('#term'), { childList: true, subtree: true, characterData: true });
+  const setItem = Storage.prototype.setItem;
+  Storage.prototype.setItem = function (key, value) {
+    if (key === 'worddrizzle.ios9.words') calls.rate++;
+    if (key.startsWith('worddrizzle.ios9.book.')) calls.turn++;
+    return setItem.call(this, key, value);
+  };
+  const content = $('#content');
+  const dogs = [...content.querySelectorAll('[data-word="dog"]')];
+  const glosses = dogs.map(d => d.querySelector('em.wd-gloss'));
+  const paragraphs = [...content.querySelectorAll('p')];
+  const river = $('[data-word="river"]');
+  const before = river.outerHTML;
+  let changed = false;
+  new MutationObserver(() => { changed = true; }).observe(river, {
+    attributes: true, childList: true, characterData: true, subtree: true
+  });
+  window.scrollTo(0, 80);
+  const top = window.scrollY;
+  let target, x, y, first;
+  return {
+    send(type, { selector, through, dx = 0, dy = 0, id = 7, fingers = 1, other = false } = {}) {
+      if (selector) {
+        target = $(selector);
+        const rect = target.getBoundingClientRect();
+        x = rect.left + rect.width / 2;
+        y = rect.top + rect.height / 2;
+      }
+      const point = { identifier: id, clientX: x + dx, clientY: y + dy, target };
+      const options = { bubbles: true, cancelable: true };
+      const event = type === 'click'
+        ? new MouseEvent(type, { ...options, clientX: x, clientY: y, detail: 1 })
+        : new Event(type, options);
+      if (type !== 'click') {
+        const touches = type === 'touchend' || type === 'touchcancel' ? [] : [point];
+        if (type === 'touchstart' && !other) first = point;
+        if (other) touches.unshift(first); // second finger starts/ends on a different control
+        else if (fingers === 2) touches.push({ ...point, identifier: id + 1 });
+        const targetTouches = touches.filter(t => t.target === target);
+        Object.assign(event, { touches, targetTouches, changedTouches: [point] });
+      }
+      (through ? $(through) : target).dispatchEvent(event);
+      record(observer.takeRecords());
+      return { ...calls, prevented: event.defaultPrevented };
+    },
+    local() {
+      return {
+        count: dogs.length,
+        stable: top > 0 && window.scrollY === top && !changed && document.contains(river) && river.outerHTML === before &&
+          paragraphs.every(p => document.contains(p)) &&
+          dogs.every((d, i) => document.contains(d) && d.contains(glosses[i])),
+        classes: dogs.map(d => d.className),
+        glosses: glosses.map(g => g.getClientRects().length ? g.textContent : null)
+      };
+    }
+  };
+}
+
+async function touchMatrix(page) {
+  const probe = await page.evaluateHandle(observeGestures);
+  const fire = (type, data) => probe.evaluate((p, args) => p.send(...args), [type, data]);
+  const start = (selector, fingers) => fire('touchstart', { selector, fingers });
+  const dog = '#content [data-word="dog"]';
+  const expected = { lookup: 0, rate: 0, turn: 0 };
+  const check = (actual, label, prevented) =>
+    assert.deepEqual(actual, { ...expected, prevented }, label);
+  const fast = async (selector, action) => {
+    check(await start(selector), 'touchstart: ' + selector, false);
+    if (action === 'lookup') {
+      check(await fire('touchmove', { dx: 10, dy: -10 }), '10px is valid', false);
+      await page.clock.runFor(499);
+    }
+    expected[action]++;
+    check(await fire('touchend'), 'A2: synchronous ' + action, true);
+    await page.clock.runFor(350);
+    const { lookup, rate, turn } = await fire('click');
+    assert.deepEqual({ lookup, rate, turn }, expected, 'A2: duplicate ' + action + ' at 350ms');
+    if (action === 'rate') {
+      await fire('click', { through: '#back' }); // same coordinates, different underlying control
+      assert.ok(await page.locator('#reader').isVisible(), 'A2: ghost went through the closed rating popup');
+    }
+  };
+  // A3: cancelled tracking must not revive when the finger returns to its origin.
+  for (const gesture of ['x', 'y', 'two', 'pinch', 'cancel', 'wrong-id', 500, 600]) {
+    check(await start(dog, gesture === 'two' ? 2 : 1), gesture, false);
+    if (gesture === 'x' || gesture === 'y') {
+      check(await fire('touchmove', gesture === 'x' ? { dx: 20 } : { dy: -11 }), 'scroll', false);
+      check(await fire('touchmove'), 'return', false);
+    }
+    if (gesture === 'pinch') check(await fire('touchmove', { fingers: 2 }), 'pinch', false);
+    if (gesture === 'cancel') check(await fire('touchcancel'), 'cancel', false);
+    if (typeof gesture === 'number') await page.clock.runFor(gesture);
+    check(await fire('touchend', gesture === 'wrong-id' ? { id: 9 } : {}), 'A3: ' + gesture, false);
+    await page.clock.runFor(350);
+    assert.equal((await fire('click')).lookup, 0, 'A3: delayed click after ' + gesture);
+  }
+  await start('#next');
+  await fire('touchstart', { selector: dog, id: 8, other: true });
+  await fire('touchend', { other: true, id: 8 });
+  check(await fire('touchend', { selector: '#next' }), 'A3: second finger elsewhere', false);
+  await page.clock.runFor(350);
+  assert.equal((await fire('click')).turn, 0, 'A3: delayed click after two targets');
+  for (const selector of ['#chapter', '#file', '.picker', '#wordbook']) {
+    check(await start(selector), selector, false);
+    check(await fire('touchend'), selector, false);
+  }
+
+  // A5: all three occurrences across two paragraphs, including the gloss as a tap target.
+  for (const [index, rating, gloss] of [[6, 'w', null], [1, '1', '犬'], [7, 'i', null]]) {
+    await fast(dog + (rating === 'w' ? ' > em.wd-gloss' : ''), 'lookup');
+    assert.equal(await page.locator('#term').textContent(), 'dog');
+    await fast('#ratings button:nth-child(' + index + ')', 'rate');
+    assert.deepEqual(await probe.evaluate(p => p.local()), {
+      count: 3, stable: true, classes: Array(3).fill('r' + rating), glosses: Array(3).fill(gloss)
+    }, 'A5: in-place update ' + rating);
+  }
+  await fast('#next', 'turn');
+  await page.clock.runFor(99);
+  assert.equal((await fire('click')).turn, 1, '449ms ghost');
+  await page.clock.runFor(2);
+  expected.turn++;
+  assert.equal((await fire('click')).turn, expected.turn, '451ms normal click');
+  assert.match(await page.locator('#progress').textContent(), /^3 \/ 3/);
+  await fast('#prev', 'turn');
+  await probe.dispose();
+}
+
+async function desktopMatrix(page) {
+  const click = selector => page.locator(selector).first().click();
+  const progress = async n => assert.equal(await page.locator('#progress').textContent(), n + ' / 3 页');
+  const word = '#content [data-word="dog"]';
+  // A4/A6: independent no-touch context, same-origin "diagnostic" canary; no real study records.
+  const canary = 'worddrizzle.ios9.bench.words';
+  const sentinel = '{"dog":"w","reserved":"2"}';
+  await page.evaluate(([k, v]) => localStorage.setItem(k, v), [canary, sentinel]);
+  await page.reload();
+  await click('#books button');
+  await page.locator(word).first().waitFor();
+  assert.equal(await page.locator(word).first().getAttribute('class'), 'freq');
+  await click(word);
+  assert.equal(await page.locator('#term').textContent(), 'dog');
+  await click('#ratings button');
+  assert.equal(await page.locator('#content .r1').count(), 3);
+  await click('#next');
+  await progress(2);
+  await page.keyboard.press('ArrowLeft');
+  await progress(1);
+  await page.keyboard.press('ArrowRight');
+  await progress(2);
+  await page.keyboard.press('Shift+ArrowRight');
+  await progress(2);
+  await page.locator('#prev').press('Enter');
+  await progress(1);
+  await page.locator('#next').press('Space');
+  await progress(2);
+  await click('#settings');
+  await page.locator('#wordbook').fill('words:\n  river: 5');
+  await page.keyboard.press('ArrowRight');
+  await click('#merge');
+  await click('#done');
+  await progress(2);
+  await click('#next');
+  await progress(3);
+  await click('#next');
+  await page.locator('#content').filter({ hasText: 'Evening' }).waitFor();
+  await page.reload();
+  await click('#books button');
+  await page.locator('#content').filter({ hasText: 'Evening' }).waitFor();
+  await click('#prev');
+  await page.locator('#progress').filter({ hasText: '3 / 3' }).waitFor();
+  await click('#prev');
+  await click('#prev');
+  await progress(1);
+  assert.equal(await page.locator('#content .r1').count(), 3);
+  assert.equal(await page.locator('#content [data-word="river"].r5').count(), 1);
+  assert.equal(await page.evaluate(k => localStorage.getItem(k), canary), sentinel);
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('worddrizzle.ios9.words'))),
+    { dog: '1', river: '5' });
+}
+
+const html = await readFile('dist-ipad/index.html', 'utf8');
+checkRuntime(html);
+console.log('A1: ES5 parse and iOS 9 API guard passed');
+const matrix = await matrixBook(html);
 const server = createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-  res.end(html);
+  res.end(req.url === '/matrix' ? matrix : html);
 }).listen(0, '127.0.0.1');
 await once(server, 'listening');
 const url = 'http://127.0.0.1:' + server.address().port + '/';
+async function readerPage(browser, errors, path, hasTouch) {
+  const page = await browser.newPage({ viewport: { width: 768, height: 1024 }, hasTouch });
+  page.setDefaultTimeout(15000);
+  page.setDefaultNavigationTimeout(45000);
+  page.on('pageerror', error => { errors.push(error.message); console.error(error); });
+  page.on('request', request => { if (request.url() !== url + path) errors.push(request.url()); });
+  await page.addInitScript(() => {
+    for (const name of ['fetch', 'indexedDB', 'TextDecoder', 'TextEncoder']) {
+      Object.defineProperty(window, name, { value: undefined });
+    }
+  });
+  if (hasTouch && path === 'matrix') await page.clock.install({ time: new Date('2025-01-01T00:00:00Z') });
+  await page.goto(url + path);
+  return page;
+}
 try {
   for (const engine of [chromium, webkit]) {
     const chromiumOptions = process.env.BROWSER_CHANNEL === 'bundled'
@@ -19,18 +269,22 @@ try {
       : { channel: process.env.BROWSER_CHANNEL || 'chrome' };
     const browser = await engine.launch(engine === chromium ? chromiumOptions : {});
     try {
-      const page = await browser.newPage({ viewport: { width: 768, height: 1024 }, hasTouch: true });
-      page.setDefaultTimeout(15000);
-      page.setDefaultNavigationTimeout(45000);
       const errors = [];
-      page.on('pageerror', error => { errors.push(error.message); console.error(error); });
-      page.on('request', request => { if (request.url() !== url) errors.push(request.url()); });
-      await page.addInitScript(() => {
-        for (const name of ['fetch', 'indexedDB', 'TextDecoder', 'TextEncoder']) {
-          Object.defineProperty(window, name, { value: undefined });
-        }
-      });
-      await page.goto(url);
+      const touch = await readerPage(browser, errors, 'matrix', true);
+      await touch.locator('#books button').tap();
+      await touch.locator('#content [data-word="dog"]').first().waitFor();
+      // Freeze browser time only after JSZip has opened the fixture; no wall-clock sleeps.
+      await touch.clock.pauseAt(new Date('2025-01-01T00:01:00Z'));
+      await touchMatrix(touch);
+      await touch.close();
+      const desktop = await readerPage(browser, errors, 'matrix', false);
+      await desktopMatrix(desktop);
+      await desktop.close();
+      assert.deepEqual(errors, []);
+      console.log(engine.name(), 'A2–A6: fast taps, rejection, desktop keys, local DOM and persistence passed');
+
+      // Retain actual Playwright taps and import coverage against the unmodified bundle.
+      const page = await readerPage(browser, errors, '', true);
       const tap = selector => page.locator(selector).tap();
       await tap('#books button');
       await page.locator('article span').filter({ hasText: /^dogs/ }).tap();

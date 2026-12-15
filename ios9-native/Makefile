@@ -1,0 +1,15 @@
+ARCHS = arm64
+TARGET = iphone:clang:latest:9.0
+
+include $(THEOS)/makefiles/common.mk
+
+APPLICATION_NAME = WordDrizzle
+WordDrizzle_FILES = Sources/main.m Sources/AppDelegate.m Sources/WDStorage.m \
+    Sources/WDTextLayout.m Sources/WDReaderViewController.m Sources/WDBenchLogger.m
+WordDrizzle_FRAMEWORKS = Foundation UIKit
+WordDrizzle_LIBRARIES = sqlite3
+WordDrizzle_CFLAGS = -fobjc-arc
+WordDrizzle_RESOURCE_DIRS = Resources
+WordDrizzle_INSTALL_PATH = /Applications
+
+include $(THEOS_MAKE_PATH)/application.mk

@@ -1,9 +1,9 @@
 body { background: #f7f5ed; color: #193a35; font: 17px/1.6 -apple-system, "Helvetica Neue", sans-serif; margin: 0; }
 [hidden], p:empty { display: none !important; }
 main { max-width: 760px; margin: auto; padding: 0 5% 100px; }
-header, nav, .tools { padding: 14px 0; border-bottom: 1px solid #d2d9cf; line-height: 46px; }
+header { padding: 14px 0; border-bottom: 1px solid #d2d9cf; line-height: 46px; }
 header strong, #term { font: bold 25px Georgia, serif; }
-header button, #close, #progress, #next { float: right; }
+header button, #close { float: right; }
 h1 { margin: 40px 0 0; font-size: 32px; }
 p { margin: 12px 0 20px; }
 .hint, small { color: #546865; font-size: 15px; }
@@ -22,15 +22,52 @@ button:disabled { opacity: .4; }
 #preferences label { display: block; padding: 8px 0; }
 input[type=checkbox] { height: 23px; width: 23px; vertical-align: middle; }
 textarea { display: block; width: 100%; margin: 12px 0; }
-#title { font: bold 20px Georgia, serif; margin-left: 10px; }
-#chapter { max-width: 63%; }
-article { font: 21px/2 Georgia, "Times New Roman", serif; color: #262f2b; word-wrap: break-word; }
-article span { cursor: pointer; border-radius: 3px; padding: 2px 0; }
-article em.wd-gloss { font: normal .65em sans-serif; color: #57746b; margin-left: 2px; }
-.freq { background: #f7e7af; }
-.r1 { background: #a4c9de; } .r2 { background: #b8d8e9; } .r3 { background: #c9e4f3; }
-.r4 { background: #cee7d8; } .r5 { background: #e0eee3; }
-footer, aside { position: fixed; bottom: 0; left: 0; right: 0; background: #fffef9; padding: 12px 5%; border-top: 1px solid #c9d2cc; }
+body.reading header { display: none; }
+.tools, footer {
+  display: -webkit-flex; display: flex;
+  -webkit-align-items: center; align-items: center;
+}
+.tools {
+  position: -webkit-sticky; position: sticky; top: 0; z-index: 1;
+  margin: 0 -5%; padding: 5px 5%; border-bottom: 1px solid #d2d9cf;
+  white-space: nowrap; background: #f7f5ed;
+}
+.tools button, #chapter { height: 44px; min-height: 44px; font-size: 16px; padding: 0 10px; }
+.tools button { -webkit-flex: none; flex: none; }
+.tools > * + * { margin-left: 6px; }
+#chapter, .wd-position { -webkit-flex: 1 1 0%; flex: 1 1 0%; min-width: 0; }
+#chapter { width: 0; text-overflow: ellipsis; }
+.tools .wd-toggle { width: 44px; padding: 0; font-weight: bold; }
+.wd-toggle[aria-pressed="true"] { background: #126552; color: #fff; border-color: #126552; }
+.wd-position { text-align: center; margin: 0 8px; font-size: 14px; line-height: 1.45; }
+#title, #progress { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#progress { color: #546865; }
+article {
+  font: 21px/1.35 Georgia, "Times New Roman", serif; color: #262f2b; word-wrap: break-word;
+  /* Give centered glosses room in the gutters without widening the viewport. */
+  margin: 0 -5%; padding: 0 5%; overflow: hidden;
+}
+.wd-word {
+  position: relative; display: inline-block; vertical-align: baseline;
+  padding-bottom: 1.05em; max-width: 100%; cursor: pointer;
+}
+.wd-rb { border-radius: 3px; padding: 1px 0; }
+.wd-gloss {
+  position: absolute; left: 50%; top: 100%;
+  -webkit-transform: translate(-50%, -1.35em); transform: translate(-50%, -1.35em);
+  font: normal .6em/1.1 -apple-system, "Helvetica Neue", sans-serif; color: #45665b;
+  white-space: nowrap; pointer-events: none;
+}
+/* Retain the box for the next overlap pass after a rating or rotation. */
+.wd-gloss-overlap { visibility: hidden; }
+.freq .wd-rb { background: #f7e7af; }
+.r1 .wd-rb { background: #a4c9de; } .r2 .wd-rb { background: #b8d8e9; } .r3 .wd-rb { background: #c9e4f3; }
+.r4 .wd-rb { background: #cee7d8; } .r5 .wd-rb { background: #e0eee3; }
+.hide-freq .freq .wd-rb, .hide-known .known .wd-rb { background: transparent; }
+.hide-ruby .wd-gloss { display: none; }
+.hide-ruby .wd-word { padding-bottom: 0; }
+.hide-ruby article { line-height: 1.6; }
+footer, aside { position: fixed; z-index: 1; bottom: 0; left: 0; right: 0; background: #fffef9; padding: 12px 5%; border-top: 1px solid #c9d2cc; }
 aside { max-height: 60%; overflow: auto; box-shadow: 0 -4px 26px rgba(30, 58, 47, .12); }
 #ratings button { min-width: 46px; margin: 0 5px 6px 0; }
 /* Created only in Bench; do not move the reader or intercept taps. */
@@ -39,4 +76,10 @@ aside { max-height: 60%; overflow: auto; box-shadow: 0 -4px 26px rgba(30, 58, 47
   background: rgba(25, 58, 53, .94); color: #fffef9; border-radius: 5px;
   padding: 5px 8px; font: 11px/1.35 monospace; white-space: pre-line;
 }
-@media (max-width: 520px) { header strong { font-size: 20px; } button, select { padding: 6px 9px; } }
+@media (max-width: 520px) {
+  header strong { font-size: 20px; }
+  button, select { padding: 6px 9px; }
+  .tools > * + * { margin-left: 3px; }
+  .tools button, #chapter { padding: 0 5px; }
+  .tools .wd-toggle { width: 36px; }
+}

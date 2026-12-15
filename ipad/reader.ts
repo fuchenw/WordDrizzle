@@ -27,7 +27,10 @@ namespace Ipad {
     try { localStorage.setItem(prefix + key, session[key]); } catch (_) { warn(); }
   }
 
-  const prefs = read('preferences', { size: 21, ruby: true, level: 0 });
+  const prefs = read('preferences', { size: 21, ruby: true, level: 0, showFreq: true, showKnown: true });
+  // M1–M2 preferences have no highlight switches. Only an explicit false opts out.
+  prefs.showFreq = prefs.showFreq !== false;
+  prefs.showKnown = prefs.showKnown !== false;
   const words: Words = read('words', {});
   let book: Ebook | null = null;
   let key = '';
@@ -211,7 +214,11 @@ namespace Ipad {
   }, true);
 
   function display(screen: 'shelf' | 'reader' | 'preferences') {
-    ['shelf', 'reader', 'preferences'].forEach(id => { byId(id).hidden = id !== screen; });
+    byId('shelf').hidden = screen !== 'shelf';
+    byId('reader').hidden = screen !== 'reader';
+    byId('preferences').hidden = screen !== 'preferences';
+    if (screen === 'reader') document.body.classList.add('reading');
+    else document.body.classList.remove('reading');
     byId('lookup').hidden = true;
     byId('settings').hidden = screen === 'preferences';
     status('');
@@ -241,13 +248,82 @@ namespace Ipad {
   function paintWord(span: HTMLElement, word: string) {
     const entry = owns(data.words, word) && data.words[word];
     const rating = owns(words, word) ? words[word] : '';
-    span.className = rating ? 'r' + rating : entry && entry[0] > prefs.level ? 'freq' : '';
+    const frequent = entry && entry[0] > prefs.level;
+    span.className = 'wd-word' + (rating ? ' known r' + rating : frequent ? ' freq' : '');
     const gloss = span.lastElementChild as HTMLElement;
-    const text = prefs.ruby && entry && span.className && rating !== 'w' && rating !== 'i'
+    // Retain the text even when hidden so switching layers never rebuilds words.
+    const text = entry && (rating || frequent) && rating !== 'w' && rating !== 'i'
       ? entry[1].split(/[;,；，]/)[0].slice(0, 12) : '';
-    gloss.hidden = !text;
+    if (gloss.hidden !== !text) gloss.hidden = !text;
     if (gloss.textContent !== text) gloss.textContent = text;
   }
+
+  function layoutGlosses() {
+    if (!prefs.ruby || byId('reader').hidden) return;
+    const glosses = byId('content').querySelectorAll('.wd-gloss:not([hidden])');
+    // A masked gloss uses visibility:hidden, so it can be measured again as
+    // neighbours disappear. Read all boxes before writing any changed classes.
+    const changed: Element[] = [];
+    let bottom = -Infinity;
+    let right = -Infinity;
+    for (let i = 0; i < glosses.length; i++) {
+      const gloss = glosses[i];
+      const rect = gloss.getBoundingClientRect();
+      const visible = rect.width > 0 && rect.height > 0;
+      const overlaps = visible && rect.top < bottom && rect.left < right + 2;
+      if (visible && !overlaps) {
+        right = rect.right;
+        bottom = rect.bottom;
+      }
+      if (gloss.classList.contains('wd-gloss-overlap') !== overlaps) changed.push(gloss);
+    }
+    for (let i = 0; i < changed.length; i++) changed[i].classList.toggle('wd-gloss-overlap');
+  }
+
+  let pendingResize = false;
+  window.addEventListener('resize', () => {
+    if (pendingResize || byId('reader').hidden) return;
+    pendingResize = true;
+    window.requestAnimationFrame(() => {
+      pendingResize = false;
+      layoutGlosses();
+    });
+  });
+
+  function restoreScroll(top: number) {
+    // Hiding the gloss layer can shrink the page below its old scroll offset.
+    // Reserve only the missing tail on this page, never on the next.
+    if (document.documentElement.scrollHeight - window.innerHeight < top && top > 0) {
+      document.body.style.minHeight = Math.ceil(top + window.innerHeight) + 'px';
+    }
+    if (window.pageYOffset !== top) window.scrollTo(window.pageXOffset, top);
+  }
+
+  function syncLayers() {
+    function set(layer: string, checkbox: string, enabled: boolean) {
+      if (enabled) document.body.classList.remove('hide-' + layer);
+      else document.body.classList.add('hide-' + layer);
+      byId('toggle-' + layer).setAttribute('aria-pressed', String(enabled));
+      input(checkbox).checked = enabled;
+    }
+    set('ruby', 'ruby', prefs.ruby);
+    set('freq', 'pref-freq', prefs.showFreq);
+    set('known', 'pref-known', prefs.showKnown);
+  }
+
+  type Layer = 'ruby' | 'showFreq' | 'showKnown';
+  function toggleLayer(layer: Layer) {
+    if (busy || byId('reader').hidden) return;
+    const top = window.pageYOffset;
+    prefs[layer] = !prefs[layer];
+    syncLayers();
+    save('preferences', prefs);
+    layoutGlosses();
+    restoreScroll(top);
+  }
+  bindFastTap(byId('toggle-ruby'), () => toggleLayer('ruby'));
+  bindFastTap(byId('toggle-freq'), () => toggleLayer('showFreq'));
+  bindFastTap(byId('toggle-known'), () => toggleLayer('showKnown'));
   function openWord(span: HTMLElement, touchend?: number) {
     const sample = beginSample('lookup', touchend);
     showDefinition(span.getAttribute('data-word')!);
@@ -263,15 +339,8 @@ namespace Ipad {
     const content = byId('content');
     const matches = content.querySelectorAll('span[data-word="' + selected + '"]');
     for (let i = 0; i < matches.length; i++) paintWord(matches[i] as HTMLElement, selected);
-    // Hiding repeated glosses can remove a line and clamp the scroll at the
-    // bottom. Reserve only the missing tail on this page, never on the next.
-    const current = window.pageYOffset;
-    if (current !== top) {
-      if (current < top && document.documentElement.scrollHeight - window.innerHeight < top) {
-        document.body.style.minHeight = Math.ceil(top + window.innerHeight) + 'px';
-      }
-      window.scrollTo(window.pageXOffset, top);
-    }
+    layoutGlosses();
+    restoreScroll(top);
     finishSample(sample);
   }
 
@@ -280,31 +349,38 @@ namespace Ipad {
     const content = byId('content');
     content.textContent = '';
     content.style.fontSize = prefs.size + 'px';
-    pages[position.page].split('\n').forEach(line => {
+    const lines = pages[position.page].split('\n');
+    for (let row = 0; row < lines.length; row++) {
       const paragraph = document.createElement('p');
-      line.split(/([a-zA-Z]+(?:'[a-zA-Z]+)?)/g).forEach((token, i) => {
+      const tokens = lines[row].split(/([a-zA-Z]+(?:'[a-zA-Z]+)?)/g);
+      for (let i = 0; i < tokens.length; i++) {
+        const token = tokens[i];
         if (i % 2 === 0) {
           paragraph.appendChild(document.createTextNode(token));
-          return;
+          continue;
         }
         const word = wordKey(token);
         const span = document.createElement('span');
-        span.textContent = token;
         span.setAttribute('data-word', word);
+        const base = document.createElement('span');
+        base.className = 'wd-rb';
+        base.textContent = token;
+        span.appendChild(base);
         const gloss = document.createElement('em');
         gloss.className = 'wd-gloss';
         span.appendChild(gloss);
         paintWord(span, word);
         bindFastTap(span, openWord);
         paragraph.appendChild(span);
-      });
+      }
       content.appendChild(paragraph);
-    });
+    }
     chapterMenu.selectedIndex = position.chapter;
     byId('progress').textContent = (position.page + 1) + ' / ' + pages.length + ' 页';
     input('prev').disabled = !position.chapter && !position.page;
     input('next').disabled = position.chapter === book.chapters.length - 1 && position.page === pages.length - 1;
     save(key, position);
+    layoutGlosses();
   }
 
   async function navigate(chapter: number, page: number, touchend?: number) {
@@ -380,7 +456,7 @@ namespace Ipad {
     reader.onerror = () => status('无法读取文件。');
     reader.readAsArrayBuffer(file);
   };
-  byId('back').onclick = shelf;
+  bindFastTap(byId('back'), shelf);
   function nextPage(touchend?: number) {
     if (position.page + 1 < pages.length) navigate(position.chapter, position.page + 1, touchend);
     else navigate(position.chapter + 1, 0, touchend);
@@ -397,6 +473,9 @@ namespace Ipad {
         nativeControl(event.target)) return;
     if (event.key === 'ArrowRight' || event.keyCode === 39) nextPage();
     else if (event.key === 'ArrowLeft' || event.keyCode === 37) previousPage();
+    else if (!event.repeat && (event.key === 'a' || event.keyCode === 65)) toggleLayer('ruby');
+    else if (!event.repeat && (event.key === 's' || event.keyCode === 83)) toggleLayer('showFreq');
+    else if (!event.repeat && (event.key === 'd' || event.keyCode === 68)) toggleLayer('showKnown');
     else return;
     event.preventDefault();
   });
@@ -415,14 +494,20 @@ namespace Ipad {
     input('wordbook').value = JSON.stringify({ words }, null, 2);
   }
 
-  byId('settings').onclick = () => {
+  let readingTop = 0;
+  let merged = false;
+  function settings() {
     if (busy) return;
+    readingTop = window.pageYOffset;
+    merged = false;
     display('preferences');
     input('size').value = String(prefs.size);
     input('level').value = String(prefs.level);
-    input('ruby').checked = prefs.ruby;
+    syncLayers();
     preview();
-  };
+  }
+  bindFastTap(byId('settings'), settings);
+  bindFastTap(byId('reader-settings'), settings);
   byId('merge').onclick = () => {
     try {
       const raw = input('wordbook').value.trim();
@@ -441,19 +526,39 @@ namespace Ipad {
       if (!valid.length) throw new Error();
       valid.forEach(term => { words[term.toLowerCase()] = String(parsed[term]).toLowerCase(); });
       save('words', words);
+      merged = true;
       preview();
       status('已合并 ' + valid.length + ' 条。');
     } catch (_) { status('没有有效词条，原词书保持不变。'); }
   };
-  byId('done').onclick = () => {
+  bindFastTap(byId('done'), () => {
+    const oldLevel = prefs.level;
     prefs.size = Number(input('size').value);
     prefs.level = Number(input('level').value);
     prefs.ruby = input('ruby').checked;
+    prefs.showFreq = input('pref-freq').checked;
+    prefs.showKnown = input('pref-known').checked;
+    syncLayers();
     save('preferences', prefs);
     if (book && pages.length) {
       display('reader');
-      renderPage();
+      // A merge can change token normalization. Layer and font preferences
+      // alone should keep the entire reading page, including word identities.
+      if (merged) renderPage();
+      else {
+        const content = byId('content');
+        content.style.fontSize = prefs.size + 'px';
+        if (oldLevel !== prefs.level) {
+          const tokens = content.querySelectorAll('span[data-word]');
+          for (let i = 0; i < tokens.length; i++) {
+            paintWord(tokens[i] as HTMLElement, tokens[i].getAttribute('data-word')!);
+          }
+        }
+        layoutGlosses();
+      }
+      restoreScroll(readingTop);
     } else shelf();
-  };
+  });
+  syncLayers();
   shelf();
 }

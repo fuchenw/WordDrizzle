@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import JSZip from 'jszip';
+import { formatWordbookYaml, parseWordbookFile } from '../wordbook';
 import {
   mergeNativeSync, normalizeWordKey, parseNativeSync, restoreNativeSync,
   serializeNativeSync, validateNativeSync, type NativeSyncDocument
@@ -580,4 +581,72 @@ test('U5 v1 keeps overlapping words and phrases distinct across SQLite → Web �
     const badWire = JSON.stringify({ ...received, vocab: [word(invalid, '4')] });
     assert.throws(() => mergeNativeSync(native, badWire), /word_key/);
   }
+});
+
+// Golden Web wire → v1 contract. The Node suite runs the Web codec and SQLite,
+// not the iOS Objective-C parser. YAML has no timestamp or location metadata.
+function yamlEnvelope(raw: string) {
+  const words = parseWordbookFile(raw, 'wordbook.yaml');
+  return envelope(Object.entries(words).map(([key, rating]) => word(normalizeWordKey(key), rating, 0)));
+}
+
+test('U7 Web YAML accepts all seven ratings and annotations without inventing native anchors', () => {
+  const words = { tea: '1', coffee: '2', cat: '3', dog: '4', river: '5', 'New York': 'w', 'Cafe\u0301 Noir': 'i' } as const;
+  const yaml = formatWordbookYaml(words);
+  assert.match(yaml, /^words:\n  /m);
+  assert.deepEqual(parseWordbookFile(yaml), words);
+  const annotated = '\ufeff' + yaml.replace('New York: w', "New York: 'W' # marked")
+    .replace('Noir: i', 'Noir: "I" # ignored').replace(/\n/g, '\r\n');
+  const expected = envelope([
+    word('tea', '1', 0), word('coffee', '2', 0), word('cat', '3', 0), word('dog', '4', 0),
+    word('river', '5', 0), word('new york', 'w', 0), word('café noir', 'i', 0)
+  ]);
+  assert.deepEqual(yamlEnvelope(yaml), expected);
+  assert.deepEqual(yamlEnvelope(annotated), expected);
+  for (const bad of ['# empty', 'words:\n  # empty', 'words:\n  tea: 0', 'words:\n  tea: 6', 'words:\n  tea: x']) {
+    assert.throws(() => yamlEnvelope(bad));
+  }
+  // Distinct Web phrases collide after v1 lowercase + NFC; do not silently pick a winner.
+  assert.throws(() => yamlEnvelope('words:\n  Cafe\u0301 Noir: 3\n  café noir: 5'), /duplicate primary key/);
+});
+
+test('U7 timestamp-free YAML only fills gaps and preserves UTF-16 context, progress and the backup', t => {
+  const path = sandbox(t);
+  run(path, ['--sample']);
+  const sentence = '😀\nNew York, "tea" and toast.';
+  const offset = sentence.indexOf('New York');
+  assert.equal(offset, 3);
+  const phrase = { ...word('new york', '4', 0), context_sentence: sentence, book_id: bookA,
+    chapter_index: 2, char_offset: offset };
+  const local = validateNativeSync({
+    ...envelope([phrase, word('tea', 'i', later), word('keep', 'w')], [anchor(bookA, 2, 1, offset)]),
+    source_platform: 'ios9-native'
+  });
+  const incoming = yamlEnvelope(formatWordbookYaml({ 'New York': 'w', tea: '5', 'take off': 'i', river: '2' }));
+  const { backup, merged, conflicts } = mergeNativeSync(local, incoming);
+  assert.deepEqual(conflicts.map(c => [c.key, c.reason, c.winner]), [
+    ['new york', 'same-timestamp', 'local'], ['tea', 'newer-local', 'local']
+  ]);
+  assert.deepEqual(merged.reading_progress, local.reading_progress);
+  assert.deepEqual(merged.vocab, [word('keep', 'w'), phrase, word('river', '2', 0),
+    word('take off', 'i', 0), word('tea', 'i', later)]);
+  assert.deepEqual(mergeNativeSync(merged, incoming).merged, merged);
+
+  const snapshot = path('backup-v1.json');
+  writeFileSync(snapshot, serializeNativeSync(backup), { flag: 'wx', mode: 0o400 });
+  assert.deepEqual(parseNativeSync(readFileSync(snapshot, 'utf8')), local);
+  withDb(path('user_state.sqlite'), db => {
+    const insert = db.prepare('INSERT INTO vocab VALUES (?,?,?,?,?,?,?)');
+    db.exec('BEGIN IMMEDIATE');
+    for (const row of merged.vocab) {
+      insert.run(row.word_key, row.rating, row.context_sentence, row.book_id, row.chapter_index, row.char_offset, row.updated_at);
+    }
+    db.exec('COMMIT');
+    const rows = db.prepare('SELECT * FROM vocab').all();
+    assert.deepEqual(validateNativeSync({ ...merged, vocab: rows }), merged);
+  });
+  // A later timestamped v1 document can still upgrade a YAML-only entry.
+  const upgrade = mergeNativeSync(merged, envelope([word('river', '5', later)]));
+  assert.equal(upgrade.merged.vocab.find(row => row.word_key === 'river')?.rating, '5');
+  assert.deepEqual(restoreNativeSync(backup), local);
 });

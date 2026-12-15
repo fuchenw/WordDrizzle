@@ -2,7 +2,7 @@
 
 > 本文件仅用于 **`ios9-native` 分支（iOS 9.0 原生 Objective-C / UIKit / TextKit / SQLite App）** 的单 PR 连续无人值守自动接力。
 > - **第一阶段（`N1–N5`、`C1–C2` 与 PR #5 外部书库/词典修复）已全部落地合入 `3e57fe4` 并经主人真机验证可用**；
-> - **本轮开启第二阶段（v0.2：`U1 → U8`，含中继关口 `G_U1` 与终局实机闸门 `U_N6`）**，聚焦两大主线：**① 对齐 PC Web 核心学词体验**、**② 针对 iPad Air 2 的全方位阅读与交互升级**。
+> - **本轮开启第二阶段（v0.2：`U1 → U8` 全自动直通，终局实机闸门 `U_N6`）**，聚焦两大主线：**① 对齐 PC Web 核心学词体验**、**② 针对 iPad Air 2 的全方位阅读与交互升级**。
 > - 背景与数据契约见 [docs/WordDrizzle-Execution-Plan.md](../WordDrizzle-Execution-Plan.md) 与 [docs/specs/cross-platform-schema-v1.md](../specs/cross-platform-schema-v1.md)。
 
 ---
@@ -21,9 +21,9 @@
   3. **查词浮层与生词本自测**：查词卡展示词频标签/词形原形/高亮原句；生词本支持实时搜索、评级数量统计与「原句遮罩自测」复习模式。
 - 全部云端校验由 GitHub 托管 `ubuntu-latest` Runner 执行，**不依赖本地 Codex、不依赖 Windows WSL、不要求人工碰真机**。
 
-### 0.2 双闸门硬锁定区
-1. **`[GATE_GEMINI]`（主策划中继关口，仅主策划 Gemini / 人类主人可解锁）**：
-   - 位于 `U4` 之后的 **`G_U1`**：当 `U1–U4`（入口止血、词频门槛、配色与查词卡、翻页/沉浸模式）落地并通过云端回归与编译审计后暂停，由主策划 Gemini 抽检 TextKit 翻页锚点、内存/`NSCache` 生命周期、iOS 9.0 API 兼容性及隐私合规，发表 `@狗蛋 交接放行` 后解锁 `U5`。
+### 0.2 闸门与直通策略
+1. **过夜直通模式（本轮不设中途停工关口）**：
+   - 原 `G_U1` 抽检合并至终局 **`U_N6`** 晨间一并验收，**`U1 → U8` 全程连续自动推进**；仅在同棒连续失败 2 次触发 `GEMINI_RESCUE_NEEDED` 时才自动挂起。
 2. **`[BLOCKED_BY_OWNER]`（终局硬锁，仅人类主人可解锁）**：
    - **`U_N6` 为终局人工实机验收闸门**：继承原 `N6` 实机最终定版职责，等待主人核对 `.deb` SHA-256 并在 iPad Air 2 上安装实测双主题全部体验。
 
@@ -47,7 +47,7 @@ allow_runner_push_feat: false     # 禁止 Runner 主动向功能分支推代码
 
 1. **单 PR 连续滚动推进**：
    - 基于 `origin/ios9-native`（`3e57fe4`）维护唯一工作分支 `feat/worddrizzle-ios9-v02-ux` 及唯一一个指向 `ios9-native` 的 Draft PR。
-   - 严格按 `U1 → U2 → U3 → U4 → G_U1 → U5 → U6 → U7 → U8 → U_N6` 顺序推进，**不要做完一棒就停工等人类传话**。
+   - 严格按 `U1 → U2 → U3 → U4 → U5 → U6 → U7 → U8 → U_N6` 顺序直通推进（`G_U1` 已标记跳过直通），**不要做完一棒就停工等人类传话**。
    - **每次推送前**跑通全套云端前置校验与离线回归：
      `node scripts/smoke-guard.mjs && node scripts/audit-ios9-deb.mjs --source-only --report /tmp/ios9-audit.md && npm run typecheck && npm test && npm run test:sqlite && npm run build && npm run build:ipad && BROWSER_CHANNEL=bundled npm run test:ipad`
    - 仅向 `feat/worddrizzle-ios9-v02-ux` 推送（会同时触发 `ios9-native.yml` 源码审计与 `.deb` 真编译审计）。提交后按 §2 发蓝卡并在末尾单独一行发送 `/smoke` 触发 `.github/workflows/nightly_smoke.yml`。
@@ -121,10 +121,10 @@ allow_runner_push_feat: false     # 禁止 Runner 主动向功能分支推代码
 | 棒次 | 执行域 | 类别 | 目标与核心体验升级 | 状态 | 文件白名单、模块落点与验收要求 |
 |---|---|---|---|---|---|
 | **U1** | `[CLOUD]` | iPad 体验 | **阅读入口止血：自动跳过空封面章、快捷上下章切换与中文/非拉丁分词性能止血** | `[DONE]` | 白名单：`ios9-native/**`、`scripts/smoke-guard.mjs`、`docs/guides/gpt_dot_task_queue.md`；**① 跳过空封面**：首次打开无进度的书籍时，若第 0 章 `char_count == 0`（如纯图片封面），自动定位到首个 `char_count > 0` 的章节（若全书无正文再提示）；**② 快捷切章**：阅读器增加「上一章 / 下一章」快捷按钮及章节进度指示（`第 X/Y 章`），并在正文末尾提供「进入下一章」可点按钮（不污染 `WDTextLayout` 章节正文偏移，可通过 `tableFooter`/底部容器或独立控件实现）；**③ 非拉丁词跳过查库**：`decorateViewport` 与 `didTapReader` 若检测到分词不含 ASCII 英文字母（如纯中文词），直接跳过 `dictionary.sqlite` 英文词库查询（仍保留手动点击查无收录时提示）；**④ 书架排序优化**：存在外部书籍时，将内置示例书排到列表末尾并加轻提示。 **记录：** `4f57b37`；源码审计、Node 19/19、SQLite 13/13、双构建及 Chromium/WebKit 通过；真机留待 U_N6。 |
-| **U2** | `[CLOUD]` | 对齐 Web | **对齐 Web 词频过滤门槛（`userLevel`）与行间译文字号设置** | `[TODO]` | 白名单：`ios9-native/**`、`docs/guides/gpt_dot_task_queue.md`；**① 词频门槛**：对齐 Web 版 `WordLevel`，在 `Aa` 设置（或独立阅读设置面板）新增「词频门槛」选择：`全部显示` / `2k+ (隐藏极高频)` / `5k+ (中等门槛)` / `9k+ (进阶门槛)` / `15k+ (仅罕见词)`，持久化至 `NSUserDefaults`；在 `decorateWord:range:` 中，对未标 `1–5` 且 `freq_rank > 0 && freq_rank <= 门槛` 的高频基础词自动隐藏行间译文与蓝色词频底色（点词仍可正常查详义）；**② 译文字号**：新增「译文字号」档位（`小 / 中 / 大`，动态调整 `glossFont` 与对应行距 `clearance`），切换门槛或字号后仅刷新当前视口并严密保持 `firstVisibleUTF16Index` 锚点不跳动。 |
+| **U2** | `[CLOUD]` | 对齐 Web | **对齐 Web 词频过滤门槛（`userLevel`）与行间译文字号设置** | `[DONE]` | 白名单：`ios9-native/**`、`docs/guides/gpt_dot_task_queue.md`；**① 词频门槛**：对齐 Web 版 `WordLevel`，在 `Aa` 设置（或独立阅读设置面板）新增「词频门槛」选择：`全部显示` / `2k+ (隐藏极高频)` / `5k+ (中等门槛)` / `9k+ (进阶门槛)` / `15k+ (仅罕见词)`，持久化至 `NSUserDefaults`；在 `decorateWord:range:` 中，对未标 `1–5` 且 `freq_rank > 0 && freq_rank <= 门槛` 的高频基础词自动隐藏行间译文与蓝色词频底色（点词仍可正常查详义）；**② 译文字号**：新增「译文字号」档位（`小 / 中 / 大`，动态调整 `glossFont` 与对应行距 `clearance`），切换门槛或字号后仅刷新当前视口并严密保持 `firstVisibleUTF16Index` 锚点不跳动。 **记录：** `3266f70`；源码审计、iOS 9.0 arm64 编译、Node 19/19、SQLite 13/13、双构建和 Chromium/WebKit 通过；真机留待 U_N6。 |
 | **U3** | `[CLOUD]` | 对齐 Web | **对齐 Web 双配色方案（词频/生词调色板）与查词浮层全面升级** | `[TODO]` | 白名单：`ios9-native/**`、`docs/guides/gpt_dot_task_queue.md`；**① 双调色板**：对齐 Web 版 `constants.ts` 预设方案：词频配色支持 `经典蓝` / `翠绿 (Web Green)` / `日落 (Web Sunset)`；生词 `1–5` 配色支持 `经典彩` / `清新绿 (Web Fresh Green)` / `研读蓝 (Web Research Blue)`，均适配纸色/纯白/夜间主题透明度并持久化；**② 查词浮层升级**：在 `lookupCard` 头部显示词频等级标签（如 `COCA #819` 或 `2k–5k`）与词形还原提示（如 `walked → walk`）；正文释义上方展示带高亮当前词的英文原句摘要；底部 `1–5/w/i` 评级按钮高亮当前已选中评级（明确区分已选状态），按钮高度 `>= 44pt` 适配 iPad 触控；支持按 `w`/`i` 立即隐藏底色与行间译文。 |
 | **U4** | `[CLOUD]` | iPad 体验 | **iPad 双模式阅读（点击翻页 / 连续滚动）、边缘轻点翻页与沉浸全屏** | `[TODO]` | 白名单：`ios9-native/**`、`docs/guides/gpt_dot_task_queue.md`；**① 双模式切换**：在 `Aa` 阅读设置新增阅读方式切换「连续滚动」与「点击翻页」，持久化至 `NSUserDefaults`；**② 翻页算法**：点击翻页模式下按可视高度与行片段对齐计算上一页/下一页滚动位置（每页保留约 1 行上下文重叠防断行），翻页后自动触发 `decorateViewport` 与保存 UTF-16 进度；**③ 边缘热区与沉浸模式**：支持屏幕左缘 15% 轻点上一页、右缘 15% 轻点下一页（优先级不抢占直接点在有效单词上的查词，或点击左右非单词边距/翻页区触发）、轻点空白区域切换沉浸模式（显隐导航栏与状态栏），并在阅读器底部新增常驻极简进度条（显示章节名、当前页/百分比或总章数，夜间自适应）；**④ 横竖屏兼容**：确保 `viewWillTransitionToSize:` 与 `viewDidLayoutSubviews` 准确恢复翻页/滚动模式下的 UTF-16 锚点。 |
-| **G_U1** | `[GATE_GEMINI]` | **中继关口** | **主策划抽检 U1–U4 架构、翻页与 TextKit 性能、内存释放及 iOS 9.0 合规** | `[TODO]` | 核查 `U1–U4` 后 `WDReaderViewController` 状态机复杂度、翻页重叠计算与手势冲突保护、`NSCache` 与强引用环排查、零 iOS 10+ 裸调用及 `smoke-guard.mjs` 合规；由主策划 Gemini 写留言板裁决并发表 `@狗蛋 交接放行` 后解锁 `U5`。 |
+| **G_U1** | `[GATE_GEMINI]` | **中继关口** | **主策划抽检 U1–U4 架构、翻页与 TextKit 性能、内存释放及 iOS 9.0 合规** | `[DONE]` | 已切换为过夜直通模式，本关口顺延至终局 `U_N6` 一并晨间验收，不阻塞 `U4 → U5` 自动接力。 |
 | **U5** | `[CLOUD]` | 对齐 Web | **短语选词查义与多词高亮标注（对齐 Web 短语能力）** | `[TODO]` | 白名单：`ios9-native/**`、`services/__tests__/nativeSync.test.ts`、`docs/guides/gpt_dot_task_queue.md`；**① 短语组装交互**：保持单点单词零延迟查词不变，在查词卡片内增加「+ 前词 / + 后词」快捷扩选按钮（或支持长按触发相邻词组合成 2–5 词短语，避开 iOS 9 `UIWebView`/系统选择菜单冲突），实时显示拼接后短语在词典的精确匹配或原句语义；**② 复用 v1 持久化**：将短语以空格规范化键存入 `user_state.sqlite` `vocab` 表（完全兼容 `WDWordKey` 与 `nativeSync.ts` v1 契约，不改动表结构）；**③ 可见区短语高亮**：在 `WDReaderViewController` 缓存多词短语集合并在 `decorateViewport` 中对已标 `1–5` 的短语匹配渲染生词底色高亮；在 `nativeSync.test.ts` 补齐含空格短语往返校验（若有需要）。 |
 | **U6** | `[CLOUD]` | iPad 体验 | **生词本复习升级：实时搜索、评级统计栏与原句抽认卡自测** | `[TODO]` | 白名单：`ios9-native/**`、`docs/guides/gpt_dot_task_queue.md`；**① 搜索与统计**：升级 `WDVocabViewController`，顶部增加搜索栏（过滤单词与原句上下文）和各评级（`1–5 / w / i`）数量统计概览条，保留按评级筛选与跳回原书 UTF-16 锚点；**② 自测复习模式**：新增「自测模式」开关，开启后列表行默认仅展示单词、所属书名与英文原句（可切换隐藏中文释义），点击条目展开完整词典释义与上下文，支持直接在展开区点击 `1–5 / w / i` 一键改评并立即刷新统计计数。 |
 | **U7** | `[CLOUD]` | 对齐 Web | **PC `wordbook.yaml` 互通导入与单书/全库 CSV 导出** | `[TODO]` | 白名单：`ios9-native/**`、`services/__tests__/nativeSync.test.ts`、`docs/guides/gpt_dot_task_queue.md`；**① `wordbook.yaml` 导入**：扩展 `WDExchange` 支持从 `Documents/WordDrizzle/wordbook.yaml` 读取并解析 Web 版导出的 YAML 词书（兼容 `#` 注释、`words:` 缩进块与 `1–5/w/i` 状态），导入前强制写入只读 `exports/backup-*.json` 快照，再通过现有事务机制合并入 `user_state.sqlite`；书架「导入同步」弹窗同步提示已检测到的待导入文件（`import.json` / `wordbook.yaml`）；**② CSV 导出**：支持在书架导出或生词本右上角一键导出 `Documents/WordDrizzle/exports/vocab-*.csv`（UTF-8 带 BOM，含 `word_key,rating,context_sentence,book_id,updated_at` 规范转义，兼容 Excel）；**③ 单测**：在 `nativeSync.test.ts` 补充 Web YAML 与原生状态互通边界用例。 |

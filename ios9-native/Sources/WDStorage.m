@@ -786,6 +786,39 @@ static void WDStateError(NSError **error, NSInteger code, NSString *message)
     return result;
 }
 
+- (NSDictionary<NSString *, NSString *> *)ratingsForPhraseKeys:(NSArray<NSString *> *)keys
+{
+    if (!_state || !keys.count) return @{};
+    // Reuse one bounded primary-key query. Clear bindings so an incomplete last
+    // batch cannot inherit earlier keys. No context or full vocabulary scan.
+    NSUInteger width = MIN(keys.count, 128u);
+    NSMutableString *sql = [NSMutableString stringWithString:@"SELECT word_key,rating FROM vocab WHERE word_key IN (?"];
+    for (NSUInteger i = 1; i < width; ++i) [sql appendString:@",?"];
+    [sql appendString:@") AND rating IN ('1','2','3','4','5')"];
+
+    sqlite3_stmt *statement = NULL;
+    BOOL ok = sqlite3_prepare_v2(_state, sql.UTF8String, -1, &statement, NULL) == SQLITE_OK;
+    NSMutableDictionary *matches = [NSMutableDictionary dictionary];
+    for (NSUInteger base = 0; ok && base < keys.count; base += width) {
+        @autoreleasepool {
+            ok = sqlite3_reset(statement) == SQLITE_OK && sqlite3_clear_bindings(statement) == SQLITE_OK;
+            NSUInteger count = MIN(width, keys.count - base);
+            for (NSUInteger i = 0; ok && i < count; ++i) {
+                NSString *key = keys[base + i];
+                if ([key containsString:@" "]) ok = WDBindText(statement, (int)i + 1, key);
+            }
+            int status;
+            while (ok && (status = sqlite3_step(statement)) == SQLITE_ROW) {
+                NSString *key = WDText(statement, 0), *rating = WDText(statement, 1);
+                if (key.length && rating.length) matches[key] = rating;
+            }
+            ok = ok && status == SQLITE_DONE;
+        }
+    }
+    sqlite3_finalize(statement);
+    return ok ? [matches copy] : @{};
+}
+
 - (BOOL)saveRating:(NSString *)rating forWord:(NSString *)word contextSentence:(NSString *)contextSentence
          chapterID:(NSInteger)chapterID charOffset:(NSUInteger)charOffset
 {

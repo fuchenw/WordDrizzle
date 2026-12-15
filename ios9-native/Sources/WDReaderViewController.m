@@ -44,6 +44,44 @@ static BOOL WDHasASCIILetter(NSString *word) {
     return NO;
 }
 
+enum { WDMaxPhraseWords = 5, WDPhraseMargin = 256 };
+
+// Only horizontal whitespace can join two tokens. Never cross punctuation,
+// a paragraph break, or two touching tokens split by the tokenizer.
+static BOOL WDCanJoin(NSString *text, NSRange left, NSRange right) {
+    NSUInteger end = NSMaxRange(left);
+    if (end >= right.location) return NO;
+    NSCharacterSet *space = [NSCharacterSet whitespaceCharacterSet];
+    for (NSUInteger i = end; i < right.location; ++i)
+        if (![space characterIsMember:[text characterAtIndex:i]]) return NO;
+    return YES;
+}
+
+// Probing the two buttons must not scan the chapter. Reject a token clipped
+// by the search bound rather than making a key out of a partial word.
+static NSRange WDNeighbor(NSString *text, NSRange sentence, NSRange selection, BOOL before) {
+    NSRange none = NSMakeRange(NSNotFound, 0);
+    NSUInteger start = before ? selection.location - MIN(selection.location - sentence.location, WDPhraseMargin)
+                              : NSMaxRange(selection);
+    NSUInteger end = before ? selection.location : MIN(NSMaxRange(sentence), start + WDPhraseMargin);
+    if (start >= end) return none;
+    NSRange search = [text rangeOfComposedCharacterSequencesForRange:NSMakeRange(start, end - start)];
+    __block NSRange result = none;
+    [text enumerateSubstringsInRange:search options:NSStringEnumerationByWords |
+        NSStringEnumerationSubstringNotRequired | (before ? NSStringEnumerationReverse : 0)
+        usingBlock:^(NSString *substring, NSRange word, NSRange enclosing, BOOL *stop) {
+            *stop = YES;
+            if (before) {
+                if (word.location == search.location && search.location > sentence.location) return;
+                if (WDCanJoin(text, word, selection)) result = word;
+            } else {
+                if (NSMaxRange(word) == NSMaxRange(search) && NSMaxRange(search) < NSMaxRange(sentence)) return;
+                if (WDCanJoin(text, selection, word)) result = word;
+            }
+        }];
+    return result;
+}
+
 static NSString *WDShortGloss(NSString *brief) {
     NSCharacterSet *separators = [NSCharacterSet characterSetWithCharactersInString:@";；,，\r\n"];
     brief = [brief stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -134,6 +172,10 @@ static NSString *WDDefinition(NSDictionary *entry) {
 @property (nonatomic, strong) UILabel *lookupExcerpt;
 @property (nonatomic, strong) UIStackView *lookupRatings;
 @property (nonatomic) NSRange lookupSentence;
+@property (nonatomic) NSUInteger lookupWordCount;
+@property (nonatomic, strong) UIButton *extendLeft;
+@property (nonatomic, strong) UIButton *extendRight;
+@property (nonatomic, copy, nullable) NSDictionary<NSValue *, NSString *> *phraseHighlights;
 @property (nonatomic, strong) UITextView *lookupDefinition;
 @property (nonatomic, strong) UILabel *lookupRating;
 @property (nonatomic, strong) WDGlossLayoutManager *glossLayout;
@@ -783,6 +825,16 @@ static NSString *WDDefinition(NSDictionary *entry) {
     rating.accessibilityIdentifier = @"wd.rating.current";
     [card addSubview:rating];
 
+    self.extendLeft = [self chapterButton:@"+ 前词" identifier:@"wd.lookup.previous" action:@selector(extendLookup:)];
+    self.extendRight = [self chapterButton:@"+ 后词" identifier:@"wd.lookup.next" action:@selector(extendLookup:)];
+    self.extendLeft.accessibilityLabel = @"向前扩选一个词";
+    self.extendRight.accessibilityLabel = @"向后扩选一个词";
+    UIStackView *expand = [[UIStackView alloc] initWithArrangedSubviews:@[self.extendLeft, self.extendRight]];
+    expand.translatesAutoresizingMaskIntoConstraints = NO;
+    expand.distribution = UIStackViewDistributionFillEqually;
+    expand.spacing = 8;
+    [card addSubview:expand];
+
     UIStackView *ratings = [[UIStackView alloc] initWithFrame:CGRectZero];
     ratings.translatesAutoresizingMaskIntoConstraints = NO;
     ratings.distribution = UIStackViewDistributionFillEqually;
@@ -816,7 +868,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
     [NSLayoutConstraint activateConstraints:@[
         [card.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [card.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [card.heightAnchor constraintGreaterThanOrEqualToConstant:242],
+        [card.heightAnchor constraintGreaterThanOrEqualToConstant:270],
         [card.topAnchor constraintGreaterThanOrEqualToAnchor:self.topLayoutGuide.bottomAnchor],
         [word.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:18],
         [word.trailingAnchor constraintLessThanOrEqualToAnchor:rank.leadingAnchor constant:-12],
@@ -834,10 +886,14 @@ static NSString *WDDefinition(NSDictionary *entry) {
         [definition.topAnchor constraintEqualToAnchor:excerpt.bottomAnchor constant:10],
         [definition.leadingAnchor constraintEqualToAnchor:word.leadingAnchor],
         [definition.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-18],
-        [rating.topAnchor constraintEqualToAnchor:definition.bottomAnchor constant:7],
+        [expand.topAnchor constraintEqualToAnchor:definition.bottomAnchor constant:2],
+        [expand.trailingAnchor constraintEqualToAnchor:definition.trailingAnchor],
+        [expand.heightAnchor constraintEqualToConstant:44],
+        [expand.widthAnchor constraintEqualToConstant:164],
+        [rating.centerYAnchor constraintEqualToAnchor:expand.centerYAnchor],
         [rating.leadingAnchor constraintEqualToAnchor:word.leadingAnchor],
-        [rating.trailingAnchor constraintEqualToAnchor:definition.trailingAnchor],
-        [ratings.topAnchor constraintEqualToAnchor:rating.bottomAnchor constant:2],
+        [rating.trailingAnchor constraintEqualToAnchor:expand.leadingAnchor constant:-4],
+        [ratings.topAnchor constraintEqualToAnchor:expand.bottomAnchor constant:2],
         [ratings.leadingAnchor constraintEqualToAnchor:word.leadingAnchor],
         [ratings.trailingAnchor constraintEqualToAnchor:definition.trailingAnchor],
         [ratings.heightAnchor constraintEqualToConstant:44],
@@ -862,6 +918,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.preparedRange = NSMakeRange(0, 0);
     self.status.hidden = YES;
     self.chapterLayout = nil;
+    self.phraseHighlights = nil;
     [self.body replaceCharactersInRange:NSMakeRange(0, self.body.length) withString:@""];
     self.reader.contentInset = UIEdgeInsetsZero;
     self.reader.contentOffset = CGPointZero;
@@ -925,6 +982,15 @@ static NSString *WDDefinition(NSDictionary *entry) {
 - (void)willResignActive:(NSNotification *)notification {
     (void)notification;
     [self persistVisiblePosition];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    // A rating can change outside this reader (e.g. a vocabulary review).
+    self.phraseHighlights = nil;
+    self.preparedRange = NSMakeRange(0, 0);
+    [self.summaries removeAllObjects];
+    [self queueDecoration];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
@@ -1003,6 +1069,42 @@ static NSString *WDDefinition(NSDictionary *entry) {
     else [self.body removeAttribute:NSBackgroundColorAttributeName range:range];
 }
 
+// Match only the buffered viewport. Store the winning spans, not all n-grams
+// or a snapshot of the user's vocabulary. Longer matches win; ties go left.
+- (NSDictionary<NSValue *, NSString *> *)phraseMatches:(NSArray<NSString *> *)keys
+                                                ranges:(NSArray<NSValue *> *)ranges {
+    NSMutableOrderedSet *candidates = [NSMutableOrderedSet orderedSet];
+    NSMutableArray<NSMutableArray *> *buckets = [NSMutableArray array];
+    for (NSUInteger n = 2; n <= WDMaxPhraseWords; n++) [buckets addObject:[NSMutableArray array]];
+    for (NSUInteger i = 0; i < keys.count; ++i) {
+        NSString *phrase = keys[i];
+        NSRange span = ranges[i].rangeValue;
+        for (NSUInteger j = i + 1; j < MIN(i + WDMaxPhraseWords, keys.count); ++j) {
+            NSRange next = ranges[j].rangeValue;
+            if (!WDCanJoin(self.chapterLayout.text, span, next)) break;
+            span = NSUnionRange(span, next);
+            phrase = [NSString stringWithFormat:@"%@ %@", phrase, keys[j]];
+            [candidates addObject:phrase];
+            [buckets[j - i - 1] addObject:@[phrase, [NSValue valueWithRange:span]]];
+        }
+    }
+    NSDictionary *ratings = [self.storage ratingsForPhraseKeys:candidates.array];
+    if (!ratings.count) return @{};
+    NSMutableDictionary *matches = [NSMutableDictionary dictionary];
+    NSMutableIndexSet *used = [NSMutableIndexSet indexSet];
+    for (NSArray *bucket in buckets.reverseObjectEnumerator) {
+        for (NSArray *pair in bucket) {
+            NSString *rating = ratings[pair[0]];
+            if (!rating) continue;
+            NSRange span = [pair[1] rangeValue];
+            if ([used intersectsIndexesInRange:span]) continue;
+            [used addIndexesInRange:span];
+            matches[pair[1]] = rating;
+        }
+    }
+    return matches;
+}
+
 - (void)decorateViewport:(BOOL)force matchingKey:(NSString *)key {
     if (!self.body.length || self.pendingRestore || self.preparing || CGRectIsEmpty(self.reader.bounds)) return;
     self.preparing = YES;
@@ -1021,6 +1123,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
         return;
     }
     if (!prepared) {
+        self.phraseHighlights = nil;
         CGRect expanded = CGRectInset(box, 0, -CGRectGetHeight(box) / 2);
         NSRange more = [self.glossLayout glyphRangeForBoundingRect:expanded inTextContainer:container];
         self.preparedRange = more.length && more.location != NSNotFound ?
@@ -1036,13 +1139,20 @@ static NSString *WDDefinition(NSDictionary *entry) {
     // A word split by a soft wrap can straddle the prefetch window. Search
     // only a bounded margin for whitespace, never an entire long paragraph.
     NSCharacterSet *space = [NSCharacterSet whitespaceAndNewlineCharacterSet];
-    NSUInteger start = self.preparedRange.location, end = NSMaxRange(self.preparedRange);
+    // Include phrase context beyond both edges, even for soft line wraps.
+    NSUInteger start = self.preparedRange.location - MIN(WDPhraseMargin, self.preparedRange.location);
+    NSUInteger end = MIN(text.length, NSMaxRange(self.preparedRange) + WDPhraseMargin);
     NSUInteger limit = MIN(128, start);
     while (limit && ![space characterIsMember:[text characterAtIndex:start - 1]]) { start--; limit--; }
     limit = MIN(128, text.length - end);
     while (limit && ![space characterIsMember:[text characterAtIndex:end]]) { end++; limit--; }
     NSRange words = [text rangeOfComposedCharacterSequencesForRange:NSMakeRange(start, end - start)];
+    BOOL collect = self.layers[2].selected && !self.phraseHighlights;
+    NSMutableArray *keys = collect ? [NSMutableArray array] : nil;
+    NSMutableArray *ranges = collect ? [NSMutableArray array] : nil;
     [self.body beginEditing];
+    // Also clear spaces previously covered by a rated phrase.
+    if (!key) [self.body removeAttribute:NSBackgroundColorAttributeName range:words];
     [text enumerateSubstringsInRange:words
         options:NSStringEnumerationByWords | NSStringEnumerationSubstringNotRequired
         usingBlock:^(NSString *substring, NSRange range, NSRange enclosing, BOOL *stop) {
@@ -1050,9 +1160,23 @@ static NSString *WDDefinition(NSDictionary *entry) {
                 if ((range.location == start && start && ![space characterIsMember:[text characterAtIndex:start - 1]]) ||
                     (NSMaxRange(range) == end && end < text.length && ![space characterIsMember:[text characterAtIndex:end]])) return;
                 NSString *word = [self.chapterLayout wordKeyForRange:range];
-                if (word && (!key || [word isEqualToString:key])) [self decorateWord:word range:range];
+                if (!word) return;
+                if (collect) {
+                    [keys addObject:word];
+                    [ranges addObject:[NSValue valueWithRange:range]];
+                }
+                if (!key || [word isEqualToString:key]) [self decorateWord:word range:range];
             }
         }];
+    if (collect) self.phraseHighlights = [self phraseMatches:keys ranges:ranges];
+    if (self.layers[2].selected) {
+        for (NSValue *span in self.phraseHighlights) {
+            NSInteger grade = self.phraseHighlights[span].integerValue;
+            if (grade >= 1 && grade <= 5)
+                [self.body addAttribute:NSBackgroundColorAttributeName value:self.vocabColors[grade - 1]
+                    range:span.rangeValue];
+        }
+    }
     [self.body endEditing];
     // Decoration never changes typography. Preserve even a partially visible
     // first line instead of snapping to a page or rebuilding the text view.
@@ -1137,7 +1261,8 @@ static NSString *WDDefinition(NSDictionary *entry) {
         return;
     }
     [self.summaries removeObjectForKey:key];
-    [self decorateViewport:YES matchingKey:key];
+    if (self.lookupWordCount > 1) self.phraseHighlights = nil;
+    [self decorateViewport:YES matchingKey:self.lookupWordCount > 1 ? nil : key];
     [self updateRatingLabel:rating];
 }
 
@@ -1153,6 +1278,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
 - (void)hideLookup {
     [self clearWordHighlight];
     self.lookupKey = nil;
+    self.lookupWordCount = 0;
     self.lookupCard.hidden = YES;
     self.lookupDefinition.text = @"";
     self.lookupExcerpt.attributedText = nil;
@@ -1194,15 +1320,36 @@ static NSString *WDDefinition(NSDictionary *entry) {
         return;
     }
 
+    [self showLookup:key range:range count:1 startedAt:started];
+}
+
+- (void)extendLookup:(UIButton *)button {
+    if (!self.lookupKey || self.lookupWordCount >= WDMaxPhraseWords || self.rotating || self.preparing ||
+        self.pendingRestore || self.lookupCard.hidden) return;
+    NSTimeInterval started = [WDBenchLogger now];
+    BOOL before = button == self.extendLeft;
+    NSRange next = WDNeighbor(self.chapterLayout.text, self.lookupSentence, self.highlightedWord, before);
+    NSString *word = [self.chapterLayout wordKeyForRange:next];
+    if (!word) return;
+    NSString *phrase = before ? [NSString stringWithFormat:@"%@ %@", word, self.lookupKey]
+                              : [NSString stringWithFormat:@"%@ %@", self.lookupKey, word];
+    [self showLookup:phrase range:NSUnionRange(next, self.highlightedWord)
+        count:self.lookupWordCount + 1 startedAt:started];
+}
+
+- (void)showLookup:(NSString *)key range:(NSRange)range count:(NSUInteger)count startedAt:(NSTimeInterval)started {
     [self clearWordHighlight];
     [self.body addAttribute:NSUnderlineStyleAttributeName value:@(NSUnderlineStyleSingle) range:range];
+    self.lookupWordCount = count;
     self.highlightedWord = range;
     self.lookupKey = key;
 
     NSArray<NSDictionary<NSString *, id> *> *definitions = WDHasASCIILetter(key) ?
         [self.storage definitionsForWord:key] : nil;
     NSDictionary *entry = definitions.firstObject;
-    NSString *word = [self.chapterLayout.text substringWithRange:range];
+    // Never substitute a lemma or a constituent's entry for a phrase.
+    if (count > 1 && ![entry[@"headword"] isEqualToString:key]) entry = nil;
+    NSString *word = count > 1 ? key : [self.chapterLayout.text substringWithRange:range];
     NSString *lemma = [entry[@"lemma"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     BOOL showLemma = lemma.length && [lemma caseInsensitiveCompare:key] != NSOrderedSame;
     self.lookupWord.text = showLemma ? [NSString stringWithFormat:@"%@ → %@", word, lemma] : word;
@@ -1214,7 +1361,12 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.lookupRank.text = ranked ? [NSString stringWithFormat:@"  词频 #%@  ", rank] : @"";
     self.lookupRank.accessibilityLabel = ranked ? [NSString stringWithFormat:@"词频排名 %@", rank] : nil;
     [self showLookupContext:range];
-    self.lookupDefinition.text = WDDefinition(entry);
+    self.extendLeft.enabled = count < WDMaxPhraseWords &&
+        WDNeighbor(self.chapterLayout.text, self.lookupSentence, range, YES).length > 0;
+    self.extendRight.enabled = count < WDMaxPhraseWords &&
+        WDNeighbor(self.chapterLayout.text, self.lookupSentence, range, NO).length > 0;
+    self.lookupDefinition.text = count > 1 && !entry ? @"词典未收录此短语。可参考上方原句，直接标记。"
+                                                     : WDDefinition(entry);
     [self.lookupDefinition setContentOffset:CGPointZero animated:NO];
     [self updateRatingLabel:[self.storage ratingForWord:key]];
     self.lookupCard.hidden = NO;

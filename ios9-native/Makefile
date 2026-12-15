@@ -5,7 +5,8 @@ include $(THEOS)/makefiles/common.mk
 
 APPLICATION_NAME = WordDrizzle
 WordDrizzle_FILES = Sources/main.m Sources/AppDelegate.m Sources/WDStorage.m \
-    Sources/WDTextLayout.m Sources/WDReaderViewController.m Sources/WDBenchLogger.m
+    Sources/WDBookshelfViewController.m Sources/WDTextLayout.m \
+    Sources/WDReaderViewController.m Sources/WDBenchLogger.m
 WordDrizzle_FRAMEWORKS = Foundation UIKit
 WordDrizzle_LIBRARIES = sqlite3
 WordDrizzle_CFLAGS = -fobjc-arc

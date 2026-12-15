@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -42,7 +42,7 @@ function run(path: ReturnType<typeof sandbox>, flags: string[], name = 'content.
   });
 }
 
-async function writeEpub(path: string, changed = false, wrapped = false) {
+async function writeEpub(path: string, changed = false, wrapped = false, toc?: 'ncx' | 'nav' | 'unsafe-spine') {
   const zip = new JSZip();
   const date = new Date('2020-01-01T00:00:00Z');
   const file = (name: string, text: string) => zip.file(name, text, { date });
@@ -51,16 +51,35 @@ async function writeEpub(path: string, changed = false, wrapped = false) {
     <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
       <rootfiles><rootfile full-path="book/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
     </container>`);
-  file('book/content.opf', `<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
+  const ncx = toc === 'ncx';
+  const openingHref = toc === 'unsafe-spine' ? '%2E%2E/%2E%2E/book/opening.xhtml' : 'opening.xhtml';
+  file('book/content.opf', `<package xmlns="http://www.idpf.org/2007/opf" version="${ncx ? '2.0' : '3.0'}" unique-identifier="id">
     <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
       <dc:identifier id="id">test-native</dc:identifier><dc:title>Synthetic Walk</dc:title><dc:creator>Test Author</dc:creator>
     </metadata>
     <manifest>
       <item id="late" href="late.xhtml" media-type="application/xhtml+xml"/>
-      <item id="first" href="opening.xhtml" media-type="application/xhtml+xml"/>
+      <item id="first" href="${openingHref}" media-type="application/xhtml+xml"/>
+      ${ncx ? '<item id="n" href="toc/toc.ncx" media-type="application/x-dtbncx+xml"/>' : ''}
+      ${toc === 'nav' ? '<item id="n" href="toc/nav.xhtml" properties="nav" media-type="application/xhtml+xml"/>' : ''}
     </manifest>
-    <spine><itemref idref="first"/><itemref idref="late"/></spine>
+    <spine${ncx ? ' toc="n"' : ''}><itemref idref="first"/><itemref idref="late"/></spine>
   </package>`);
+  // Navigation order differs from spine order; targets are relative to the TOC, not the OPF.
+  if (ncx) file('book/toc/toc.ncx', `<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/"><navMap>
+    <navPoint id="two"><navLabel><text>Nightfall</text></navLabel><content src="../late.xhtml#end"/>
+      <navPoint id="one"><navLabel><text>Tea &amp; Dawn</text></navLabel><content src="../%6Fpening.xhtml#start"/></navPoint>
+    </navPoint></navMap></ncx>`);
+  if (toc === 'nav') file('book/toc/nav.xhtml', `<html xmlns="http://www.w3.org/1999/xhtml"
+    xmlns:epub="http://www.idpf.org/2007/ops"><body>
+    <nav epub:type="landmarks"><a href="../opening.xhtml">Wrong nav</a></nav>
+    <nav epub:type="toc"><ol>
+      <li><a href="../../../book/opening.xhtml">Escaped</a></li>
+      <li><a href="https://example.invalid/book/opening.xhtml">External</a></li>
+      <li><a href="../late.xhtml#end">Nightfall</a><ol>
+        <li><a href="../%6Fpening.xhtml#start">Tea &amp; <em>Dawn</em></a></li>
+      </ol></li>
+    </ol></nav></body></html>`);
   const opening = wrapped ? '<span>Hi</span>   😀   <ruby>世界<rt>Ignored gloss</rt></ruby>.' : paragraph;
   const page = (title: string, body: string) =>
     `<html xmlns="http://www.w3.org/1999/xhtml"><head><title>${title}</title></head><body>${body}</body></html>`;
@@ -163,6 +182,128 @@ test('existing learning state survives both successful content replacement and f
       book_id: bookA, chapter_index: 2, para_index: 4, char_offset: 17, updated_at: early
     });
   });
+});
+
+function starDict(path: ReturnType<typeof sandbox>, entries: [string, string][]) {
+  const records: Buffer[] = [], definitions: Buffer[] = [];
+  let offset = 0;
+  for (const [word, text] of entries) {
+    const bytes = Buffer.from(text);
+    const range = Buffer.alloc(8);
+    range.writeUInt32BE(offset, 0);
+    range.writeUInt32BE(bytes.length, 4);
+    records.push(Buffer.from(word + '\0'), range);
+    definitions.push(bytes);
+    offset += bytes.length;
+  }
+  writeFileSync(path('test.idx'), Buffer.concat(records));
+  writeFileSync(path('test.dict'), Buffer.concat(definitions));
+  return (output = 'dictionary.sqlite', ...extra: string[]) => JSON.parse(execFileSync(process.execPath, [
+    cli, '--idx', path('test.idx'), '--dict', path('test.dict'), '--dictionary', path(output), ...extra
+  ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
+}
+
+test('StarDict CLI imports byte ranges, merges normalized senses and optionally joins COCA ranks', t => {
+  const path = sandbox(t);
+  const longLine = '灯'.repeat(63) + '😀尾';
+  const convert = starDict(path, [
+    ['CAFE\u0301', '咖啡馆\nA café.'], ['café', '咖啡'], ['tea', longLine], ['toast', '烤面包']
+  ]);
+  assert.equal(convert().entries, 3);
+  withDb(path('dictionary.sqlite'), db => {
+    assert.equal(db.prepare('SELECT count(freq_rank) n FROM dictionary').get()?.n, 0);
+  }, true);
+  writeFileSync(path('coca.json'), JSON.stringify({ café: 234, toast: 123 }));
+  assert.equal(convert('dictionary.sqlite', '--frequency', path('coca.json')).entries, 3);
+  withDb(path('dictionary.sqlite'), db => {
+    assert.equal(db.prepare('PRAGMA application_id').get()?.application_id, 0x57444449);
+    assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 1);
+    assert.equal(db.prepare('PRAGMA integrity_check').get()?.integrity_check, 'ok');
+    const lookup = db.prepare('SELECT * FROM dictionary WHERE headword = ?');
+    assert.deepEqual({ ...lookup.get('café') }, {
+      headword: 'café', lemma: 'café', freq_rank: 234, brief_zh: '咖啡馆', detail_text: '咖啡馆\nA café.\n咖啡'
+    });
+    assert.equal(lookup.get('tea')?.brief_zh, '灯'.repeat(63) + '😀');
+    assert.equal(lookup.get('tea')?.detail_text, longLine);
+    assert.equal(lookup.get('tea')?.freq_rank, null);
+    assert.equal(lookup.get('toast')?.freq_rank, 123);
+    assert.equal(db.prepare("SELECT name FROM sqlite_master WHERE name IN ('vocab','reading_progress','chapters')").get(), undefined);
+    for (const key of ['headword', 'lemma', 'freq_rank']) {
+      const plan = db.prepare('EXPLAIN QUERY PLAN SELECT * FROM dictionary WHERE ' + key + ' = ?').all('tea');
+      assert.ok(plan.some(row => /SEARCH\b.*INDEX/i.test(String(row.detail))), JSON.stringify(plan));
+    }
+    assert.throws(() => db.exec('DELETE FROM dictionary'), /read.?only/i);
+  }, true);
+});
+
+test('bad StarDict ranges, truncated records and invalid ranks cannot replace a good DB or cross database roles', t => {
+  const path = sandbox(t);
+  run(path, ['--sample']);
+  const convert = starDict(path, [['one', '一'], ['two', '二']]);
+  convert();
+  const files = ['dictionary.sqlite', 'content.sqlite', 'user_state.sqlite'];
+  const before = files.map(name => readFileSync(path(name)));
+  assert.throws(() => convert('content.sqlite'));
+  assert.throws(() => convert('user_state.sqlite'));
+  assert.throws(() => run(path, ['--sample'], 'dictionary.sqlite'));
+  writeFileSync(path('bad.json'), '{"one":-1}');
+  assert.throws(() => convert('dictionary.sqlite', '--frequency', path('bad.json')));
+  const idx = readFileSync(path('test.idx'));
+  writeFileSync(path('test.idx'), idx.subarray(0, -1));
+  assert.throws(() => convert());
+  idx.writeUInt32BE(0xffffffff, idx.length - 8);
+  writeFileSync(path('test.idx'), idx);
+  assert.throws(() => convert());
+  assert.deepEqual(files.map(name => readFileSync(path(name))), before);
+});
+
+test('EPUB2 NCX and EPUB3 nav resolve true labels by path, not TOC order, without shifting book identity', async t => {
+  const path = sandbox(t);
+  const convert = () => run(path, ['--epub', path('demo.epub')]);
+  await writeEpub(path('demo.epub'));
+  const { bookId } = JSON.parse(convert());
+  assert.match(bookId, /^[a-f0-9]{64}$/);
+  for (const toc of ['ncx', 'nav'] as const) {
+    await writeEpub(path('demo.epub'), false, false, toc);
+    assert.equal(JSON.parse(convert()).bookId, bookId);
+    withDb(path('content.sqlite'), db => {
+      assert.deepEqual(db.prepare('SELECT title FROM chapters ORDER BY chapter_index').all().map(row => row.title),
+        ['Tea & Dawn', 'Nightfall'], toc);
+    }, true);
+  }
+  const before = readFileSync(path('content.sqlite'));
+  await writeEpub(path('demo.epub'), false, false, 'unsafe-spine');
+  assert.throws(convert);
+  assert.deepEqual(readFileSync(path('content.sqlite')), before);
+});
+
+test('two books keep independent anchors and one shared vocabulary through reimport', async t => {
+  const path = sandbox(t);
+  mkdirSync(path('books'));
+  await writeEpub(path('one.epub'));
+  await writeEpub(path('two.epub'), true);
+  const convert = (name: string) => JSON.parse(run(path, ['--epub', path(name + '.epub')], 'books/' + name + '.sqlite')).bookId;
+  const first = convert('one');
+  const state = path('user_state.sqlite');
+  withDb(state, db => {
+    db.prepare('INSERT INTO vocab VALUES (?,?,?,?,?,?,?)').run('tea', 'w', second, first, 0, paragraph.length + 1, early);
+    db.prepare('INSERT INTO reading_progress VALUES (?,?,?,?,?)').run(first, 0, 1, paragraph.length + 1, early);
+  });
+  const previous = readFileSync(state);
+  const other = convert('two');
+  assert.notEqual(other, first);
+  assert.deepEqual(readFileSync(state), previous);
+  withDb(state, db => {
+    db.prepare('INSERT INTO reading_progress VALUES (?,?,?,?,?)').run(other, 1, 0, 2, later);
+    db.prepare('UPDATE vocab SET rating=?, updated_at=? WHERE word_key=?').run('5', later, 'tea');
+  });
+  assert.equal(convert('one'), first);
+  withDb(state, db => {
+    assert.deepEqual(db.prepare('SELECT book_id, char_offset FROM reading_progress ORDER BY updated_at')
+      .all().map(row => [row.book_id, row.char_offset]), [[first, paragraph.length + 1], [other, 2]]);
+    assert.deepEqual(db.prepare('SELECT word_key, rating, context_sentence, book_id FROM vocab')
+      .all().map(row => [row.word_key, row.rating, row.context_sentence, row.book_id]), [['tea', '5', second, first]]);
+  }, true);
 });
 
 const stamp = '2025-10-09T08:53:21.000Z';

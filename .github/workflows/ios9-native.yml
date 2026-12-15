@@ -117,6 +117,44 @@ jobs:
           sdk="$private/sdks/iPhoneOS9.3.sdk"
           [[ -f "$sdk/SDKSettings.plist" || -f "$sdk/SDKSettings.json" ]]
 
+          # The pinned compact SDK omits liblaunch from its stubs but keeps its
+          # re-export in two copies of libSystem (theos/sdks#10 and #18).
+          # Repair only that dangling token in runner staging; keep the linker,
+          # all exported symbols, and the packaged binary audit unchanged.
+          python3 - "$sdk" <<'PY'
+          import hashlib
+          import sys
+          from pathlib import Path
+
+          sdk = Path(sys.argv[1]).resolve(strict=True)
+          lib = sdk / "usr/lib"
+          primary = lib / "libSystem.B.tbd"
+          mirror = sdk / "System/Library/Frameworks/System.framework/System.tbd"
+          aliases = ("libSystem", "libpthread", "libm", "libc", "libdl",
+                     "libproc", "librpcsvc", "libinfo", "libdbm", "libpoll")
+          digest = "80ee8cfb618b915ee64141a6182f04c1153b5d7ae7f3233ab785be54d933206e"
+          missing = b"/usr/lib/system/liblaunch.dylib, "
+
+          for name in aliases:
+              alias = lib / (name + ".tbd")
+              if not alias.is_symlink() or alias.resolve(strict=True) != primary:
+                  sys.exit("Theos SDK libSystem alias changed; review before linking.")
+          if any((lib / "system").glob("liblaunch.*")):
+              sys.exit("Theos SDK already has liblaunch; review before linking.")
+
+          originals = []
+          for path in (primary, mirror):
+              if path.is_symlink() or not path.is_file():
+                  sys.exit("Theos SDK libSystem stub layout changed; review before linking.")
+              data = path.read_bytes()
+              if hashlib.sha256(data).hexdigest() != digest or data.count(missing) != 1:
+                  sys.exit("Theos SDK libSystem stub changed; review before linking.")
+              originals.append((path, data))
+
+          for path, data in originals:
+              path.write_bytes(data.replace(missing, b""))
+          PY
+
       - name: Checkout the same revision as the source audit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -181,10 +219,13 @@ jobs:
           version=$(sed -n 's/\r$//;s/^Version: //p' ios9-native/control)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 
+          # The sample app has no Objective-C exception handlers. The compact
+          # 9.3 stubs lack the generated unwind import; keep ARC enabled.
           make -C ios9-native -j2 package \
             THEOS="$private/theos" THEOS_SDKS_PATH="$private/sdks" \
             THEOS_BUILD_DIR="$private/build" THEOS_PACKAGE_DIR="$private/packages" \
             ARCHS=arm64 TARGET="iphone:clang:9.3:9.0" \
+            WordDrizzle_CFLAGS="-fobjc-arc -fno-objc-exceptions" \
             THEOS_PACKAGE_SCHEME= FINALPACKAGE=1 PACKAGE_VERSION="$version" \
             TARGET_CODESIGN="$private/ldid" WordDrizzle_CODESIGN_FLAGS="-Cadhoc -Hsha1 -S$private/entitlements.plist"
 

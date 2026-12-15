@@ -178,7 +178,10 @@ static NSURL *WDLibrary(void)
 {
     NSURL *documents = [[NSFileManager defaultManager] URLForDirectory:NSDocumentDirectory
         inDomain:NSUserDomainMask appropriateForURL:nil create:YES error:NULL];
-    return WDKind(documents) == WDDirectory ? WDFolder(documents, @"WordDrizzle") : nil;
+    if (WDKind(documents) != WDDirectory) return nil;
+    // iOS 9 may enumerate /var/... using its /private/var/... alias.
+    documents = documents.URLByResolvingSymlinksInPath;
+    return WDFolder(documents, @"WordDrizzle");
 }
 
 static BOOL WDNoSidecars(NSURL *url)
@@ -286,7 +289,11 @@ static sqlite3 *WDOpenBook(NSURL *books, NSURL *bookURL)
         NSString *name = bookURL.lastPathComponent;
         if (!books || !bookURL.isFileURL || ![name.pathExtension.lowercaseString isEqualToString:@"sqlite"]) return NULL;
         url = [books URLByAppendingPathComponent:name isDirectory:NO];
-        if (![url.path isEqualToString:bookURL.path]) return NULL;
+        // Resolve only the checked directory. WDOpenExisting must lstat the
+        // reconstructed leaf, never the target of a potential book symlink.
+        NSURL *resolvedBooks = books.URLByResolvingSymlinksInPath;
+        NSURL *resolvedURL = [resolvedBooks URLByAppendingPathComponent:name isDirectory:NO];
+        if (![url.path isEqualToString:bookURL.path] && ![resolvedURL.path isEqualToString:bookURL.path]) return NULL;
     } else {
         url = [[NSBundle mainBundle] URLForResource:@"sample_content" withExtension:@"sqlite"];
     }

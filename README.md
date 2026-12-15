@@ -6,8 +6,9 @@
 
 | 分支 | 使用场景 |
 | --- | --- |
-| [main](https://github.com/fuchenw/WordDrizzle/tree/main) | 现代浏览器，完整的 EPUB 阅读、进度、注音和词书管理 |
-| [ipad-ios9](https://github.com/fuchenw/WordDrizzle/tree/ipad-ios9) | 面向 iOS 9.0 Safari 的轻量文字版，生成单文件 HTML |
+| [main](https://github.com/fuchenw/WordDrizzle/tree/main) | 现代浏览器，完整的 EPUB 阅读、进度、注音和词书管理（PC Web 主干） |
+| [ipad-ios9](https://github.com/fuchenw/WordDrizzle/tree/ipad-ios9) | 面向 iOS 9.0 Safari / 离线查看器的轻量文字版，生成单文件 HTML |
+| [ios9-native](https://github.com/fuchenw/WordDrizzle/tree/ios9-native) | 面向越狱 iPad iOS 9.0 的 Objective-C / UIKit / TextKit / SQLite 原生 App，支持离线多书书架、大词典与跨端同步 |
 
 ## iOS 9.0 轻量版
 

@@ -1,0 +1,390 @@
+import { createHash } from 'node:crypto';
+import { lstatSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import { basename, dirname, extname, join, posix, relative, resolve, sep } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { Readable } from 'node:stream';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+import JSZip from 'jszip';
+// Existing EPUB dependency in package-lock (via epubjs); no native modules.
+import { DOMParser } from '@xmldom/xmldom';
+import { sampleBook } from './fixture.mjs';
+
+const ROOT = realpathSync(fileURLToPath(new URL('..', import.meta.url)));
+const VERSION = 1;
+const CONTENT_ID = 0x57444354; // WDCT
+const STATE_ID = 0x57445354; // WDST
+const MAX_ARCHIVE = 128 * 1024 * 1024;
+const MAX_XML = 16 * 1024 * 1024;
+const PRIVATE_DIRS = new Set(['local_private', 'runtime', 'data', 'public']);
+const BLOCK = /^(p|div|li|h[1-6]|br|blockquote|tr|section|pre|article|aside|dt|dd|figcaption|hr)$/;
+const SKIP = /^(script|style|rt|rp|svg|iframe|object|noscript|audio|video|template)$/;
+const contentDdl = `
+  CREATE TABLE meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
+  CREATE TABLE chapters (
+    chapter_index INTEGER PRIMARY KEY, title TEXT NOT NULL, char_count INTEGER NOT NULL);
+  CREATE TABLE paragraphs (
+    chapter_index INTEGER NOT NULL REFERENCES chapters(chapter_index),
+    para_index INTEGER NOT NULL, char_offset INTEGER NOT NULL, text TEXT NOT NULL,
+    PRIMARY KEY (chapter_index, para_index));
+  CREATE UNIQUE INDEX paragraph_offset ON paragraphs(chapter_index, char_offset);
+  CREATE TABLE dictionary (
+    headword TEXT PRIMARY KEY NOT NULL, lemma TEXT NOT NULL, freq_rank INTEGER,
+    brief_zh TEXT NOT NULL, detail_json TEXT NOT NULL);
+  CREATE INDEX dictionary_lemma ON dictionary(lemma);
+`;
+const bookIdCheck = "length(book_id) = 64 AND book_id NOT GLOB '*[^0-9a-f]*'";
+const updatedCheck = "typeof(updated_at) = 'integer' AND updated_at BETWEEN 0 AND 9007199254740991";
+const stateDdl = `
+  CREATE TABLE IF NOT EXISTS vocab (
+    word_key TEXT PRIMARY KEY NOT NULL, rating TEXT NOT NULL CHECK(rating IN ('1','2','3','4','5','w','i')),
+    context_sentence TEXT, book_id TEXT, chapter_index INTEGER, char_offset INTEGER,
+    updated_at INTEGER NOT NULL CHECK(${updatedCheck}),
+    CHECK ((book_id IS NULL AND chapter_index IS NULL AND char_offset IS NULL)
+      OR (book_id IS NOT NULL AND ${bookIdCheck}
+        AND typeof(chapter_index) = 'integer' AND chapter_index >= 0
+        AND typeof(char_offset) = 'integer' AND char_offset >= 0)));
+  CREATE TABLE IF NOT EXISTS reading_progress (
+    book_id TEXT PRIMARY KEY NOT NULL CHECK(${bookIdCheck}),
+    chapter_index INTEGER NOT NULL CHECK(typeof(chapter_index) = 'integer' AND chapter_index >= 0),
+    para_index INTEGER NOT NULL CHECK(typeof(para_index) = 'integer' AND para_index >= 0),
+    char_offset INTEGER NOT NULL CHECK(typeof(char_offset) = 'integer' AND char_offset >= 0),
+    updated_at INTEGER NOT NULL CHECK(${updatedCheck}));
+`;
+const stateColumns = {
+  vocab: ['word_key:TEXT:1', 'rating:TEXT:0', 'context_sentence:TEXT:0', 'book_id:TEXT:0',
+    'chapter_index:INTEGER:0', 'char_offset:INTEGER:0', 'updated_at:INTEGER:0'],
+  reading_progress: ['book_id:TEXT:1', 'chapter_index:INTEGER:0', 'para_index:INTEGER:0',
+    'char_offset:INTEGER:0', 'updated_at:INTEGER:0'],
+};
+
+function assertPermitted(path) {
+  const within = relative(ROOT, path).toLowerCase();
+  if (PRIVATE_DIRS.has(within.split(sep)[0]) || within === join('dist-ipad', 'worddrizzle.html')) {
+    throw new Error('Protected WordDrizzle path');
+  }
+}
+
+function inputFile(path, extension, limit) {
+  const lexical = resolve(path);
+  assertPermitted(lexical);
+  const physical = realpathSync(lexical);
+  assertPermitted(physical);
+  const stats = statSync(physical);
+  if (extname(physical).toLowerCase() !== extension || !stats.isFile() || stats.size > limit) {
+    throw new Error('Invalid or oversized ' + extension + ' input');
+  }
+  return { path: physical, stats };
+}
+
+function destination(path) {
+  const lexical = resolve(path);
+  assertPermitted(lexical);
+  const physical = join(realpathSync(dirname(lexical)), basename(lexical));
+  assertPermitted(physical);
+  if (extname(physical).toLowerCase() !== '.sqlite') throw new Error('Expected a .sqlite destination');
+  const stats = lstatSync(physical, { throwIfNoEntry: false });
+  if (stats && (!stats.isFile() || stats.nlink > 1)) throw new Error('Destination must be a regular file without aliases');
+  return { path: physical, stats };
+}
+
+function rejectAliases(files) {
+  for (let i = 0; i < files.length; i++) {
+    for (let j = i + 1; j < files.length; j++) {
+      const a = files[i], b = files[j];
+      const compare = p => process.platform === 'win32' ? p.toLowerCase() : p;
+      if (compare(a.path) === compare(b.path) ||
+          (a.stats && b.stats && a.stats.ino !== 0 && a.stats.ino === b.stats.ino && a.stats.dev === b.stats.dev)) {
+        throw new Error('Input and output paths must be distinct');
+      }
+    }
+  }
+}
+
+function inspectState(db) {
+  const { application_id } = db.prepare('PRAGMA application_id').get();
+  const { user_version } = db.prepare('PRAGMA user_version').get();
+  if (![0, STATE_ID].includes(application_id) || ![0, VERSION].includes(user_version)) {
+    throw new Error('Unsupported user-state database');
+  }
+  const tables = db.prepare("SELECT name, type FROM sqlite_master WHERE type IN ('table','view') AND name NOT GLOB 'sqlite_*'").all();
+  for (const { name, type } of tables) {
+    if (type !== 'table' || !Object.hasOwn(stateColumns, name)) throw new Error('Unrecognized user-state table');
+    const columns = db.prepare('PRAGMA table_info(' + name + ')').all()
+      .map(col => col.name + ':' + col.type.toUpperCase() + ':' + col.pk);
+    if (columns.join('|') !== stateColumns[name].join('|')) throw new Error('Incompatible user-state columns');
+  }
+  return application_id === STATE_ID && user_version === VERSION && tables.length === 2;
+}
+
+function verifyExistingState(file) {
+  if (!file.stats) return false;
+  const db = new DatabaseSync(file.path, { readOnly: true });
+  try { return inspectState(db); } finally { db.close(); }
+}
+
+function verifyExistingContent(file) {
+  if (!file.stats) return;
+  if (['-journal', '-wal', '-shm'].some(suffix => lstatSync(file.path + suffix, { throwIfNoEntry: false }))) {
+    throw new Error('Close the existing content database before replacing it');
+  }
+  const db = new DatabaseSync(file.path, { readOnly: true });
+  try {
+    const { application_id } = db.prepare('PRAGMA application_id').get();
+    const { user_version } = db.prepare('PRAGMA user_version').get();
+    if (application_id !== CONTENT_ID || user_version !== VERSION) {
+      throw new Error('Refusing to replace an unrecognized content database');
+    }
+  } finally { db.close(); }
+}
+
+function transaction(db, work) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = work();
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+export function initUserState(path) {
+  const file = destination(path);
+  // An initialized v1 state database is not rewritten, even at the header level.
+  if (verifyExistingState(file)) return;
+  const db = new DatabaseSync(file.path);
+  try {
+    transaction(db, () => {
+      if (inspectState(db)) return;
+      db.exec(stateDdl);
+      db.exec('PRAGMA application_id = ' + STATE_ID + '; PRAGMA user_version = ' + VERSION);
+    });
+  } finally { db.close(); }
+}
+
+const keyFor = word => word.normalize('NFC').trim().toLowerCase().normalize('NFC');
+const textFor = text => text.replace(/[\t\r\n\f \u00a0]+/g, ' ').trim().normalize('NFC');
+const sampleDictionary = [
+  { headword: 'dog', lemma: 'dog', freq_rank: 950, brief_zh: '狗' },
+  { headword: 'dogs', lemma: 'dog', freq_rank: 950, brief_zh: '狗（复数）' },
+  { headword: 'river', lemma: 'river', freq_rank: 1450, brief_zh: '河流' },
+];
+function dictionaryRows(entries) {
+  if (!Array.isArray(entries)) throw new Error('Dictionary must be a JSON array');
+  const seen = new Set();
+  return entries.map(entry => {
+    if (!entry || typeof entry !== 'object' || typeof entry.headword !== 'string') {
+      throw new Error('Dictionary headword must be a string');
+    }
+    const head = keyFor(entry.headword);
+    const lemma = entry.lemma == null ? head : typeof entry.lemma === 'string' && keyFor(entry.lemma);
+    const rank = entry.freq_rank ?? null;
+    const brief = entry.brief_zh ?? '';
+    if (!head || !lemma || head.includes('\0') || lemma.includes('\0') || seen.has(head)) {
+      throw new Error('Invalid or duplicate normalized dictionary headword');
+    }
+    if (rank !== null && (!Number.isSafeInteger(rank) || rank < 0)) throw new Error('Invalid frequency rank');
+    if (typeof brief !== 'string' || brief.includes('\0')) throw new Error('Invalid brief_zh');
+    const detail = typeof entry.detail_json === 'string' ? JSON.parse(entry.detail_json) : entry.detail_json ?? {};
+    seen.add(head);
+    return [head, lemma, rank, textFor(brief), JSON.stringify(detail)];
+  });
+}
+
+function archivePath(base, raw) {
+  const href = decodeURIComponent(raw.split(/[?#]/)[0]);
+  if (!href || /^[a-z][a-z0-9+.-]*:|^\/|[\\\0]/i.test(href)) throw new Error('Invalid EPUB archive path');
+  const path = posix.normalize(posix.join(posix.dirname(base), href));
+  if (path === '..' || path.startsWith('../')) throw new Error('EPUB path leaves the archive root');
+  return path;
+}
+
+function child(node, name) {
+  for (let el = node.firstChild; el; el = el.nextSibling) {
+    if (el.nodeType === 1 && el.localName === name) return el;
+  }
+  return null;
+}
+
+function parseXml(raw, name) {
+  // Strip simple standalone declarations; custom DTDs and XML entities are not input data.
+  const xml = raw.replace(/<!DOCTYPE(?:[^<>"'[\]]|"[^"]*"|'[^']*')*>/gi, '')
+    .replace(/&nbsp;/g, '&#160;');
+  if (/<!DOCTYPE|<!ENTITY|\0/i.test(xml)) throw new Error('Unsupported DTD or NUL in EPUB XML');
+  const bad = [];
+  const parser = new DOMParser({ errorHandler: {
+    warning: message => bad.push(message),
+    error: message => bad.push(message),
+    fatalError: message => bad.push(message),
+  } });
+  const doc = parser.parseFromString(xml, 'application/xml');
+  if (bad.length || !doc?.documentElement || doc.getElementsByTagName('parsererror').length) {
+    throw new Error('Malformed EPUB XML (' + name + ')');
+  }
+  return doc.documentElement;
+}
+
+function extractParagraphs(body) {
+  const paragraphs = [], pending = [];
+  function flush() {
+    const text = textFor(pending.join(''));
+    if (text) paragraphs.push(text);
+    pending.length = 0;
+  }
+  function walk(node, depth) {
+    if (depth > 256) throw new Error('EPUB nesting is too deep');
+    if (node.nodeType === 3 || node.nodeType === 4) {
+      pending.push(node.nodeValue);
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const name = node.localName.toLowerCase();
+    if (SKIP.test(name) || node.hasAttribute('hidden') ||
+        /^true$/i.test(node.getAttribute('aria-hidden')) ||
+        /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\s*(?:!important\s*)?(?:;|$)/i
+          .test(node.getAttribute('style'))) return;
+    if (BLOCK.test(name)) flush();
+    for (let el = node.firstChild; el; el = el.nextSibling) walk(el, depth + 1);
+    if (BLOCK.test(name)) flush();
+  }
+  walk(body, 0);
+  flush();
+  return paragraphs;
+}
+
+async function bookFromEpub(bytes) {
+  const zip = await JSZip.loadAsync(bytes);
+  let extracted = 0;
+  async function readXml(path) {
+    const file = zip.file(path);
+    if (!file || (file.unsafeOriginalName && file.unsafeOriginalName !== path)) {
+      throw new Error('Missing or unsafe EPUB archive entry: ' + path);
+    }
+    const buffers = [];
+    let size = 0;
+    for await (const chunk of Readable.wrap(file.nodeStream('nodebuffer'))) {
+      extracted += chunk.length;
+      size += chunk.length;
+      if (size > MAX_XML || extracted > MAX_ARCHIVE) throw new Error('EPUB text exceeds the extraction limit');
+      buffers.push(chunk);
+    }
+    const bytes = Buffer.concat(buffers, size);
+    const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? 'utf-16le'
+      : bytes[0] === 0xfe && bytes[1] === 0xff ? 'utf-16be' : 'utf-8';
+    return parseXml(new TextDecoder(encoding, { fatal: true }).decode(bytes), path);
+  }
+  const container = await readXml('META-INF/container.xml');
+  const rootfile = child(child(container, 'rootfiles') || container, 'rootfile');
+  if (!rootfile) throw new Error('Missing EPUB rootfile');
+  const opfPath = archivePath('', rootfile.getAttribute('full-path'));
+  const pkg = await readXml(opfPath);
+  const manifest = child(pkg, 'manifest'), spine = child(pkg, 'spine'), meta = child(pkg, 'metadata');
+  if (pkg.localName !== 'package' || !manifest || !spine) throw new Error('Missing EPUB package manifest or spine');
+  const manifestItems = new Map();
+  for (let item = manifest.firstChild; item; item = item.nextSibling) {
+    if (item.nodeType !== 1 || item.localName !== 'item') continue;
+    const id = item.getAttribute('id');
+    if (!id || manifestItems.has(id)) throw new Error('Invalid or repeated EPUB manifest ID');
+    manifestItems.set(id, item);
+  }
+  const chapters = [];
+  for (let ref = spine.firstChild; ref; ref = ref.nextSibling) {
+    if (ref.nodeType !== 1 || ref.localName !== 'itemref') continue;
+    const item = manifestItems.get(ref.getAttribute('idref'));
+    if (!item || !/(?:application\/xhtml\+xml|text\/html)$/i.test(item.getAttribute('media-type'))) {
+      throw new Error('EPUB spine must reference text XHTML chapters');
+    }
+    const html = await readXml(archivePath(opfPath, item.getAttribute('href')));
+    const body = child(html, 'body'), head = child(html, 'head');
+    if (html.localName !== 'html' || !body) throw new Error('EPUB chapter has no XHTML body');
+    const paragraphs = extractParagraphs(body);
+    const header = head && child(head, 'title') || child(body, 'h1') || child(body, 'h2');
+    const title = (header && textFor(header.textContent)) || 'Chapter ' + (chapters.length + 1);
+    chapters.push({ title, paragraphs });
+  }
+  if (!chapters.length || !chapters.some(chapter => chapter.paragraphs.length)) throw new Error('EPUB has no readable text');
+  const titleNode = meta && child(meta, 'title'), authorNode = meta && child(meta, 'creator');
+  const title = titleNode && textFor(titleNode.textContent) || 'WordDrizzle';
+  const author = authorNode && textFor(authorNode.textContent) || '';
+  // Chapter separators and paragraph boundaries are encoded unambiguously;
+  // neither transport bytes nor metadata and dictionaries change book identity.
+  const bookId = createHash('sha256').update('worddrizzle.epub-text.v1\n')
+    .update(JSON.stringify(chapters.map(chapter => chapter.paragraphs))).digest('hex');
+  return { bookId, title, author, chapters };
+}
+
+function writeContent(path, book, dictionary) {
+  const db = new DatabaseSync(path);
+  try {
+    return transaction(db, () => {
+      db.exec('PRAGMA application_id = ' + CONTENT_ID + '; PRAGMA user_version = ' + VERSION);
+      db.exec(contentDdl);
+      const meta = db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)');
+      for (const [key, value] of [['schema_version', String(VERSION)], ['book_id', book.bookId],
+        ['title', book.title], ['author', book.author]]) meta.run(key, value);
+      const chapterRow = db.prepare('INSERT INTO chapters VALUES (?, ?, ?)');
+      const paragraphRow = db.prepare('INSERT INTO paragraphs VALUES (?, ?, ?, ?)');
+      const wordRow = db.prepare('INSERT INTO dictionary VALUES (?, ?, ?, ?, ?)');
+      let rowCount = 0;
+      for (const [chapterIndex, { title, paragraphs }] of book.chapters.entries()) {
+        chapterRow.run(chapterIndex, title, paragraphs.join('\n').length);
+        let offset = 0;
+        for (const [i, text] of paragraphs.entries()) {
+          paragraphRow.run(chapterIndex, i, offset, text);
+          offset += text.length + 1; // UTF-16 code units plus one implicit LF before the next paragraph.
+          rowCount++;
+        }
+      }
+      for (const row of dictionary) wordRow.run(...row);
+      return rowCount;
+    });
+  } finally { db.close(); }
+}
+
+export async function prepareNativeDb({
+  sample = false, epubPath, dictionaryPath, contentPath = 'content.sqlite', statePath = 'user_state.sqlite',
+} = {}) {
+  if (!!sample === !!epubPath) throw new Error('Choose exactly one of --sample and --epub');
+  const content = destination(contentPath), state = destination(statePath);
+  const input = epubPath ? inputFile(epubPath, '.epub', MAX_ARCHIVE) : null;
+  const dict = dictionaryPath ? inputFile(dictionaryPath, '.json', MAX_XML) : null;
+  rejectAliases([content, state, input, dict].filter(Boolean));
+  verifyExistingState(state);
+  verifyExistingContent(content);
+  const dictionary = dictionaryRows(dict
+    ? JSON.parse(readFileSync(dict.path, 'utf8').replace(/^\uFEFF/, ''))
+    : sample ? sampleDictionary : []);
+  const book = await bookFromEpub(input ? readFileSync(input.path) : await sampleBook());
+  // Stage in the destination's filesystem; previous content is replaced only by a completed DB.
+  const scratch = mkdtempSync(join(dirname(content.path), '.worddrizzle-db-'));
+  try {
+    const staged = join(scratch, 'content.sqlite');
+    const paragraphs = writeContent(staged, book, dictionary);
+    verifyExistingContent(destination(content.path));
+    initUserState(state.path);
+    renameSync(staged, content.path);
+    return { bookId: book.bookId, title: book.title, chapters: book.chapters.length,
+      paragraphs, dictionary: dictionary.length };
+  } finally { rmSync(scratch, { recursive: true, force: true }); }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  try {
+    const { values } = parseArgs({ options: {
+      help: { type: 'boolean' }, sample: { type: 'boolean' }, epub: { type: 'string' },
+      dict: { type: 'string' }, content: { type: 'string' }, state: { type: 'string' },
+    } });
+    if (values.help) {
+      console.log('Usage: node scripts/prepare-native-db.mjs (--sample | --epub <book.epub>) ' +
+        '[--dict <mini.json>] [--content content.sqlite] [--state user_state.sqlite]');
+    } else {
+      console.log(JSON.stringify(await prepareNativeDb({ sample: values.sample, epubPath: values.epub,
+        dictionaryPath: values.dict, contentPath: values.content, statePath: values.state })));
+    }
+  } catch (error) {
+    console.error('Could not prepare WordDrizzle databases: ' + error.message);
+    process.exitCode = 1;
+  }
+}

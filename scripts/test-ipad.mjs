@@ -9,6 +9,10 @@ import { sampleBook } from './fixture.mjs';
 
 // A1: Check the executable in the shipped HTML, not comments, dictionary text or the Node harness.
 function checkRuntime(html) {
+  const css = html.match(/<style>([\s\S]*?)<\/style>/i)?.[1];
+  assert.ok(css, 'Missing embedded reader styles');
+  assert.doesNotMatch(css, /\bvar\s*\(\s*--/i, 'iOS 9.0 cannot resolve CSS variables');
+  assert.match(css, /-webkit-transform\s*:\s*translate\(/i, 'Missing old WebKit gloss placement');
   const runtime = html.match(/<script>([\s\S]*?)<\/script>/i)?.[1];
   assert.ok(runtime, 'Missing embedded reader');
   const ast = parse(runtime, { ecmaVersion: 5, locations: true });
@@ -41,11 +45,13 @@ async function matrixBook(html) {
   const zip = await JSZip.loadAsync(await sampleBook());
   const chapter = 'book/one.xhtml';
   const xml = await zip.file(chapter).async('string');
-  zip.file(chapter, xml.replace('</body>', "<p>Dog and the dog's friend.</p>" +
+  zip.file(chapter, xml.replace('</body>', "<p>Dog and the dog's friend.</p><p>Frozen air ice.</p>" +
     '<p>Clouds pass above the meadow.</p>'.repeat(100) + '</body>'));
   const buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
   const book = { name: 'Matrix.epub', size: buffer.length, source: buffer.toString('base64') };
-  const data = { words: { dog: [2, '犬；小狗'], river: [1, '河流'] }, books: [book] };
+  const data = { words: {
+    dog: [2, '犬；小狗'], river: [1, '河流'], air: [2, '周围的大气层'], ice: [2, '冰冻的固态水']
+  }, books: [book] };
   return html.replace(/(<script id="data" type="application\/json">)[\s\S]*?(<\/script>)/,
     (_, open, close) => open + JSON.stringify(data) + close);
 }
@@ -108,7 +114,7 @@ function observeGestures() {
         stable: top > 0 && window.scrollY === top && !changed && document.contains(river) && river.outerHTML === before &&
           paragraphs.every(p => document.contains(p)) &&
           dogs.every((d, i) => document.contains(d) && d.contains(glosses[i])),
-        classes: dogs.map(d => d.className),
+        classes: dogs.map(d => [...d.classList].find(c => /^r[1-5wi]$/.test(c))),
         glosses: glosses.map(g => g.getClientRects().length ? g.textContent : null)
       };
     }
@@ -173,6 +179,22 @@ async function touchMatrix(page) {
       count: 3, stable: true, classes: Array(3).fill('r' + rating), glosses: Array(3).fill(gloss)
     }, 'A5: in-place update ' + rating);
   }
+  const original = await page.evaluateHandle(() => {
+    window.scrollTo(0, 80);
+    return { node: document.querySelector('[data-word="river"]'), top: window.scrollY };
+  });
+  for (const name of ['ruby', 'freq', 'known']) {
+    const selector = '#toggle-' + name;
+    await start(selector);
+    check(await fire('touchend'), 'M7: fast tap ' + name, true);
+    assert.equal(await page.locator(selector).getAttribute('aria-pressed'), 'false');
+    await page.clock.runFor(350);
+    assert.ok((await fire('click')).prevented, 'M7: ghost toggle ' + name);
+    assert.equal(await page.locator(selector).getAttribute('aria-pressed'), 'false');
+    assert.ok(await original.evaluate(r => document.contains(r.node) && r.top > 0 && window.scrollY === r.top),
+      'M7: touch toggle changed DOM/scroll: ' + name);
+  }
+  await original.dispose();
   await fast('#next', 'turn');
   await page.clock.runFor(99);
   assert.equal((await fire('click')).turn, 1, '449ms ghost');
@@ -182,6 +204,83 @@ async function touchMatrix(page) {
   assert.match(await page.locator('#progress').textContent(), /^3 \/ 3/);
   await fast('#prev', 'turn');
   await probe.dispose();
+}
+
+async function readingLayout(page) {
+  const start = async () => {
+    await page.reload();
+    await page.locator('#books button').click();
+    await page.locator('.wd-word[data-word="river"]').waitFor();
+  };
+  // A previously saved M1 preference object has neither of the new switches.
+  await page.evaluate(() => localStorage.setItem('worddrizzle.ios9.preferences',
+    JSON.stringify({ size: 21, level: 0, ruby: true })));
+  await start();
+  assert.ok(await page.locator('header').isHidden());
+  const layout = await page.evaluate(() => {
+    const rect = s => document.querySelector(s).getBoundingClientRect();
+    const controls = ['#back', '#chapter', '#toggle-ruby', '#toggle-freq', '#toggle-known', '#reader-settings'].map(rect);
+    const row = rect('#reader nav');
+    const rb = rect('[data-word="river"] > .wd-rb');
+    const gloss = rect('[data-word="river"] > .wd-gloss');
+    return {
+      height: row.height, y: rect('#content .wd-rb').top,
+      oneRow: controls.every((r, i) => r.width > 0 && r.height > 0 && r.top >= row.top && r.bottom <= row.bottom &&
+        r.right <= window.innerWidth && r.left >= (i ? controls[i - 1].right : 0)),
+      gap: gloss.top - rb.bottom, offset: (gloss.left + gloss.right - rb.left - rb.right) / 2
+    };
+  });
+  assert.ok(layout.oneRow && layout.height <= 56 && layout.y >= 0 && layout.y <= 90, JSON.stringify(layout));
+  assert.ok(layout.gap >= -4 && layout.gap < 12 && Math.abs(layout.offset) <= 1, JSON.stringify(layout));
+  const gloss = word => page.locator('[data-word="' + word + '"] > .wd-gloss').first();
+  // Two adjacent short tokens with intentionally colliding translations.
+  assert.ok(await gloss('air').isVisible());
+  assert.ok(await gloss('ice').isHidden());
+  assert.ok(await gloss('ice').evaluate(el => el.classList.contains('wd-gloss-overlap')));
+  await page.locator('[data-word="air"] .wd-rb').click();
+  await page.locator('#ratings button').nth(5).click();
+  assert.ok(await gloss('ice').isVisible(), 'Rating the neighbour must release the hidden gloss');
+  await page.locator('[data-word="dog"] .wd-rb').first().click();
+  await page.locator('#ratings button').first().click();
+
+  const ref = await page.evaluateHandle(() => {
+    window.scrollTo(0, 100);
+    return { node: document.querySelector('[data-word="river"]'), top: window.scrollY };
+  });
+  const stable = () => ref.evaluate(r => document.contains(r.node) && r.top > 0 && window.scrollY === r.top);
+  const flags = async (ruby, freq, known) => {
+    const actual = await page.evaluate(() => ['ruby', 'freq', 'known'].map(name => [
+      !document.body.classList.contains('hide-' + name),
+      document.getElementById('toggle-' + name).getAttribute('aria-pressed'),
+      document.getElementById(name === 'ruby' ? name : 'pref-' + name).checked
+    ]));
+    assert.deepEqual(actual, [ruby, freq, known].map(v => [v, String(v), v]));
+    // PC and iPad: 译 owns the gloss layer; 频/词 control only the background.
+    const highlighted = word => page.locator('[data-word="' + word + '"] > .wd-rb').first()
+      .evaluate(n => getComputedStyle(n).backgroundColor !== 'rgba(0, 0, 0, 0)');
+    assert.equal(await highlighted('river'), freq);
+    assert.equal(await highlighted('dog'), known);
+    assert.equal(await gloss('river').isVisible(), ruby);
+    assert.equal(await gloss('dog').isVisible(), ruby);
+  };
+  await flags(true, true, true);
+  for (const [key, expected] of [['s', [true, false, true]], ['d', [true, false, false]], ['a', [false, false, false]]]) {
+    await page.keyboard.press(key);
+    await flags(...expected);
+    assert.ok(await stable(), 'M7: shortcut changed DOM/scroll: ' + key);
+  }
+  await ref.dispose();
+  await start();
+  await flags(false, false, false);
+  await page.locator('#reader-settings').click();
+  await page.locator('#ruby').check();
+  await page.locator('#pref-known').check();
+  await page.locator('#done').click();
+  await flags(true, false, true);
+  await page.locator('#toggle-freq').click();
+  await start();
+  await flags(true, true, true);
+  console.log('M7: one-row reader, gloss collision recovery and persistent layer controls passed', layout);
 }
 
 async function desktopMatrix(page) {
@@ -195,7 +294,7 @@ async function desktopMatrix(page) {
   await page.reload();
   await click('#books button');
   await page.locator(word).first().waitFor();
-  assert.equal(await page.locator(word).first().getAttribute('class'), 'freq');
+  assert.ok(await page.locator(word).first().evaluate(n => n.matches('.wd-word.freq')));
   await click(word);
   assert.equal(await page.locator('#term').textContent(), 'dog');
   await click('#ratings button');
@@ -212,7 +311,7 @@ async function desktopMatrix(page) {
   await progress(1);
   await page.locator('#next').press('Space');
   await progress(2);
-  await click('#settings');
+  await click('#reader-settings');
   await page.locator('#wordbook').fill('words:\n  river: 5');
   await page.keyboard.press('ArrowRight');
   await click('#merge');
@@ -280,6 +379,9 @@ try {
       const desktop = await readerPage(browser, errors, 'matrix', false);
       await desktopMatrix(desktop);
       await desktop.close();
+      const layout = await readerPage(browser, errors, 'matrix', false);
+      await readingLayout(layout);
+      await layout.close();
       assert.deepEqual(errors, []);
       console.log(engine.name(), 'A2–A6: fast taps, rejection, desktop keys, local DOM and persistence passed');
 
@@ -287,7 +389,7 @@ try {
       const page = await readerPage(browser, errors, '', true);
       const tap = selector => page.locator(selector).tap();
       await tap('#books button');
-      await page.locator('article span').filter({ hasText: /^dogs/ }).tap();
+      await page.locator('article .wd-rb').filter({ hasText: /^dogs/ }).tap();
       if (process.env.TEST_DICTIONARY) {
         const definition = await page.locator('#definition').textContent();
         assert.ok(definition && !definition.includes('未收录'));
@@ -301,7 +403,7 @@ try {
       await page.locator('article').filter({ hasText: 'Evening' }).waitFor();
       await tap('#prev');
       await page.locator('article .r1').waitFor();
-      await tap('#settings');
+      await tap('#reader-settings');
       await page.locator('#wordbook').fill('words:\n  river: 5');
       await tap('#merge');
       await page.locator('#word-count').filter({ hasText: '2 条' }).waitFor();

@@ -57,3 +57,4 @@ StarDict 需要按小写词头排序的 32 位索引和 UTF-8 纯文本释义。
 本项目按目标平台拆分为三条并行维护的长期分支：`main`（PC Web 现代版）、`ipad-ios9`（iOS 9 单文件 HTML 版）与 `ios9-native`（iOS 9 原生 App 版），由人类作者主导架构与验收，配合 Gemini（规划与关口复核）及 OpenAI Codex / GPT Dot（云端实现与回归验证）协同迭代。
 
 - 自动化验收入口：PC Web 执行 `npm test` 与 `npm run build`；`ipad-ios9` 与 `ios9-native` 的 PR 均通过默认分支上的 `/smoke` 云端流水线完成回归与静态审计。
+- 云端实施：Codex / GPT Dot 负责按队列推进 PR 功能迭代、构建与自动化回归测试。

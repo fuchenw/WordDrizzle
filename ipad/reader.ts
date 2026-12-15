@@ -2,7 +2,7 @@ namespace Ipad {
   interface PackedBook { name: string; size: number; source: string }
   type Words = Record<string, string>;
   type Dictionary = Record<string, [number, string]>;
-  interface Position { chapter: number; page: number }
+  interface Position { chapter: number; page: number; offset?: number }
 
   const byId = (id: string) => document.getElementById(id)!;
   const input = (id: string) => byId(id) as HTMLInputElement;
@@ -27,12 +27,22 @@ namespace Ipad {
     try { localStorage.setItem(prefix + key, session[key]); } catch (_) { warn(); }
   }
 
-  const prefs = read('preferences', { size: 21, ruby: true, level: 0 });
+  function pageLimit(value: number) {
+    return value === 3000 || value === 12000 ? value : 1300;
+  }
+  const prefs = read('preferences', { size: 21, ruby: true, level: 0, showFreq: true, showKnown: true, pageLimit: 1300 });
+  prefs.pageLimit = pageLimit(prefs.pageLimit);
+  // M1–M2 preferences have no highlight switches. Only an explicit false opts out.
+  prefs.showFreq = prefs.showFreq !== false;
+  prefs.showKnown = prefs.showKnown !== false;
   const words: Words = read('words', {});
   let book: Ebook | null = null;
   let key = '';
   let position: Position = { chapter: 0, page: 0 };
-  let pages: string[] = [];
+  let chapterText = '';
+  let pages: number[] = [];
+  const anchors: { offset: number; node: HTMLElement }[] = [];
+  let restoredTop = 0;
   let selected = '';
   let busy = false;
 
@@ -211,7 +221,11 @@ namespace Ipad {
   }, true);
 
   function display(screen: 'shelf' | 'reader' | 'preferences') {
-    ['shelf', 'reader', 'preferences'].forEach(id => { byId(id).hidden = id !== screen; });
+    byId('shelf').hidden = screen !== 'shelf';
+    byId('reader').hidden = screen !== 'reader';
+    byId('preferences').hidden = screen !== 'preferences';
+    if (screen === 'reader') document.body.classList.add('reading');
+    else document.body.classList.remove('reading');
     byId('lookup').hidden = true;
     byId('settings').hidden = screen === 'preferences';
     status('');
@@ -241,13 +255,82 @@ namespace Ipad {
   function paintWord(span: HTMLElement, word: string) {
     const entry = owns(data.words, word) && data.words[word];
     const rating = owns(words, word) ? words[word] : '';
-    span.className = rating ? 'r' + rating : entry && entry[0] > prefs.level ? 'freq' : '';
+    const frequent = entry && entry[0] > prefs.level;
+    span.className = 'wd-word' + (rating ? ' known r' + rating : frequent ? ' freq' : '');
     const gloss = span.lastElementChild as HTMLElement;
-    const text = prefs.ruby && entry && span.className && rating !== 'w' && rating !== 'i'
+    // Retain the text even when hidden so switching layers never rebuilds words.
+    const text = entry && (rating || frequent) && rating !== 'w' && rating !== 'i'
       ? entry[1].split(/[;,；，]/)[0].slice(0, 12) : '';
-    gloss.hidden = !text;
+    if (gloss.hidden !== !text) gloss.hidden = !text;
     if (gloss.textContent !== text) gloss.textContent = text;
   }
+
+  function layoutGlosses() {
+    if (!prefs.ruby || byId('reader').hidden) return;
+    const glosses = byId('content').querySelectorAll('.wd-gloss:not([hidden])');
+    // A masked gloss uses visibility:hidden, so it can be measured again as
+    // neighbours disappear. Read all boxes before writing any changed classes.
+    const changed: Element[] = [];
+    let bottom = -Infinity;
+    let right = -Infinity;
+    for (let i = 0; i < glosses.length; i++) {
+      const gloss = glosses[i];
+      const rect = gloss.getBoundingClientRect();
+      const visible = rect.width > 0 && rect.height > 0;
+      const overlaps = visible && rect.top < bottom && rect.left < right + 2;
+      if (visible && !overlaps) {
+        right = rect.right;
+        bottom = rect.bottom;
+      }
+      if (gloss.classList.contains('wd-gloss-overlap') !== overlaps) changed.push(gloss);
+    }
+    for (let i = 0; i < changed.length; i++) changed[i].classList.toggle('wd-gloss-overlap');
+  }
+
+  let pendingResize = false;
+  window.addEventListener('resize', () => {
+    if (pendingResize || byId('reader').hidden) return;
+    pendingResize = true;
+    window.requestAnimationFrame(() => {
+      pendingResize = false;
+      layoutGlosses();
+    });
+  });
+
+  function restoreScroll(top: number) {
+    // Hiding the gloss layer can shrink the page below its old scroll offset.
+    // Reserve only the missing tail on this page, never on the next.
+    if (document.documentElement.scrollHeight - window.innerHeight < top && top > 0) {
+      document.body.style.minHeight = Math.ceil(top + window.innerHeight) + 'px';
+    }
+    if (window.pageYOffset !== top) window.scrollTo(window.pageXOffset, top);
+  }
+
+  function syncLayers() {
+    function set(layer: string, checkbox: string, enabled: boolean) {
+      if (enabled) document.body.classList.remove('hide-' + layer);
+      else document.body.classList.add('hide-' + layer);
+      byId('toggle-' + layer).setAttribute('aria-pressed', String(enabled));
+      input(checkbox).checked = enabled;
+    }
+    set('ruby', 'ruby', prefs.ruby);
+    set('freq', 'pref-freq', prefs.showFreq);
+    set('known', 'pref-known', prefs.showKnown);
+  }
+
+  type Layer = 'ruby' | 'showFreq' | 'showKnown';
+  function toggleLayer(layer: Layer) {
+    if (busy || byId('reader').hidden) return;
+    const top = window.pageYOffset;
+    prefs[layer] = !prefs[layer];
+    syncLayers();
+    save('preferences', prefs);
+    layoutGlosses();
+    restoreScroll(top);
+  }
+  bindFastTap(byId('toggle-ruby'), () => toggleLayer('ruby'));
+  bindFastTap(byId('toggle-freq'), () => toggleLayer('showFreq'));
+  bindFastTap(byId('toggle-known'), () => toggleLayer('showKnown'));
   function openWord(span: HTMLElement, touchend?: number) {
     const sample = beginSample('lookup', touchend);
     showDefinition(span.getAttribute('data-word')!);
@@ -263,16 +346,66 @@ namespace Ipad {
     const content = byId('content');
     const matches = content.querySelectorAll('span[data-word="' + selected + '"]');
     for (let i = 0; i < matches.length; i++) paintWord(matches[i] as HTMLElement, selected);
-    // Hiding repeated glosses can remove a line and clamp the scroll at the
-    // bottom. Reserve only the missing tail on this page, never on the next.
-    const current = window.pageYOffset;
-    if (current !== top) {
-      if (current < top && document.documentElement.scrollHeight - window.innerHeight < top) {
-        document.body.style.minHeight = Math.ceil(top + window.innerHeight) + 'px';
-      }
-      window.scrollTo(window.pageXOffset, top);
-    }
+    layoutGlosses();
+    restoreScroll(top);
     finishSample(sample);
+  }
+
+  // Keep only the current chapter and its page starts. Positions use offsets
+  // into this text, never the rendered textContent (which includes glosses).
+  function pageStarts(text: string, limit: number): number[] {
+    const starts: number[] = [];
+    let start = 0;
+    while (start < text.length) {
+      const chunk = text.slice(start, start + limit);
+      const first = chunk.search(/\S/);
+      if (first >= 0) starts.push(start + first);
+      let length = chunk.length;
+      if (start + length < text.length) {
+        // Same paragraph / word preference as the original 1300 / 780 split.
+        const window = text.slice(start, start + limit + 1);
+        const line = window.lastIndexOf('\n');
+        const space = window.lastIndexOf(' ');
+        if (line > limit * .6) length = line;
+        else if (space > limit * .6) length = space;
+        if (/[\uD800-\uDBFF]/.test(chunk.charAt(length - 1))) length--;
+      }
+      start += length;
+    }
+    return starts;
+  }
+
+  function seek(offset: number) {
+    position.offset = Math.max(0, Math.min(offset, chapterText.length - 1));
+    position.page = 0;
+    while (position.page + 1 < pages.length && pages[position.page + 1] <= position.offset) position.page++;
+  }
+
+  // Record the first line under the sticky toolbar only on leaving the page,
+  // never on every scroll event or word rating.
+  function rememberPosition() {
+    if (!book || !anchors.length || byId('reader').hidden || window.pageYOffset === restoredTop) return;
+    const edge = chapterMenu.parentElement!.getBoundingClientRect().bottom;
+    let lo = 0, hi = anchors.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (anchors[mid].node.getBoundingClientRect().top < edge - 1) lo = mid + 1;
+      else hi = mid;
+    }
+    position.offset = anchors[Math.min(lo, anchors.length - 1)].offset;
+    restoredTop = window.pageYOffset;
+    save(key, position);
+  }
+  window.addEventListener('pagehide', rememberPosition);
+
+  function restorePosition() {
+    if (position.offset !== undefined && position.offset > pages[position.page]) {
+      let i = anchors.length - 1;
+      while (i > 0 && anchors[i].offset > position.offset) i--;
+      const edge = chapterMenu.parentElement!.getBoundingClientRect().bottom;
+      window.scrollTo(0, Math.max(0, anchors[i].node.getBoundingClientRect().top + window.pageYOffset - edge));
+    }
+    restoredTop = window.pageYOffset;
   }
 
   function renderPage() {
@@ -280,43 +413,66 @@ namespace Ipad {
     const content = byId('content');
     content.textContent = '';
     content.style.fontSize = prefs.size + 'px';
-    pages[position.page].split('\n').forEach(line => {
+    anchors.length = 0;
+    let offset = pages[position.page];
+    const lines = chapterText.slice(offset, pages[position.page + 1]).trim().split('\n');
+    for (let row = 0; row < lines.length; row++) {
       const paragraph = document.createElement('p');
-      line.split(/([a-zA-Z]+(?:'[a-zA-Z]+)?)/g).forEach((token, i) => {
+      anchors.push({ offset, node: paragraph });
+      const tokens = lines[row].split(/([a-zA-Z]+(?:'[a-zA-Z]+)?)/g);
+      for (let i = 0; i < tokens.length; i++) {
+        const token = tokens[i];
+        offset += token.length;
         if (i % 2 === 0) {
           paragraph.appendChild(document.createTextNode(token));
-          return;
+          continue;
         }
         const word = wordKey(token);
         const span = document.createElement('span');
-        span.textContent = token;
+        anchors.push({ offset: offset - token.length, node: span });
         span.setAttribute('data-word', word);
+        const base = document.createElement('span');
+        base.className = 'wd-rb';
+        base.textContent = token;
+        span.appendChild(base);
         const gloss = document.createElement('em');
         gloss.className = 'wd-gloss';
         span.appendChild(gloss);
         paintWord(span, word);
         bindFastTap(span, openWord);
         paragraph.appendChild(span);
-      });
+      }
       content.appendChild(paragraph);
-    });
+      offset++; // newline
+    }
     chapterMenu.selectedIndex = position.chapter;
     byId('progress').textContent = (position.page + 1) + ' / ' + pages.length + ' 页';
     input('prev').disabled = !position.chapter && !position.page;
     input('next').disabled = position.chapter === book.chapters.length - 1 && position.page === pages.length - 1;
     save(key, position);
+    layoutGlosses();
   }
 
-  async function navigate(chapter: number, page: number, touchend?: number) {
+  async function navigate(chapter: number, page: number, touchend?: number, saved?: Position) {
     if (!book || busy || chapter < 0 || chapter >= book.chapters.length) return;
     const sample = beginSample(chapter === position.chapter ? 'page' : 'chapter', touchend);
     busy = true;
     status('正在读取…');
     try {
-      if (!pages.length || position.chapter !== chapter) pages = await book.load(chapter);
+      if (!pages.length || position.chapter !== chapter) {
+        chapterText = (await book.load(chapter)) || '本节没有可显示的文字，请翻到下一节。';
+        pages = pageStarts(chapterText, prefs.pageLimit);
+      }
       position = { chapter, page: page < 0 ? pages.length - 1 : Math.min(page, pages.length - 1) };
+      if (saved && typeof saved.offset === 'number' && isFinite(saved.offset)) seek(saved.offset);
+      else if (saved && page > 0 && prefs.pageLimit !== 1300) {
+        // Legacy progress only stored a page number at the original limit.
+        const old = pageStarts(chapterText, 1300);
+        seek(old[Math.min(page, old.length - 1)]);
+      } else position.offset = pages[position.page];
       display('reader');
       renderPage();
+      restorePosition();
       // A chapter sample includes async load/decompression and DOM rendering.
       finishSample(sample);
     } catch (error) {
@@ -338,13 +494,14 @@ namespace Ipad {
       pages = [];
       byId('title').textContent = book.title;
       chapterMenu.textContent = '';
-      book.chapters.forEach((path, index) => {
-        const label = (index + 1) + ' / ' + book!.chapters.length + ' · ' + path.split('/').pop();
-        chapterMenu.add(new Option(label, String(index)));
-      });
-      const saved = read(key, { chapter: 0, page: 0 });
+      for (let i = 0; i < book.chapters.length; i++) {
+        const label = (i + 1) + ' / ' + book.chapters.length + ' · ' + book.chapters[i];
+        chapterMenu.add(new Option(label, String(i)));
+      }
+      const saved = read<Position>(key, { chapter: 0, page: 0 });
+      const chapter = Math.max(0, Math.min(Math.floor(saved.chapter) || 0, book.chapters.length - 1));
       busy = false;
-      await navigate(Math.min(saved.chapter, book.chapters.length - 1), saved.page);
+      await navigate(chapter, Math.max(0, Math.floor(saved.page) || 0), undefined, saved);
     } catch (error) {
       book = null;
       status('请使用无 DRM 的文字 EPUB。' + String(error));
@@ -353,7 +510,10 @@ namespace Ipad {
 
   function shelf() {
     if (busy) return;
+    rememberPosition();
     book = null;
+    chapterText = '';
+    anchors.length = 0;
     pages = [];
     byId('content').textContent = '';
     display('shelf');
@@ -380,7 +540,7 @@ namespace Ipad {
     reader.onerror = () => status('无法读取文件。');
     reader.readAsArrayBuffer(file);
   };
-  byId('back').onclick = shelf;
+  bindFastTap(byId('back'), shelf);
   function nextPage(touchend?: number) {
     if (position.page + 1 < pages.length) navigate(position.chapter, position.page + 1, touchend);
     else navigate(position.chapter + 1, 0, touchend);
@@ -397,6 +557,9 @@ namespace Ipad {
         nativeControl(event.target)) return;
     if (event.key === 'ArrowRight' || event.keyCode === 39) nextPage();
     else if (event.key === 'ArrowLeft' || event.keyCode === 37) previousPage();
+    else if (!event.repeat && (event.key === 'a' || event.keyCode === 65)) toggleLayer('ruby');
+    else if (!event.repeat && (event.key === 's' || event.keyCode === 83)) toggleLayer('showFreq');
+    else if (!event.repeat && (event.key === 'd' || event.keyCode === 68)) toggleLayer('showKnown');
     else return;
     event.preventDefault();
   });
@@ -415,14 +578,22 @@ namespace Ipad {
     input('wordbook').value = JSON.stringify({ words }, null, 2);
   }
 
-  byId('settings').onclick = () => {
+  let readingTop = 0;
+  let merged = false;
+  function settings() {
     if (busy) return;
+    rememberPosition();
+    readingTop = window.pageYOffset;
+    merged = false;
     display('preferences');
     input('size').value = String(prefs.size);
+    input('page-limit').value = String(prefs.pageLimit);
     input('level').value = String(prefs.level);
-    input('ruby').checked = prefs.ruby;
+    syncLayers();
     preview();
-  };
+  }
+  bindFastTap(byId('settings'), settings);
+  bindFastTap(byId('reader-settings'), settings);
   byId('merge').onclick = () => {
     try {
       const raw = input('wordbook').value.trim();
@@ -441,19 +612,48 @@ namespace Ipad {
       if (!valid.length) throw new Error();
       valid.forEach(term => { words[term.toLowerCase()] = String(parsed[term]).toLowerCase(); });
       save('words', words);
+      merged = true;
       preview();
       status('已合并 ' + valid.length + ' 条。');
     } catch (_) { status('没有有效词条，原词书保持不变。'); }
   };
-  byId('done').onclick = () => {
+  bindFastTap(byId('done'), () => {
+    const oldLevel = prefs.level;
+    const oldLimit = prefs.pageLimit;
+    prefs.pageLimit = pageLimit(Number(input('page-limit').value));
     prefs.size = Number(input('size').value);
     prefs.level = Number(input('level').value);
     prefs.ruby = input('ruby').checked;
+    prefs.showFreq = input('pref-freq').checked;
+    prefs.showKnown = input('pref-known').checked;
+    syncLayers();
     save('preferences', prefs);
     if (book && pages.length) {
       display('reader');
-      renderPage();
+      if (oldLimit !== prefs.pageLimit) {
+        pages = pageStarts(chapterText, prefs.pageLimit);
+        seek(position.offset || 0);
+        renderPage();
+        restorePosition();
+        return;
+      }
+      // A merge can change token normalization. Layer and font preferences
+      // alone should keep the entire reading page, including word identities.
+      if (merged) renderPage();
+      else {
+        const content = byId('content');
+        content.style.fontSize = prefs.size + 'px';
+        if (oldLevel !== prefs.level) {
+          const tokens = content.querySelectorAll('span[data-word]');
+          for (let i = 0; i < tokens.length; i++) {
+            paintWord(tokens[i] as HTMLElement, tokens[i].getAttribute('data-word')!);
+          }
+        }
+        layoutGlosses();
+      }
+      restoreScroll(readingTop);
     } else shelf();
-  };
+  });
+  syncLayers();
   shelf();
 }

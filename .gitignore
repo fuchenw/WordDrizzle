@@ -66,8 +66,9 @@ dist-ssr
 /*.md
 !/README.md
 
-# Marathon local board & logs (never commit)
+# Marathon local board, logs & owner-only private prompts/notes (never commit)
 /runtime/
+/local_private/
 
 # Native iOS 9 build artifacts & SDKs
 ios9-native/.theos/

@@ -7,6 +7,7 @@ const FORBIDDEN_PREFIXES = [
   'public/',
   'dist-ipad/',
   'runtime/',
+  'local_private/',
   'sdks/',
   'ios9-native/.theos/',
   'ios9-native/packages/',

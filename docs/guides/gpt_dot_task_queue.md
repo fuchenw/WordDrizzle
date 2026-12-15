@@ -61,7 +61,7 @@ allow_runner_push_feat: false     # 禁止 Runner 主动向功能分支推代码
      - `ipad/*.ts` 必须严格编译为 ES5，禁止在 `ipad/` 中使用 `NodeList.prototype.forEach`、`Object.entries`、`Object.values`、`Array.prototype.includes`、`URLSearchParams`、`replaceChildren` 等 iOS 10+ 接口（遍历统一使用经典 `for (var i = 0; i < list.length; i++)`）。
      - M3 预处理与测试优先使用 Node 24 原生内置的 `node:sqlite`（`DatabaseSync`），**严禁引入需要本地 C++/node-gyp 编译的第三方 SQLite 依赖**。
      - M4 原生 `ios9-native/` 必须使用纯 Objective-C + UIKit + TextKit + `libsqlite3`，严禁裸用 `safeAreaLayoutGuide`、`safeAreaInsets`、`UIImpactFeedbackGenerator`、`UIGraphicsImageRenderer` 等 iOS 10+ API，严禁硬编码任何本机用户路径或提交 Apple SDK。
-   - **严禁修改或提交 `docs/TODO.md`**（仅本地参考），严禁读取或遍历未追踪的私人数据目录（`data/`、`public/`）。
+   - **专属隔离目录禁令**：**严禁 GPT Dot 及任何子 Agent 读取、遍历、引用或提交 `local_private/`、`runtime/`、`data/`、`public/` 下的任何文件**（`local_private/` 为主人与主策划本地隔离区，仅允许在本地保留）。
    - **真实性红线**：未在真实 iPad Air 2 上实测前，任何提交消息、文档与 PR 评论严禁宣称“真机实测提速”或“真机启动成功”，必须如实标注为“云端/无头浏览器/静态校验结果”。
 
 ---

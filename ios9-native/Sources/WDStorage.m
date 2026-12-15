@@ -401,7 +401,9 @@ static NSDictionary *WDLookup(sqlite3 *db, BOOL shared, BOOL includeDetail, NSAr
 // here too: a failed read must never become an apparently empty backup.
 static BOOL WDStateNumber(id value)
 {
-    if (![value isKindOfClass:[NSNumber class]] || value == @YES || value == @NO) return NO;
+    // Reject JSON booleans without excluding numeric 0 and 1.
+    if (![value isKindOfClass:[NSNumber class]] ||
+        [value isMemberOfClass:[[NSNumber numberWithBool:YES] class]]) return NO;
     sqlite3_int64 n = [value longLongValue];
     return n >= 0 && n <= WDMaxEpoch && [value isEqualToNumber:@(n)];
 }

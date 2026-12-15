@@ -4,6 +4,8 @@
 #import <sys/stat.h>
 #import <limits.h>
 #import <stddef.h>
+#import <stdlib.h>
+#import <string.h>
 
 static const int WDContentID = 1464091476; // WDCT
 static const int WDDictionaryID = 0x57444449; // WDDI
@@ -174,14 +176,23 @@ static NSURL *WDFolder(NSURL *parent, NSString *name)
     return WDKind(folder) == WDDirectory ? folder : nil;
 }
 
+static NSString *WDRealDirectoryPath(NSURL *url)
+{
+    if (WDKind(url) != WDDirectory) return nil;
+    const char *rep = url.path.fileSystemRepresentation;
+    if (!rep) return nil;
+    char resolved[PATH_MAX];
+    if (!realpath(rep, resolved)) return nil;
+    return [[NSFileManager defaultManager] stringWithFileSystemRepresentation:resolved length:strlen(resolved)];
+}
+
 static NSURL *WDLibrary(void)
 {
     NSURL *documents = [[NSFileManager defaultManager] URLForDirectory:NSDocumentDirectory
         inDomain:NSUserDomainMask appropriateForURL:nil create:YES error:NULL];
-    if (WDKind(documents) != WDDirectory) return nil;
-    // iOS 9 may enumerate /var/... using its /private/var/... alias.
-    documents = documents.URLByResolvingSymlinksInPath;
-    return WDFolder(documents, @"WordDrizzle");
+    NSString *realDocuments = WDRealDirectoryPath(documents);
+    if (!realDocuments.length) return nil;
+    return WDFolder([NSURL fileURLWithPath:realDocuments isDirectory:YES], @"WordDrizzle");
 }
 
 static BOOL WDNoSidecars(NSURL *url)
@@ -287,13 +298,17 @@ static sqlite3 *WDOpenBook(NSURL *books, NSURL *bookURL)
     NSURL *url;
     if (bookURL) {
         NSString *name = bookURL.lastPathComponent;
-        if (!books || !bookURL.isFileURL || ![name.pathExtension.lowercaseString isEqualToString:@"sqlite"]) return NULL;
-        url = [books URLByAppendingPathComponent:name isDirectory:NO];
-        // Resolve only the checked directory. WDOpenExisting must lstat the
-        // reconstructed leaf, never the target of a potential book symlink.
-        NSURL *resolvedBooks = books.URLByResolvingSymlinksInPath;
-        NSURL *resolvedURL = [resolvedBooks URLByAppendingPathComponent:name isDirectory:NO];
-        if (![url.path isEqualToString:bookURL.path] && ![resolvedURL.path isEqualToString:bookURL.path]) return NULL;
+        if (!books || !bookURL.isFileURL || !name.length || [bookURL.path hasSuffix:@"/"] ||
+            [name isEqualToString:@"."] || [name isEqualToString:@".."] ||
+            [name rangeOfString:@"/"].location != NSNotFound ||
+            ![name.pathExtension.lowercaseString isEqualToString:@"sqlite"]) return NULL;
+        // Compare POSIX realpath of the checked directories only (Foundation's
+        // URLByResolvingSymlinksInPath strips /private from /private/var on iOS).
+        // Never resolve symlinks on the book file itself so WDOpenExisting lstat-rejects symlinks.
+        NSString *booksReal = WDRealDirectoryPath(books);
+        NSString *parentReal = WDRealDirectoryPath([bookURL URLByDeletingLastPathComponent]);
+        if (!booksReal.length || ![booksReal isEqualToString:parentReal]) return NULL;
+        url = [NSURL fileURLWithPath:[booksReal stringByAppendingPathComponent:name] isDirectory:NO];
     } else {
         url = [[NSBundle mainBundle] URLForResource:@"sample_content" withExtension:@"sqlite"];
     }

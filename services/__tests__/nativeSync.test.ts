@@ -535,3 +535,49 @@ test('N4 golden native → web → native exchange keeps all context, UTF-16 anc
     assert.equal(reread.reading_progress.find(x => x.book_id === bookA)?.char_offset, 19);
   });
 });
+
+test('U5 v1 keeps overlapping words and phrases distinct across SQLite → Web → native', t => {
+  const path = sandbox(t);
+  run(path, ['--sample']);
+  const sentence = '😀 Try a cup of Cafe\u0301 Noir.';
+  const key = normalizeWordKey('  A CUP OF CAFE\u0301 Noir  ');
+  assert.equal(key, 'a cup of café noir');
+  const offset = sentence.indexOf('a cup');
+  assert.equal(offset, 7); // TextKit and JS count the emoji as two UTF-16 units.
+  const phrase = {
+    ...word(key, '2'), context_sentence: sentence, book_id: bookA, chapter_index: 3, char_offset: offset
+  };
+  const native = withDb(path('user_state.sqlite'), db => {
+    const insert = db.prepare('INSERT INTO vocab VALUES (?,?,?,?,?,?,?)');
+    insert.run(key, '2', sentence, bookA, 3, offset, early);
+    insert.run('café', 'w', null, null, null, null, early);
+    db.prepare('INSERT INTO reading_progress VALUES (?,?,?,?,?)').run(bookA, 3, 0, offset, early);
+    return validateNativeSync({
+      format_version: 1, source_platform: 'ios9-native', exported_at: stamp,
+      vocab: db.prepare('SELECT * FROM vocab').all(),
+      reading_progress: db.prepare('SELECT * FROM reading_progress').all()
+    });
+  });
+  // The reader's 2–5 word selection limit must not truncate older v1 entries.
+  const legacy = word('a cup of café noir at dawn', 'i');
+  const web = envelope([word('café noir', '1'), legacy]);
+  const received = mergeNativeSync(web, serializeNativeSync(native)).merged;
+  assert.equal(received.source_platform, 'web');
+  const selected = received.vocab.find(row => row.word_key === key);
+  assert.ok(selected);
+  assert.deepEqual(selected, phrase);
+  selected.rating = '5';
+  selected.updated_at = later;
+  const { merged, backup, conflicts } = mergeNativeSync(native, serializeNativeSync(received));
+  assert.deepEqual(conflicts.map(c => [c.key, c.winner]), [[key, 'incoming']]);
+  assert.deepEqual(restoreNativeSync(backup), native);
+  assert.deepEqual(parseNativeSync(serializeNativeSync(merged)), {
+    ...native,
+    vocab: [{ ...phrase, rating: '5', updated_at: later }, legacy, word('café', 'w'), word('café noir', '1')],
+    reading_progress: [anchor(bookA, 3, 0, offset)]
+  });
+  for (const invalid of [' café noir', 'Café Noir', 'cafe\u0301 noir', 'café \u0000noir', 'café \ud800']) {
+    const badWire = JSON.stringify({ ...received, vocab: [word(invalid, '4')] });
+    assert.throws(() => mergeNativeSync(native, badWire), /word_key/);
+  }
+});

@@ -1,0 +1,429 @@
+name: Nightly Smoke & Marathon Gate
+
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'Pull Request number to verify'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: worddrizzle-smoke-${{ github.event.issue.number || inputs.pr_number || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event.issue.pull_request != null &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+        contains(github.event.comment.body, '/smoke') &&
+        !contains(github.event.comment.body, '实机验收') &&
+        !contains(github.event.comment.body, '已停工') &&
+        !contains(github.event.comment.body, 'GATE_GEMINI_PENDING') &&
+        !contains(github.event.comment.body, 'GEMINI_RESCUE_NEEDED')
+      )
+    steps:
+      - name: Validate trigger and PR metadata
+        id: pr
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const eventName = context.eventName;
+            let prNumber = null;
+            if (eventName === 'workflow_dispatch') {
+              prNumber = Number(context.payload.inputs?.pr_number);
+            } else {
+              const body = context.payload.comment?.body || '';
+              const hasStandaloneSmoke = /(^|\r?\n)\s*\/smoke\s*(\r?\n|$)/.test(body);
+              if (!hasStandaloneSmoke) {
+                core.info('Comment does not contain a standalone /smoke line. Skipping.');
+                core.setOutput('should_run', 'false');
+                return;
+              }
+              prNumber = context.payload.issue.number;
+            }
+
+            if (!prNumber || Number.isNaN(prNumber)) {
+              core.setFailed('Invalid PR number.');
+              return;
+            }
+
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber
+            });
+
+            const expectedRepo = `${context.repo.owner}/${context.repo.repo}`;
+            if (!pr.head.repo || pr.head.repo.full_name !== expectedRepo) {
+              core.info(`Fork PR (${pr.head.repo?.full_name || 'unknown'}) is rejected for security.`);
+              core.setOutput('should_run', 'false');
+              return;
+            }
+
+            core.setOutput('should_run', 'true');
+            core.setOutput('pr_number', String(prNumber));
+            core.setOutput('head_sha', pr.head.sha);
+            core.setOutput('head_ref', pr.head.ref);
+            core.setOutput('base_ref', pr.base.ref);
+
+      - name: Checkout PR head
+        if: steps.pr.outputs.should_run == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pr.outputs.head_sha }}
+          fetch-depth: 0
+
+      - name: Setup Node.js 24
+        if: steps.pr.outputs.should_run == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Cache Playwright browsers
+        if: steps.pr.outputs.should_run == 'true'
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('package-lock.json') }}
+
+      - name: Install dependencies and Playwright browsers
+        if: steps.pr.outputs.should_run == 'true'
+        shell: bash
+        run: |
+          npm ci
+          npx playwright install-deps chromium webkit
+          if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then
+            npx playwright install chromium webkit
+          fi
+
+      - name: Run staged smoke verification
+        if: steps.pr.outputs.should_run == 'true'
+        id: run
+        shell: bash
+        env:
+          BASE_REF: ${{ steps.pr.outputs.base_ref }}
+        run: |
+          set -u
+          mkdir -p smoke-artifacts
+          if git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1; then
+            git diff --stat "origin/${BASE_REF}...HEAD" > smoke-artifacts/git-diff-stat.txt || true
+          else
+            echo "origin/${BASE_REF} not available in checkout" > smoke-artifacts/git-diff-stat.txt
+          fi
+
+          FAILED_STAGE=""
+          FAILED_LOG=""
+          STAGE_SUMMARY=""
+
+          run_stage() {
+            local stage="$1"
+            local cmd="$2"
+            local logfile="smoke-artifacts/${stage}.log"
+            echo "=== [${stage}] ${cmd} ==="
+            if bash -o pipefail -c "${cmd}" > >(tee "${logfile}") 2>&1; then
+              STAGE_SUMMARY="${STAGE_SUMMARY}| ${stage} | PASS |\n"
+              return 0
+            else
+              local rc=$?
+              STAGE_SUMMARY="${STAGE_SUMMARY}| ${stage} | FAIL (exit ${rc}) |\n"
+              FAILED_STAGE="${stage}"
+              FAILED_LOG="${logfile}"
+              return 1
+            fi
+          }
+
+          run_web_e2e() {
+            local logfile="smoke-artifacts/web-e2e.log"
+            npx vite preview --host 127.0.0.1 --port 3000 --strictPort > smoke-artifacts/vite-preview.log 2>&1 &
+            local server_pid=$!
+            cleanup_preview() {
+              kill "${server_pid}" >/dev/null 2>&1 || true
+              wait "${server_pid}" >/dev/null 2>&1 || true
+            }
+            trap cleanup_preview RETURN
+
+            local ready=0
+            for _ in $(seq 1 20); do
+              if curl -fsS http://127.0.0.1:3000 >/dev/null 2>&1; then
+                ready=1
+                break
+              fi
+              sleep 1
+            done
+            if [ "${ready}" -ne 1 ]; then
+              echo "Timed out waiting for vite preview on 127.0.0.1:3000" | tee "${logfile}"
+              cat smoke-artifacts/vite-preview.log >> "${logfile}" || true
+              STAGE_SUMMARY="${STAGE_SUMMARY}| web-e2e | FAIL (server timeout) |\n"
+              FAILED_STAGE="web-e2e"
+              FAILED_LOG="${logfile}"
+              return 1
+            fi
+
+            if BROWSER_CHANNEL=bundled APP_URL=http://127.0.0.1:3000 npm run test:browser > >(tee "${logfile}") 2>&1; then
+              STAGE_SUMMARY="${STAGE_SUMMARY}| web-e2e | PASS |\n"
+              return 0
+            else
+              local rc=$?
+              STAGE_SUMMARY="${STAGE_SUMMARY}| web-e2e | FAIL (exit ${rc}) |\n"
+              FAILED_STAGE="web-e2e"
+              FAILED_LOG="${logfile}"
+              return 1
+            fi
+          }
+
+          run_optional_stage() {
+            local logfile="smoke-artifacts/milestone-optional.log"
+            : > "${logfile}"
+            local ran=0
+            if node -e "const p=require('./package.json'); process.exit(p.scripts && p.scripts['test:sqlite'] ? 0 : 1)"; then
+              ran=1
+              echo "--- npm run test:sqlite ---" >> "${logfile}"
+              if ! npm run test:sqlite >> "${logfile}" 2>&1; then
+                cat "${logfile}"
+                STAGE_SUMMARY="${STAGE_SUMMARY}| milestone-optional | FAIL (test:sqlite) |\n"
+                FAILED_STAGE="milestone-optional"
+                FAILED_LOG="${logfile}"
+                return 1
+              fi
+            fi
+            if [ -f "scripts/bench-ipad.mjs" ]; then
+              ran=1
+              echo "--- node scripts/bench-ipad.mjs ---" >> "${logfile}"
+              if ! BROWSER_CHANNEL=bundled node scripts/bench-ipad.mjs >> "${logfile}" 2>&1; then
+                cat "${logfile}"
+                STAGE_SUMMARY="${STAGE_SUMMARY}| milestone-optional | FAIL (bench-ipad) |\n"
+                FAILED_STAGE="milestone-optional"
+                FAILED_LOG="${logfile}"
+                return 1
+              fi
+              cp -f dist-ipad/bench-report.* smoke-artifacts/ 2>/dev/null || true
+            fi
+            if [ "${ran}" -eq 0 ]; then
+              echo "No optional milestone scripts registered yet." > "${logfile}"
+              STAGE_SUMMARY="${STAGE_SUMMARY}| milestone-optional | SKIP (not registered yet) |\n"
+            else
+              cat "${logfile}"
+              STAGE_SUMMARY="${STAGE_SUMMARY}| milestone-optional | PASS |\n"
+            fi
+            return 0
+          }
+
+          if run_stage "privacy-guard" "node scripts/smoke-guard.mjs" \
+            && run_stage "core-build-unit" "npm run typecheck && npm test && npm run build && npm run build:ipad" \
+            && run_stage "ipad-e2e" "BROWSER_CHANNEL=bundled npm run test:ipad" \
+            && run_web_e2e \
+            && run_optional_stage; then
+            STATUS="passed"
+          else
+            STATUS="failed"
+          fi
+
+          {
+            echo "# Nightly Smoke Summary"
+            echo ""
+            echo "- Status: ${STATUS}"
+            echo "- Head Ref: \`${{ steps.pr.outputs.head_ref }}\` (\`${{ steps.pr.outputs.head_sha }}\`)"
+            echo "- Failed Stage: \`${FAILED_STAGE:-none}\`"
+            echo ""
+            echo "| Stage | Result |"
+            echo "| --- | --- |"
+            printf "%b" "${STAGE_SUMMARY}"
+            echo ""
+            echo "## git diff --stat"
+            echo '```text'
+            cat smoke-artifacts/git-diff-stat.txt
+            echo '```'
+          } > smoke-artifacts/summary.md
+
+          echo "status=${STATUS}" >> "$GITHUB_OUTPUT"
+          echo "failed_stage=${FAILED_STAGE}" >> "$GITHUB_OUTPUT"
+          echo "failed_log=${FAILED_LOG}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload smoke artifacts
+        if: steps.pr.outputs.should_run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-artifacts-${{ github.run_id }}
+          path: smoke-artifacts/
+          retention-days: 14
+
+      - name: Route queue and post PR comment
+        if: steps.pr.outputs.should_run == 'true'
+        uses: actions/github-script@v7
+        env:
+          SMOKE_STATUS: ${{ steps.run.outputs.status }}
+          FAILED_STAGE: ${{ steps.run.outputs.failed_stage }}
+          FAILED_LOG: ${{ steps.run.outputs.failed_log }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+          HEAD_REF: ${{ steps.pr.outputs.head_ref }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const prNumber = Number(process.env.PR_NUMBER);
+            const status = process.env.SMOKE_STATUS;
+            const failedStage = process.env.FAILED_STAGE || 'unknown';
+            const failedLogPath = process.env.FAILED_LOG || '';
+            const headRef = process.env.HEAD_REF;
+            const shortSha = (process.env.HEAD_SHA || '').slice(0, 7);
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const summary = fs.existsSync('smoke-artifacts/summary.md')
+              ? fs.readFileSync('smoke-artifacts/summary.md', 'utf8')
+              : '';
+
+            function findNextQueueItem() {
+              const queuePath = 'docs/guides/gpt_dot_task_queue.md';
+              if (!fs.existsSync(queuePath)) return null;
+              const lines = fs.readFileSync(queuePath, 'utf8').split(/\r?\n/);
+              for (const line of lines) {
+                if (!line.startsWith('|')) continue;
+                const cells = line.split('|').slice(1, -1).map(c => c.trim());
+                if (cells.length < 5) continue;
+                const id = cells[0].replace(/\*\*/g, '').trim();
+                const domain = cells[1].replace(/`/g, '').trim();
+                const goal = cells[3].replace(/\*\*/g, '').trim();
+                const state = cells[4].replace(/`/g, '').trim();
+                if (!id || id === '棒次' || /^[-:]+$/.test(id)) continue;
+                if (state !== '[DONE]') {
+                  return { id, domain, goal, state };
+                }
+              }
+              return { id: 'ALL_DONE', domain: '[BLOCKED_BY_OWNER]', goal: '全部里程碑已完成', state: '[BLOCKED_BY_OWNER]' };
+            }
+
+            async function postComment(body) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: prNumber,
+                body
+              });
+            }
+
+            if (status === 'passed') {
+              const next = findNextQueueItem();
+              const stageRows = summary.split(/\r?\n/).filter(l => l.startsWith('| ') && !l.startsWith('| Stage') && !l.startsWith('| ---')).join('\n');
+
+              if (next && next.domain === '[GATE_GEMINI]') {
+                const body = [
+                  `<!-- GATE_GEMINI_PENDING:${next.id} -->`,
+                  `### ⏸️ [云端验收通过 · 触发主策划关口 ${next.id}]`,
+                  ``,
+                  `- **分支 / 提交**：\`${headRef}\`（\`${shortSha}\`）`,
+                  `- **当前进度**：已完成前置 \`[CLOUD]\` 棒次，下一项为 **${next.id}**（${next.goal}）`,
+                  `- **Workflow Run**：${runUrl}`,
+                  ``,
+                  `| 阶段 | 结果 |`,
+                  `| --- | --- |`,
+                  stageRows,
+                  ``,
+                  `请暂停推进后续棒次，等待主策划 Gemini 在本地留言板抽检复核后发表 \`@狗蛋 交接放行\`。`
+                ].join('\n');
+                await postComment(body);
+                return;
+              }
+
+              if (!next || next.domain === '[BLOCKED_BY_OWNER]') {
+                const body = [
+                  `<!-- OWNER_GATE_REACHED -->`,
+                  `### 🎉 [云端验收通过 · 已触及终局人工闸门]`,
+                  ``,
+                  `- **分支 / 提交**：\`${headRef}\`（\`${shortSha}\`）`,
+                  `- **下一项**：${next ? `${next.id}（${next.goal}）` : '全部 `[CLOUD]` 棒次已完成'}`,
+                  `- **Workflow Run**：${runUrl}`,
+                  ``,
+                  `| 阶段 | 结果 |`,
+                  `| --- | --- |`,
+                  stageRows,
+                  ``,
+                  `自动化队列已收尾并等待人类主人进行实机验收与合入定版。`
+                ].join('\n');
+                await postComment(body);
+                return;
+              }
+
+              const nextHint = `${next.id} (${next.domain} · ${next.goal})`;
+              const body = [
+                `@狗蛋 实机验收通过，请按任务队列继续下一阶段`,
+                ``,
+                `- **分支 / 提交**：\`${headRef}\`（\`${shortSha}\`）`,
+                `- **建议下一棒**：${nextHint}`,
+                `- **Workflow Run**：${runUrl}`,
+                ``,
+                `| 阶段 | 结果 |`,
+                `| --- | --- |`,
+                stageRows
+              ].join('\n');
+              await postComment(body);
+              return;
+            }
+
+            // Failure path: count consecutive failures since last pass/handoff
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              per_page: 50
+            });
+            let prevFails = 0;
+            for (let i = comments.length - 1; i >= 0; i--) {
+              const c = comments[i].body || '';
+              if (c.includes('验收通过') || c.includes('交接放行')) break;
+              if (c.includes('验收失败') || c.includes('GEMINI_RESCUE_NEEDED')) {
+                prevFails++;
+              }
+            }
+            const failCount = prevFails + 1;
+
+            let tailLog = '(no log captured)';
+            if (failedLogPath && fs.existsSync(failedLogPath)) {
+              const logLines = fs.readFileSync(failedLogPath, 'utf8').split(/\r?\n/);
+              tailLog = logLines.slice(-80).join('\n');
+            }
+
+            if (failCount >= 2) {
+              const body = [
+                `<!-- GEMINI_RESCUE_NEEDED -->`,
+                `### 🆘 [云端验收连续失败第 ${failCount} 次 · 请求主策划 Gemini 介入]`,
+                ``,
+                `- **分支 / 提交**：\`${headRef}\`（\`${shortSha}\`）`,
+                `- **失败阶段**：\`${failedStage}\``,
+                `- **Workflow Run**：${runUrl}`,
+                ``,
+                `已暂停自动继续，等待主策划 Gemini 诊断并发表 \`@狗蛋 交接放行\` 后再恢复推进。`,
+                ``,
+                `\`\`\`text`,
+                tailLog,
+                `\`\`\``
+              ].join('\n');
+              await postComment(body);
+            } else {
+              const body = [
+                `@狗蛋 实机验收失败，请修复`,
+                ``,
+                `- **分支 / 提交**：\`${headRef}\`（\`${shortSha}\`）`,
+                `- **失败阶段**：\`${failedStage}\``,
+                `- **Workflow Run**：${runUrl}`,
+                ``,
+                `\`\`\`text`,
+                tailLog,
+                `\`\`\``
+              ].join('\n');
+              await postComment(body);
+            }
+
+            core.setFailed(`Nightly smoke failed at stage: ${failedStage}`);

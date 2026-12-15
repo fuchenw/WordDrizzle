@@ -51,6 +51,8 @@ dist-ssr
 *.sqlite*
 *.yaml
 *.yml
+!.github/workflows/*.yml
+!.github/workflows/*.yaml
 *.jsonl
 *.json
 !package.json
@@ -63,3 +65,5 @@ dist-ssr
 /AGENTS.md
 /*.md
 !/README.md
+/runtime/
+/local_private/

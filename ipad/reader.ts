@@ -2,7 +2,7 @@ namespace Ipad {
   interface PackedBook { name: string; size: number; source: string }
   type Words = Record<string, string>;
   type Dictionary = Record<string, [number, string]>;
-  interface Position { chapter: number; page: number }
+  interface Position { chapter: number; page: number; offset?: number }
 
   const byId = (id: string) => document.getElementById(id)!;
   const input = (id: string) => byId(id) as HTMLInputElement;
@@ -27,7 +27,11 @@ namespace Ipad {
     try { localStorage.setItem(prefix + key, session[key]); } catch (_) { warn(); }
   }
 
-  const prefs = read('preferences', { size: 21, ruby: true, level: 0, showFreq: true, showKnown: true });
+  function pageLimit(value: number) {
+    return value === 3000 || value === 12000 ? value : 1300;
+  }
+  const prefs = read('preferences', { size: 21, ruby: true, level: 0, showFreq: true, showKnown: true, pageLimit: 1300 });
+  prefs.pageLimit = pageLimit(prefs.pageLimit);
   // M1–M2 preferences have no highlight switches. Only an explicit false opts out.
   prefs.showFreq = prefs.showFreq !== false;
   prefs.showKnown = prefs.showKnown !== false;
@@ -35,7 +39,10 @@ namespace Ipad {
   let book: Ebook | null = null;
   let key = '';
   let position: Position = { chapter: 0, page: 0 };
-  let pages: string[] = [];
+  let chapterText = '';
+  let pages: number[] = [];
+  const anchors: { offset: number; node: HTMLElement }[] = [];
+  let restoredTop = 0;
   let selected = '';
   let busy = false;
 
@@ -344,23 +351,85 @@ namespace Ipad {
     finishSample(sample);
   }
 
+  // Keep only the current chapter and its page starts. Positions use offsets
+  // into this text, never the rendered textContent (which includes glosses).
+  function pageStarts(text: string, limit: number): number[] {
+    const starts: number[] = [];
+    let start = 0;
+    while (start < text.length) {
+      const chunk = text.slice(start, start + limit);
+      const first = chunk.search(/\S/);
+      if (first >= 0) starts.push(start + first);
+      let length = chunk.length;
+      if (start + length < text.length) {
+        // Same paragraph / word preference as the original 1300 / 780 split.
+        const window = text.slice(start, start + limit + 1);
+        const line = window.lastIndexOf('\n');
+        const space = window.lastIndexOf(' ');
+        if (line > limit * .6) length = line;
+        else if (space > limit * .6) length = space;
+        if (/[\uD800-\uDBFF]/.test(chunk.charAt(length - 1))) length--;
+      }
+      start += length;
+    }
+    return starts;
+  }
+
+  function seek(offset: number) {
+    position.offset = Math.max(0, Math.min(offset, chapterText.length - 1));
+    position.page = 0;
+    while (position.page + 1 < pages.length && pages[position.page + 1] <= position.offset) position.page++;
+  }
+
+  // Record the first line under the sticky toolbar only on leaving the page,
+  // never on every scroll event or word rating.
+  function rememberPosition() {
+    if (!book || !anchors.length || byId('reader').hidden || window.pageYOffset === restoredTop) return;
+    const edge = chapterMenu.parentElement!.getBoundingClientRect().bottom;
+    let lo = 0, hi = anchors.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (anchors[mid].node.getBoundingClientRect().top < edge - 1) lo = mid + 1;
+      else hi = mid;
+    }
+    position.offset = anchors[Math.min(lo, anchors.length - 1)].offset;
+    restoredTop = window.pageYOffset;
+    save(key, position);
+  }
+  window.addEventListener('pagehide', rememberPosition);
+
+  function restorePosition() {
+    if (position.offset !== undefined && position.offset > pages[position.page]) {
+      let i = anchors.length - 1;
+      while (i > 0 && anchors[i].offset > position.offset) i--;
+      const edge = chapterMenu.parentElement!.getBoundingClientRect().bottom;
+      window.scrollTo(0, Math.max(0, anchors[i].node.getBoundingClientRect().top + window.pageYOffset - edge));
+    }
+    restoredTop = window.pageYOffset;
+  }
+
   function renderPage() {
     if (!book) return;
     const content = byId('content');
     content.textContent = '';
     content.style.fontSize = prefs.size + 'px';
-    const lines = pages[position.page].split('\n');
+    anchors.length = 0;
+    let offset = pages[position.page];
+    const lines = chapterText.slice(offset, pages[position.page + 1]).trim().split('\n');
     for (let row = 0; row < lines.length; row++) {
       const paragraph = document.createElement('p');
+      anchors.push({ offset, node: paragraph });
       const tokens = lines[row].split(/([a-zA-Z]+(?:'[a-zA-Z]+)?)/g);
       for (let i = 0; i < tokens.length; i++) {
         const token = tokens[i];
+        offset += token.length;
         if (i % 2 === 0) {
           paragraph.appendChild(document.createTextNode(token));
           continue;
         }
         const word = wordKey(token);
         const span = document.createElement('span');
+        anchors.push({ offset: offset - token.length, node: span });
         span.setAttribute('data-word', word);
         const base = document.createElement('span');
         base.className = 'wd-rb';
@@ -374,6 +443,7 @@ namespace Ipad {
         paragraph.appendChild(span);
       }
       content.appendChild(paragraph);
+      offset++; // newline
     }
     chapterMenu.selectedIndex = position.chapter;
     byId('progress').textContent = (position.page + 1) + ' / ' + pages.length + ' 页';
@@ -383,16 +453,26 @@ namespace Ipad {
     layoutGlosses();
   }
 
-  async function navigate(chapter: number, page: number, touchend?: number) {
+  async function navigate(chapter: number, page: number, touchend?: number, saved?: Position) {
     if (!book || busy || chapter < 0 || chapter >= book.chapters.length) return;
     const sample = beginSample(chapter === position.chapter ? 'page' : 'chapter', touchend);
     busy = true;
     status('正在读取…');
     try {
-      if (!pages.length || position.chapter !== chapter) pages = await book.load(chapter);
+      if (!pages.length || position.chapter !== chapter) {
+        chapterText = (await book.load(chapter)) || '本节没有可显示的文字，请翻到下一节。';
+        pages = pageStarts(chapterText, prefs.pageLimit);
+      }
       position = { chapter, page: page < 0 ? pages.length - 1 : Math.min(page, pages.length - 1) };
+      if (saved && typeof saved.offset === 'number' && isFinite(saved.offset)) seek(saved.offset);
+      else if (saved && page > 0 && prefs.pageLimit !== 1300) {
+        // Legacy progress only stored a page number at the original limit.
+        const old = pageStarts(chapterText, 1300);
+        seek(old[Math.min(page, old.length - 1)]);
+      } else position.offset = pages[position.page];
       display('reader');
       renderPage();
+      restorePosition();
       // A chapter sample includes async load/decompression and DOM rendering.
       finishSample(sample);
     } catch (error) {
@@ -414,13 +494,14 @@ namespace Ipad {
       pages = [];
       byId('title').textContent = book.title;
       chapterMenu.textContent = '';
-      book.chapters.forEach((path, index) => {
-        const label = (index + 1) + ' / ' + book!.chapters.length + ' · ' + path.split('/').pop();
-        chapterMenu.add(new Option(label, String(index)));
-      });
-      const saved = read(key, { chapter: 0, page: 0 });
+      for (let i = 0; i < book.chapters.length; i++) {
+        const label = (i + 1) + ' / ' + book.chapters.length + ' · ' + book.chapters[i];
+        chapterMenu.add(new Option(label, String(i)));
+      }
+      const saved = read<Position>(key, { chapter: 0, page: 0 });
+      const chapter = Math.max(0, Math.min(Math.floor(saved.chapter) || 0, book.chapters.length - 1));
       busy = false;
-      await navigate(Math.min(saved.chapter, book.chapters.length - 1), saved.page);
+      await navigate(chapter, Math.max(0, Math.floor(saved.page) || 0), undefined, saved);
     } catch (error) {
       book = null;
       status('请使用无 DRM 的文字 EPUB。' + String(error));
@@ -429,7 +510,10 @@ namespace Ipad {
 
   function shelf() {
     if (busy) return;
+    rememberPosition();
     book = null;
+    chapterText = '';
+    anchors.length = 0;
     pages = [];
     byId('content').textContent = '';
     display('shelf');
@@ -498,10 +582,12 @@ namespace Ipad {
   let merged = false;
   function settings() {
     if (busy) return;
+    rememberPosition();
     readingTop = window.pageYOffset;
     merged = false;
     display('preferences');
     input('size').value = String(prefs.size);
+    input('page-limit').value = String(prefs.pageLimit);
     input('level').value = String(prefs.level);
     syncLayers();
     preview();
@@ -533,6 +619,8 @@ namespace Ipad {
   };
   bindFastTap(byId('done'), () => {
     const oldLevel = prefs.level;
+    const oldLimit = prefs.pageLimit;
+    prefs.pageLimit = pageLimit(Number(input('page-limit').value));
     prefs.size = Number(input('size').value);
     prefs.level = Number(input('level').value);
     prefs.ruby = input('ruby').checked;
@@ -542,6 +630,13 @@ namespace Ipad {
     save('preferences', prefs);
     if (book && pages.length) {
       display('reader');
+      if (oldLimit !== prefs.pageLimit) {
+        pages = pageStarts(chapterText, prefs.pageLimit);
+        seek(position.offset || 0);
+        renderPage();
+        restorePosition();
+        return;
+      }
       // A merge can change token normalization. Layer and font preferences
       // alone should keep the entire reading page, including word identities.
       if (merged) renderPage();

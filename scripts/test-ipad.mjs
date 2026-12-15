@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { strict as assert } from 'node:assert';
-import { sampleBook } from './fixture.mjs';
+import { sampleBook, tocBook } from './fixture.mjs';
 
 // A1: Check the executable in the shipped HTML, not comments, dictionary text or the Node harness.
 function checkRuntime(html) {
@@ -165,7 +165,7 @@ async function touchMatrix(page) {
   check(await fire('touchend', { selector: '#next' }), 'A3: second finger elsewhere', false);
   await page.clock.runFor(350);
   assert.equal((await fire('click')).turn, 0, 'A3: delayed click after two targets');
-  for (const selector of ['#chapter', '#file', '.picker', '#wordbook']) {
+  for (const selector of ['#chapter', '#page-limit', '#file', '.picker', '#wordbook']) {
     check(await start(selector), selector, false);
     check(await fire('touchend'), selector, false);
   }
@@ -283,6 +283,75 @@ async function readingLayout(page) {
   console.log('M7: one-row reader, gloss collision recovery and persistent layer controls passed', layout);
 }
 
+async function chapterMatrix(page) {
+  const menu = page.locator('#chapter');
+  const open = async (name, buffer) => {
+    await page.locator('#file').setInputFiles({ name, buffer, mimeType: 'application/epub+zip' });
+    await page.locator('#reader').waitFor();
+  };
+  const book = await tocBook(3);
+  const broken = await JSZip.loadAsync(book);
+  broken.file('book/toc/nav.xhtml', '<nav><a>broken');
+  await open('broken-nav.epub', await broken.generateAsync({ type: 'nodebuffer' }));
+  assert.match(await menu.locator('option').first().textContent(), /Opening$/);
+  await page.locator('#back').tap();
+  for (const version of [2, 3]) {
+    await open('coast-' + version + '.epub', version === 2 ? await tocBook(2) : book);
+    const titles = await menu.locator('option').allTextContents();
+    assert.equal(titles.length, 4);
+    assert.match(titles[0], /海岸序曲$/);
+    assert.match(titles[1], /↳\s*Mist & Rain$/);
+    assert.match(titles[2], /回到港湾$/);
+    assert.match(titles[3], /第 4 节$/);
+    assert.doesNotMatch(titles.join(' '), /\.xhtml/);
+    await menu.selectOption('1');
+    await page.locator('#content').filter({ hasText: 'Row 1:' }).waitFor();
+    if (version === 2) await page.locator('#back').tap();
+  }
+
+  const progress = page.locator('#progress');
+  const anchor = page.locator('#content p').filter({ hasText: /^Row 40:/ });
+  const checkPosition = async (current, count) => {
+    await anchor.waitFor();
+    assert.equal(await menu.inputValue(), '1');
+    assert.equal(await progress.textContent(), current + ' / ' + count + ' 页');
+    assert.ok(await anchor.evaluate(row => {
+      const rect = row.getBoundingClientRect();
+      return rect.bottom > document.querySelector('#reader nav').getBoundingClientRect().bottom &&
+        rect.top < document.querySelector('footer').getBoundingClientRect().top;
+    }), 'M8: lost the visible passage after repagination');
+  };
+  const changeLimit = async (before, after) => {
+    await page.locator('#reader-settings').tap();
+    const select = page.locator('#page-limit');
+    assert.equal(await select.inputValue(), String(before));
+    await select.selectOption(String(after));
+    await page.locator('#done').tap();
+    await page.locator('#reader').waitFor();
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('worddrizzle.ios9.preferences')).pageLimit), after);
+  };
+  for (let i = 0; i < 3; i++) await page.locator('#next').tap();
+  await checkPosition(4, 5);
+  await changeLimit(1300, 3000);
+  await checkPosition(2, 3);
+  await page.reload();
+  await open('coast-3.epub', book);
+  await checkPosition(2, 3);
+  await changeLimit(3000, 12000);
+  await checkPosition(1, 1);
+  await changeLimit(12000, 1300);
+  await checkPosition(4, 5);
+
+  await changeLimit(1300, 12000);
+  await menu.selectOption('3');
+  await page.locator('#content').filter({ hasText: '海海' }).waitFor();
+  assert.equal(await progress.textContent(), '1 / 2 页');
+  assert.equal(await page.locator('#content').textContent(), '海'.repeat(11999));
+  await page.locator('#next').tap();
+  assert.equal(await page.locator('#content').textContent(), '🌊End');
+  console.log('M8: EPUB2/3 nested titles, fallback, page limits, anchor and reload passed');
+}
+
 async function desktopMatrix(page) {
   const click = selector => page.locator(selector).first().click();
   const progress = async n => assert.equal(await page.locator('#progress').textContent(), n + ' / 3 页');
@@ -382,6 +451,9 @@ try {
       const layout = await readerPage(browser, errors, 'matrix', false);
       await readingLayout(layout);
       await layout.close();
+      const chapters = await readerPage(browser, errors, '', true);
+      await chapterMatrix(chapters);
+      await chapters.close();
       assert.deepEqual(errors, []);
       console.log(engine.name(), 'A2–A6: fast taps, rejection, desktop keys, local DOM and persistence passed');
 

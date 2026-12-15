@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join, posix } from 'node:path';
+import { createHash } from 'node:crypto';
+import { lstatSync, readFileSync } from 'node:fs';
+import { posix } from 'node:path';
 
 const FORBIDDEN_PREFIXES = [
   'data/',
@@ -11,7 +12,8 @@ const FORBIDDEN_PREFIXES = [
   'sdks/',
   'ios9-native/.theos/',
   'ios9-native/packages/',
-  'ios9-native/obj/'
+  'ios9-native/obj/',
+  'ios9-native/.obj/'
 ];
 
 const FORBIDDEN_EXTENSIONS = [
@@ -27,7 +29,12 @@ const FORBIDDEN_EXTENSIONS = [
   '.idx',
   '.idx.gz',
   '.mdx',
-  '.mdd'
+  '.mdd',
+  '.sdk',
+  '.app',
+  '.dylib',
+  '.o',
+  '.framework'
 ];
 
 const SQLITE_ALLOWLIST = new Set([
@@ -38,7 +45,15 @@ const IOS10_BLACKLIST = [
   'safeAreaLayoutGuide',
   'safeAreaInsets',
   'UIImpactFeedbackGenerator',
-  'UIGraphicsImageRenderer'
+  'UIGraphicsImageRenderer',
+  'UIWindowScene',
+  'UIScene',
+  'UIStatusBarManager',
+  'UIHostingController',
+  'UISheetPresentationController',
+  'systemBackgroundColor',
+  'labelColor',
+  'systemImageNamed'
 ];
 
 const PRIVACY_PATH_PATTERNS = [
@@ -48,15 +63,20 @@ const PRIVACY_PATH_PATTERNS = [
 ];
 
 function listTrackedFiles() {
-  const output = execFileSync('git', ['ls-files', '-z'], { encoding: 'utf8' });
-  return output.split('\0').filter(Boolean).map(p => p.replace(/\\/g, '/'));
+  const output = execFileSync('git', ['ls-files', '--stage', '-z'], { encoding: 'utf8' });
+  return output.split('\0').filter(Boolean).map(entry => {
+    const tab = entry.indexOf('\t');
+    const [mode, , stage] = entry.slice(0, tab).split(' ');
+    const raw = entry.slice(tab + 1);
+    return { mode, stage, path: raw.replace(/\\/g, '/'), raw };
+  });
 }
 
 function checkTrackedPrivacy(files, violations) {
-  for (const file of files) {
+  for (const { path: file } of files) {
     const lower = file.toLowerCase();
     for (const prefix of FORBIDDEN_PREFIXES) {
-      if (lower.startsWith(prefix.toLowerCase())) {
+      if (lower === prefix.slice(0, -1) || lower.startsWith(prefix)) {
         violations.push(`Tracked path in forbidden directory (${prefix}): ${file}`);
       }
     }
@@ -66,8 +86,8 @@ function checkTrackedPrivacy(files, violations) {
       violations.push(`Tracked env file: ${file}`);
     }
 
-    if (lower.includes('.sdk/')) {
-      violations.push(`Tracked SDK path: ${file}`);
+    if (/\.(?:sdk|app|framework)\//.test(lower)) {
+      violations.push(`Tracked SDK or generated bundle path: ${file}`);
     }
 
     if (/bootstrap[_-]?prompt/i.test(base)) {
@@ -90,70 +110,196 @@ function checkTrackedPrivacy(files, violations) {
   }
 }
 
-function collectSourceFiles(dir, result = []) {
-  if (!existsSync(dir)) return result;
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      collectSourceFiles(full, result);
-    } else if (/\.(h|m|mm)$/i.test(entry.name)) {
-      result.push(full);
+const nativeRoot = 'ios9-native';
+const nativeSources = [
+  'AppDelegate.h', 'AppDelegate.m', 'WDBenchLogger.h', 'WDBenchLogger.m',
+  'WDReaderViewController.h', 'WDReaderViewController.m', 'WDStorage.h', 'WDStorage.m',
+  'WDTextLayout.h', 'WDTextLayout.m', 'main.m'
+];
+const samplePath = nativeRoot + '/Resources/sample_content.sqlite';
+// Only the tracked, byte-exact artifact from prepare-native-db.mjs --sample is allowed.
+const sampleSha256 = '23bab7d1c966e3eea0d1ff30258a518697dd7bd68a8418dcd1e9cb3cd1b35c09';
+const requiredNative = [
+  nativeRoot + '/Makefile', nativeRoot + '/control', nativeRoot + '/Resources/Info.plist',
+  samplePath, ...nativeSources.map(name => nativeRoot + '/Sources/' + name)
+];
+
+function plainPath(path) {
+  // lstat each expected component, never resolve an unexpected directory or link.
+  const parts = path.split('/');
+  for (let i = 1; i <= parts.length; i++) {
+    const current = parts.slice(0, i).join('/');
+    const stat = lstatSync(current, { throwIfNoEntry: false });
+    if (!stat) throw new Error('Missing ' + current);
+    if (i < parts.length) {
+      if (!stat.isDirectory()) throw new Error('Expected an ordinary directory: ' + current);
+    } else if (!stat.isFile() || stat.nlink !== 1) {
+      throw new Error('Expected an ordinary unlinked file: ' + current);
     }
   }
-  return result;
 }
 
-function checkIos9Native(violations) {
-  if (!existsSync('ios9-native')) {
+function readText(file) {
+  const source = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(file));
+  if (!source.trim() || source.includes('\0')) throw new Error('Expected UTF-8 text: ' + file);
+  return source;
+}
+
+function expect(ok, failure) {
+  if (!ok) throw new Error(failure);
+}
+
+// Native MVP's source plist is intentionally a flat XML dict of these scalar/array types.
+// Do not search loosely across unrelated key/value pairs or expand an XML external entity.
+function readPlist(file) {
+  const xml = readText(file).replace(/<!--[\s\S]*?-->/g, '');
+  const body = /^(?:\s*<\?xml[^>]*\?>)?(?:\s*<!DOCTYPE plist PUBLIC "-\/\/Apple\/\/DTD PLIST 1\.0\/\/EN" "http:\/\/www\.apple\.com\/DTDs\/PropertyList-1\.0\.dtd">)?\s*<plist version="1\.0">\s*<dict>([\s\S]*?)<\/dict>\s*<\/plist>\s*$/.exec(xml);
+  expect(body, 'Invalid native Info.plist envelope');
+  const fields = new Map();
+  const token = /\s*<key>([\w~]+)<\/key>\s*(<string>[^<]*<\/string>|<integer>\d+<\/integer>|<(?:true|false)\s*\/>|<array>(?:\s*(?:<integer>\d+<\/integer>|<string>[^<]*<\/string>))*\s*<\/array>)/gy;
+  let offset = 0;
+  while (body[1].slice(offset).trim()) {
+    const match = token.exec(body[1]);
+    expect(match, 'Invalid native Info.plist entry');
+    expect(!fields.has(match[1]), 'Duplicate native Info.plist key: ' + match[1]);
+    fields.set(match[1], match[2]);
+    offset = token.lastIndex;
+  }
+  return fields;
+}
+
+function readControl(file) {
+  const fields = new Map();
+  let field = '';
+  for (const line of readText(file).trimEnd().split(/\r?\n/)) {
+    if (/^[ \t]/.test(line) && field) {
+      fields.set(field, fields.get(field) + '\n' + line.trim());
+      continue;
+    }
+    const match = /^([A-Za-z][A-Za-z0-9-]*):[ \t]*(.*)$/.exec(line);
+    expect(match, 'Invalid native Debian control field');
+    field = match[1].toLowerCase();
+    expect(!fields.has(field), 'Duplicate native Debian control field: ' + field);
+    fields.set(field, match[2].trim());
+  }
+  return fields;
+}
+
+function verifyNativeMetadata() {
+  const control = readControl(nativeRoot + '/control');
+  const plist = readPlist(nativeRoot + '/Resources/Info.plist');
+  expect(control.get('architecture') === 'iphoneos-arm', 'Native control must declare Architecture: iphoneos-arm');
+  expect(control.get('package') === 'com.fuchenw.worddrizzle', 'Unexpected native package identity');
+  expect(plist.get('MinimumOSVersion') === '<string>9.0</string>', 'Native deployment floor must be iOS 9.0');
+  expect(plist.get('CFBundleIdentifier') === '<string>com.fuchenw.worddrizzle</string>' &&
+    plist.get('CFBundleExecutable') === '<string>WordDrizzle</string>' &&
+    plist.get('CFBundlePackageType') === '<string>APPL</string>', 'Unexpected native app identity');
+  expect(plist.get('CFBundleShortVersionString') === '<string>' + control.get('version') + '</string>',
+    'Native bundle and Debian versions must match');
+  expect(plist.get('UIDeviceFamily')?.replace(/\s/g, '') === '<array><integer>2</integer></array>',
+    'Native app must target the iPad device family');
+  const makefile = readText(nativeRoot + '/Makefile').replace(/\\\r?\n/g, ' ');
+  function value(key) {
+    const fields = [...makefile.matchAll(new RegExp('^' + key + '[ \\t]*(?::|\\?)?=[ \\t]*([^#\\r\\n]*)', 'gm'))];
+    expect(fields.length === 1, 'Native Makefile must declare ' + key + ' once');
+    return fields[0][1].trim();
+  }
+  expect(value('ARCHS') === 'arm64' && /^iphone:clang:[\w.]+:9\.0$/.test(value('TARGET')),
+    'Native Makefile must target ARM64 / iOS 9.0');
+  expect(value('APPLICATION_NAME') === 'WordDrizzle' && value('WordDrizzle_INSTALL_PATH') === '/Applications',
+    'Native Makefile must install WordDrizzle.app under /Applications');
+  expect(value('WordDrizzle_RESOURCE_DIRS') === 'Resources', 'Native Makefile must bundle Resources');
+  expect(value('WordDrizzle_LIBRARIES') === 'sqlite3', 'Native Makefile must link only system libsqlite3');
+  expect(value('WordDrizzle_FRAMEWORKS').split(/\s+/).sort().join(' ') === 'Foundation UIKit',
+    'Native Makefile must link only the expected system frameworks');
+  const units = value('WordDrizzle_FILES').split(/\s+/).sort();
+  const required = nativeSources.filter(name => name.endsWith('.m')).map(name => 'Sources/' + name).sort();
+  expect(units.join(' ') === required.join(' '), 'Native Makefile must build all expected Objective-C units');
+}
+
+function scanSource(path, violations) {
+  // Remove comments, preserving line numbers. Keep strings to catch late selector lookup.
+  const code = readText(path).replace(/"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g,
+    token => token.startsWith('/') ? token.replace(/[^\r\n]/g, ' ') : token);
+  for (const [idx, line] of code.split(/\r?\n/).entries()) {
+    for (const api of IOS10_BLACKLIST) {
+      if (new RegExp('\\b' + api + '\\b').test(line)) {
+        violations.push(`Unsupported post-iOS 9 API "${api}" in ${path}:${idx + 1}`);
+      }
+    }
+    if (PRIVACY_PATH_PATTERNS.some(pattern => pattern.test(line))) {
+      violations.push(`Hardcoded local user path in ${path}:${idx + 1}`);
+    }
+  }
+}
+
+async function verifySample() {
+  expect(Number(process.versions.node.split('.')[0]) >= 24, 'Native sample audit requires Node 24+ with node:sqlite');
+  let DatabaseSync;
+  try { ({ DatabaseSync } = await import('node:sqlite')); }
+  catch { throw new Error('Native sample audit requires Node 24+ with node:sqlite enabled'); }
+  for (const suffix of ['-wal', '-shm', '-journal']) {
+    expect(!lstatSync(samplePath + suffix, { throwIfNoEntry: false }), 'Native sample database must not have sidecars');
+  }
+  expect(lstatSync(samplePath).size <= 128 * 1024, 'Native sample database is oversized');
+  const bytes = readFileSync(samplePath);
+  expect(createHash('sha256').update(bytes).digest('hex') === sampleSha256,
+    'Native sample database differs from the canonical synthetic v1 fixture');
+  const db = new DatabaseSync(samplePath, { readOnly: true });
+  try {
+    expect(db.prepare('PRAGMA application_id').get().application_id === 0x57444354 &&
+      db.prepare('PRAGMA user_version').get().user_version === 1, 'Native sample database must be WDCT v1');
+    expect(db.prepare('PRAGMA quick_check').get().quick_check === 'ok', 'Native sample failed SQLite quick_check');
+    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all();
+    expect(tables.map(row => row.name).join(',') === 'chapters,dictionary,meta,paragraphs',
+      'Native sample database must contain content tables only');
+    expect(db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get()?.value === '1',
+      'Native sample metadata must declare schema version 1');
+    for (const [table, expected] of [['chapters', 2], ['paragraphs', 4], ['dictionary', 3]]) {
+      expect(db.prepare('SELECT count(*) AS count FROM ' + table).get().count === expected,
+        'Native sample database has unexpected synthetic row counts');
+    }
+  } finally {
+    db.close();
+  }
+}
+
+async function checkIos9Native(tracked, violations) {
+  const entries = tracked.filter(entry => {
+    const path = entry.path.toLowerCase();
+    return path === nativeRoot || path.startsWith(nativeRoot + '/');
+  });
+  if (!entries.length && !lstatSync(nativeRoot, { throwIfNoEntry: false })) {
     return { checked: false, sourceCount: 0 };
   }
-
-  const plistPath = join('ios9-native', 'Resources', 'Info.plist');
-  if (!existsSync(plistPath)) {
-    violations.push(`Missing ${plistPath}`);
-  } else {
-    const plist = readFileSync(plistPath, 'utf8');
-    if (!/<key>\s*MinimumOSVersion\s*<\/key>[\s\S]*?<string>\s*9\.0\s*<\/string>/i.test(plist)) {
-      violations.push(`${plistPath} must declare <key>MinimumOSVersion</key> with 9.0`);
+  const available = new Set();
+  for (const entry of entries) {
+    if (entry.raw !== entry.path || entry.mode !== '100644' || entry.stage !== '0' || !requiredNative.includes(entry.path)) {
+      violations.push('Unexpected tracked native file or mode: ' + entry.path);
+    } else {
+      available.add(entry.path);
     }
   }
-
-  const controlPath = join('ios9-native', 'control');
-  if (!existsSync(controlPath)) {
-    violations.push(`Missing ${controlPath}`);
-  } else {
-    const control = readFileSync(controlPath, 'utf8');
-    if (!/^Architecture:\s*iphoneos-arm\b/m.test(control)) {
-      violations.push(`${controlPath} must declare Architecture: iphoneos-arm`);
+  for (const path of requiredNative) {
+    if (!available.has(path)) violations.push('Missing tracked native file: ' + path);
+  }
+  if (!violations.length) {
+    try {
+      for (const path of requiredNative) plainPath(path);
+      verifyNativeMetadata();
+      for (const name of nativeSources) scanSource(nativeRoot + '/Sources/' + name, violations);
+      if (!violations.length) await verifySample();
+    } catch (error) {
+      violations.push(error.message);
     }
   }
-
-  const sourcesDir = join('ios9-native', 'Sources');
-  const sourceFiles = collectSourceFiles(sourcesDir);
-  for (const file of sourceFiles) {
-    const content = readFileSync(file, 'utf8');
-    const lines = content.split(/\r?\n/);
-    lines.forEach((line, idx) => {
-      for (const api of IOS10_BLACKLIST) {
-        if (line.includes(api) && !/respondsToSelector|@available|NSClassFromString/.test(line)) {
-          violations.push(`Unprotected iOS 10+ API "${api}" in ${file}:${idx + 1}`);
-        }
-      }
-      for (const pattern of PRIVACY_PATH_PATTERNS) {
-        if (pattern.test(line)) {
-          violations.push(`Hardcoded local user path in ${file}:${idx + 1}`);
-        }
-      }
-    });
-  }
-
-  return { checked: true, sourceCount: sourceFiles.length };
+  return { checked: true, sourceCount: nativeSources.length };
 }
 
 const trackedFiles = listTrackedFiles();
 const violations = [];
 checkTrackedPrivacy(trackedFiles, violations);
-const ios9Result = checkIos9Native(violations);
+const ios9Result = await checkIos9Native(trackedFiles, violations);
 
 if (violations.length > 0) {
   console.error('smoke-guard failed with violations:');

@@ -1,6 +1,6 @@
 # WordDrizzle 原生版：制书、传书与同步
 
-适用于 `ios9-native` 的 iOS 9.0 原生 App，不适用于单文件 HTML。**只传书库和词典，不要覆盖 iPad 的学习库。** 以下是操作说明，不代表已用 Apple SDK 编译、安装或在 iPad 上验收；这些工作留给主人在 N6 放行后执行。
+适用于 `ios9-native` 的 iOS 9.0 原生 App，不适用于单文件 HTML。**只传书库和词典，不要覆盖 iPad 的学习库。** 第 4 节说明如何在云端编译和核对安装包；iPad 安装与实测仍留待主人在 N6 放行。
 
 ## 1. Windows 制库
 
@@ -62,11 +62,19 @@ console.log({ words: merged.vocab.length, books: merged.reading_progress.length,
 
 **PC → iPad**：将合并结果或单独的 PC JSON v1 导出复制成设备上的 `Documents/WordDrizzle/import.json`（不在 `exports/` 内）。在书架点「导入同步」→「备份并合并导入」。App 先写入只读 `exports/backup-*.json`，再以事务合并；核对弹窗的冲突数及备份名。备份失败不写库，单份文件及合并后的结果不得超过 32 MiB。重新导入旧备份仍按时间合并，**不是强制回滚**。
 
-## 4. N6 放行后：仅仓库主人手动出包
+## 4. 云端编译与取包（无需 SDK Secret）
 
-平时只跑源码审计，不需要 SDK。**不在 PR 中配置密钥或启动出包。** 主人完成审阅并合入后，确认默认分支已登记 [iOS 9 native audit](../../.github/workflows/ios9-native.yml)，否则 Actions 可能没有手动入口。实际构建只能选择受保护的 `ios9-native`，不能选择默认分支或功能分支。
+[原生工作流](../../.github/workflows/ios9-native.yml)先跑 `source-only` 源码审计，通过后才可运行 `package`。**只看到源码报告、打包任务显示 Skipped，或只收到评论验收通过，都不能证明已有安装包。**
 
-1. 在仓库 Settings → Environments 创建 `ios9-licensed-sdk`，只允许受保护的 `ios9-native` 部署，并配置人工审批。仅当许可允许在该环境使用时，准备自有 SDK 的私有 tar 包，根部只有一个 `iPhoneOS9.0.sdk` 至 `iPhoneOS9.3.sdk` 目录，归档不超过 1 GiB。不要把 SDK 放进仓库或构建产物。
-2. 在该环境添加两个 **Secrets**：`WORDDRIZZLE_IOS9_SDK_URL`（短时私有 HTTPS 直链，直接返回 200、不重定向）、`WORDDRIZZLE_IOS9_SDK_SHA256`（对归档执行 `Get-FileHash .\ios9-sdk.tar -Algorithm SHA256` 所得的 64 位十六进制值）；另加 **Variable** `WORDDRIZZLE_IOS9_SDK_HOST`（仅域名，不含协议和路径）。
-3. 由仓库主人在 Actions → iOS 9 native audit → Run workflow 选择 `ios9-native`，勾选 `build_package`，确认提交与环境审批；重跑也必须由主人发起。单有源码报告不代表已生成安装包。
-4. 应从对应运行的 `worddrizzle-ios9-arm64-*` 产物中取得 `WordDrizzle-ios9-arm64.deb`、同名 `.sha256` 和 `build-audit.md`。先看审计报告，再用 `Get-FileHash .\WordDrizzle-ios9-arm64.deb -Algorithm SHA256` 核对校验文件。缺文件或哈希不符则停止。安装包只带合成样书，个人书库另按第 2 节传输。
+- **本轮用 PR 自动编译**：在 `fuchenw/WordDrizzle` 内，从同仓功能分支向 `ios9-native` 提交 PR，改动命中工作流的触发路径后，查看 PR → Checks → iOS 9 native audit。Fork PR、目标为 `ipad-ios9` 的 PR 和普通 push 均不出包。
+- **以后手动编译**：[GitHub 要求工作流存在于默认分支](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)。PR 验收合入后由主人单独将工作流同步到 `main`。届时在 Actions → iOS 9 native audit → Run workflow 选择含该工作流的 `ios9-native` 或功能分支，保留 `build_package` 勾选（默认开启）。取消勾选只做源码审计；选择 `main` 不出包。
+
+Ubuntu Runner 从 [theos/sdks 固定版本](https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS9.3.sdk.tar.xz) 下载公开 SDK，校验 SDK 配置文件并将临时目录 `$RUNNER_TEMP/worddrizzle-ios9-private/sdks/` 传给 `THEOS_SDKS_PATH`。Theos 使用 iOS 9.3 SDK 编译 arm64，最低系统为 iOS 9.0，由 ldid 作 SHA-1 ad-hoc 签名。SDK 不进仓库或产物，任务结束时清理临时目录。
+
+**核对产物**：在对应提交的 Actions 运行页确认两个任务均成功，在 Artifacts 下载并解压 `worddrizzle-ios9-arm64-*`。应仅有以下三份文件：
+
+1. `build-audit.md`：确认显示 `Mode: packaged artifact (static audit, PASS)`，检查包内容、arm64 架构、最低系统版本、禁用 API 扫描和签名结果。
+2. `WordDrizzle-ios9-arm64.deb`：只含合成样书的安装包，个人书库另按第 2 节传输。
+3. `WordDrizzle-ios9-arm64.deb.sha256`：在解压目录运行 `Get-FileHash .\WordDrizzle-ios9-arm64.deb -Algorithm SHA256`，与校验文件和报告里的包哈希逐一比对。缺文件或哈希不符就停止。
+
+云端出包和静态审计不证明可安装或能正常运行。**N6 仍须主人单独放行**，才在 iPad Air 2 安装、冷启动并实测阅读、查词和同步。

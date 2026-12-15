@@ -79,3 +79,4 @@ ios9-native/obj/
 *.sdk/
 sdks/
 !ios9-native/Resources/sample_content.sqlite
+/build

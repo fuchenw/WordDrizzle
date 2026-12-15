@@ -216,6 +216,41 @@ function frequencyMap(file) {
   return result;
 }
 
+// Concise Bing appends (labels BNC/COCA) either as a note or after the last sense.
+const rankNote = /[（(](?:[^()（）/]{0,80}?[ \t])?(-?\d+|-)?[ \t]*\/[ \t]*(-?\d+|-)?[ \t]*[）)]$/u;
+const partOfSpeech = /^(?:(?:n|v|vt|vi|adj|adv|prep|conj|pron|art|int|num|aux|abbr|pl)\.\s*(?:[&＆]\s*)?)+/i;
+function positiveRank(value) {
+  const rank = Number(value);
+  return Number.isSafeInteger(rank) && rank > 0 ? rank : null;
+}
+
+function starDictSummary(detail) {
+  const first = detail.match(/^[^\r\n]{1,64}/u)[0].trim();
+  // Preserve the original 64-code-point limit for legacy unformatted Chinese glosses.
+  if (/\p{Script=Han}/u.test(detail) && !/[\r\n\p{P}]/u.test(detail)) return { brief: first, rank: null };
+
+  let chinese, fallback, rank = null;
+  for (const match of detail.matchAll(/[^\r\n]+/g)) {
+    let line = match[0].trim();
+    const note = line.match(rankNote);
+    if (note && (!note.index || match.index + match[0].length === detail.length)) {
+      rank ??= positiveRank(note[2]) ?? positiveRank(note[1]);
+      line = line.slice(0, note.index).trim();
+    }
+    if (chinese || !line || /^(?:[*★☆]|\/|\[|【|［|\(|（)/u.test(line)) continue;
+    const sense = line.replace(partOfSpeech, '').replace(/^[\s\p{P}]+/u, '').split(/[;；]/, 1)[0].trim();
+    if (!sense) continue;
+    // Limit by code points, not UTF-16 units; shorten long comma lists only.
+    let brief = sense.match(/^.{1,16}/su)[0];
+    if (/^.{13}/su.test(brief)) brief = brief.split(/[,，]/, 1)[0];
+    brief = brief.replace(/[\s\p{P}]+$/u, '');
+    if (!brief) continue;
+    if (/\p{Script=Han}/u.test(sense)) chinese = brief;
+    else fallback ??= brief;
+  }
+  return { brief: chinese ?? fallback ?? first, rank };
+}
+
 // The desktop reader uses 32-bit StarDict byte ranges and UTF-8 text. Keep the
 // compact index in memory, but never load a whole multi-hundred-MB .dict.
 function importStarDict(db, index, fd, fileSize, frequencies) {
@@ -250,9 +285,9 @@ function importStarDict(db, index, fd, fileSize, frequencies) {
     }
     const detail = decode.decode(buffer.subarray(0, size)).replace(/\0$/, '').trim();
     if (!detail || detail.includes('\0')) throw new Error('Expected a plain-text StarDict definition');
-    const brief = detail.match(/^[^\r\n]{1,64}/u)[0].trim();
+    const { brief, rank } = starDictSummary(detail);
     const frequency = frequencies.get(word);
-    if (insert.run(word, frequency?.lemma ?? word, frequency?.rank ?? null, brief, detail).changes) entries++;
+    if (insert.run(word, frequency?.lemma ?? word, frequency?.rank ?? rank, brief, detail).changes) entries++;
     else append.run(detail, word, detail);
   }
   if (!entries) throw new Error('Empty StarDict index');

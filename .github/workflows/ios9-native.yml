@@ -2,14 +2,14 @@ name: iOS 9 native audit
 
 on:
   pull_request:
-    branches: [ipad-ios9]
+    branches: [ios9-native, ipad-ios9]
     paths:
       - 'ios9-native/**'
       - 'scripts/audit-ios9-deb.mjs'
       - 'scripts/smoke-guard.mjs'
       - '.github/workflows/ios9-native.yml'
   push:
-    branches: [ipad-ios9]
+    branches: [ios9-native, ipad-ios9]
     paths:
       - 'ios9-native/**'
       - 'scripts/audit-ios9-deb.mjs'

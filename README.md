@@ -58,3 +58,4 @@ StarDict 需要按小写词头排序的 32 位索引和 UTF-8 纯文本释义。
 
 - 自动化验收入口：PC Web 执行 `npm test` 与 `npm run build`；`ipad-ios9` 与 `ios9-native` 的 PR 均通过默认分支上的 `/smoke` 云端流水线完成回归与静态审计。
 - 云端实施：Codex / GPT Dot 负责按队列推进 PR 功能迭代、构建与自动化回归测试。
+- 规划与关口复核：Gemini 负责任务拆解、兼容性与非破坏性红线审计及关键节点放行。

@@ -3,7 +3,7 @@
 #import <errno.h>
 #import <sys/stat.h>
 #import <limits.h>
-#import <string.h>
+#import <stddef.h>
 
 static const int WDContentID = 1464091476; // WDCT
 static const int WDDictionaryID = 0x57444449; // WDDI
@@ -17,12 +17,21 @@ static NSNumber *WDInteger(sqlite3_stmt *statement, int column)
     return value < 0 ? nil : @(value);
 }
 
+// Use a bounded scan so both text paths reject embedded NUL bytes on iOS 9.
+static BOOL WDHasNUL(const unsigned char *bytes, size_t length)
+{
+    for (size_t i = 0; i < length; ++i) {
+        if (bytes[i] == 0) return YES;
+    }
+    return NO;
+}
+
 static NSString *WDText(sqlite3_stmt *statement, int column)
 {
     if (sqlite3_column_type(statement, column) != SQLITE_TEXT) return nil;
     const unsigned char *bytes = sqlite3_column_text(statement, column);
     int length = sqlite3_column_bytes(statement, column);
-    if (bytes == NULL || memchr(bytes, 0, (size_t)length) != NULL) return nil;
+    if (bytes == NULL || WDHasNUL(bytes, (size_t)length)) return nil;
     return [[NSString alloc] initWithBytes:bytes length:(NSUInteger)length encoding:NSUTF8StringEncoding];
 }
 
@@ -30,7 +39,7 @@ static BOOL WDBindText(sqlite3_stmt *statement, int index, NSString *text)
 {
     if (!text) return sqlite3_bind_null(statement, index) == SQLITE_OK;
     NSData *data = [text dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:NO];
-    if (!data || data.length > INT_MAX || (data.length && memchr(data.bytes, 0, data.length))) return NO;
+    if (!data || data.length > INT_MAX || (data.length && WDHasNUL(data.bytes, data.length))) return NO;
     const char *bytes = data.length ? data.bytes : "";
     return sqlite3_bind_text(statement, index, bytes, (int)data.length, SQLITE_TRANSIENT) == SQLITE_OK;
 }

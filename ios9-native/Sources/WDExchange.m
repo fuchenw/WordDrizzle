@@ -224,17 +224,38 @@ static BOOL WDWordbookSpace(unsigned char c)
     return c == ' ' || c == '\t';
 }
 
+static BOOL WDWordbookReserved(unsigned char c)
+{
+    switch (c) {
+        case '!': case '*': case '&': case '[': case ']': case '{': case '}':
+        case '|': case '>': case '"': case '%': return YES;
+        default: return NO;
+    }
+}
+
+static BOOL WDWordbookGrade(unsigned char c)
+{
+    return (c >= '1' && c <= '5') || c == 'w' || c == 'i' || c == 'W' || c == 'I';
+}
+
 // A fixed-depth scanner: comments and blank lines are ignored. Keys are raw
 // Web terms, including spaces and apostrophes; the status may be quoted.
 static int WDWordbookLine(const unsigned char *line, size_t end, size_t *indent,
                           size_t *begin, size_t *length, char *grade)
 {
-    if (end > 4096 || memchr(line, 0, end)) return -1;
+    if (end > 4096) return -1;
+    size_t colon = end, comment = end;
+    // Scan the bounded line once. Reject NUL even beyond an inline comment.
+    for (size_t i = 0; i < end; i++) {
+        unsigned char c = line[i];
+        if (!c) return -1;
+        if (c == '#' && comment == end) comment = i;
+        if (c == ':' && colon == end && i < comment) colon = i;
+    }
     size_t start = 0;
     while (start < end && WDWordbookSpace(line[start])) start++;
     if (start == end || line[start] == '#') return 0;
-    const unsigned char *comment = memchr(line + start, '#', end - start);
-    if (comment) end = (size_t)(comment - line);
+    end = comment;
     while (end > start && WDWordbookSpace(line[end - 1])) end--;
     if (!start) {
         if (*indent || end != 6 || memcmp(line, "words:", 6)) return -1;
@@ -243,9 +264,8 @@ static int WDWordbookLine(const unsigned char *line, size_t end, size_t *indent,
     }
     if (!*indent || (*indent != SIZE_MAX && start != *indent)) return -1;
     *indent = start;
-    const unsigned char *colon = memchr(line + start, ':', end - start);
-    if (!colon || strchr("!*&[]{}|>\"%", line[start])) return -1;
-    size_t stop = (size_t)(colon - line), at = stop + 1;
+    if (colon >= end || WDWordbookReserved(line[start])) return -1;
+    size_t stop = colon, at = stop + 1;
     while (stop > start && WDWordbookSpace(line[stop - 1])) stop--;
     if (stop == start || (stop - start == 2 && !memcmp(line + start, "<<", 2))) return -1;
     while (at < end && WDWordbookSpace(line[at])) at++;
@@ -253,7 +273,7 @@ static int WDWordbookLine(const unsigned char *line, size_t end, size_t *indent,
         at++;
         end--;
     }
-    if (end - at != 1 || !strchr("12345wiWI", line[at])) return -1;
+    if (end - at != 1 || !WDWordbookGrade(line[at])) return -1;
     *begin = start;
     *length = stop - start;
     *grade = (char)line[at];

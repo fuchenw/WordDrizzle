@@ -366,9 +366,10 @@ static NSArray<NSString *> *WDHeadwords(NSString *key)
     return words.array;
 }
 
-static NSDictionary *WDLookup(sqlite3 *db, BOOL shared, NSArray<NSString *> *words)
+static NSDictionary *WDLookup(sqlite3 *db, BOOL shared, BOOL includeDetail, NSArray<NSString *> *words)
 {
-    const char *query = shared ?
+    const char *query = !includeDetail ?
+        "SELECT headword,lemma,freq_rank,brief_zh FROM dictionary WHERE headword=?1" : shared ?
         "SELECT headword,lemma,freq_rank,brief_zh,detail_text FROM dictionary WHERE headword=?1" :
         "SELECT headword,lemma,freq_rank,brief_zh,detail_json FROM dictionary WHERE headword=?1";
     sqlite3_stmt *statement = NULL;
@@ -379,12 +380,17 @@ static NSDictionary *WDLookup(sqlite3 *db, BOOL shared, NSArray<NSString *> *wor
             if (sqlite3_step(statement) != SQLITE_ROW) continue;
             NSString *headword = WDText(statement, 0), *lemma = WDText(statement, 1);
             id rank = sqlite3_column_type(statement, 2) == SQLITE_NULL ? [NSNull null] : WDInteger(statement, 2);
-            NSString *brief = WDText(statement, 3), *detail = WDText(statement, 4);
-            if ([headword isEqualToString:word] && lemma.length && rank && brief && detail) {
+            NSString *brief = WDText(statement, 3);
+            if (![headword isEqualToString:word] || !lemma.length || !rank || !brief) continue;
+            if (!includeDetail) {
+                result = @{@"headword": headword, @"lemma": lemma, @"freq_rank": rank, @"brief_zh": brief};
+            } else {
+                NSString *detail = WDText(statement, 4);
+                if (!detail) continue;
                 result = @{@"headword": headword, @"lemma": lemma, @"freq_rank": rank,
                            @"brief_zh": brief, (shared ? @"detail_text" : @"detail_json"): detail};
-                break;
             }
+            break;
         }
     }
     sqlite3_finalize(statement);
@@ -515,10 +521,10 @@ static NSDictionary *WDLookup(sqlite3 *db, BOOL shared, NSArray<NSString *> *wor
     return status == SQLITE_DONE && endOffset == total ? [rows copy] : @[];
 }
 
-- (NSArray<NSDictionary<NSString *, id> *> *)definitionsForWord:(NSString *)word
+- (nullable NSDictionary<NSString *, id> *)lookupWord:(NSString *)word includeDetail:(BOOL)includeDetail
 {
     NSString *key = WDWordKey(word);
-    if (!key.length) return @[];
+    if (!key.length) return nil;
     if (!_triedDictionary) {
         _triedDictionary = YES;
         NSURL *url = [WDLibrary() URLByAppendingPathComponent:@"dictionary.sqlite" isDirectory:NO];
@@ -529,8 +535,18 @@ static NSDictionary *WDLookup(sqlite3 *db, BOOL shared, NSArray<NSString *> *wor
         }
     }
     NSArray *words = WDHeadwords(key);
-    NSDictionary *entry = WDLookup(_dictionary, YES, words) ?: WDLookup(_content, NO, words);
+    return WDLookup(_dictionary, YES, includeDetail, words) ?: WDLookup(_content, NO, includeDetail, words);
+}
+
+- (NSArray<NSDictionary<NSString *, id> *> *)definitionsForWord:(NSString *)word
+{
+    NSDictionary *entry = [self lookupWord:word includeDetail:YES];
     return entry ? @[entry] : @[];
+}
+
+- (nullable NSDictionary<NSString *, id> *)summaryForWord:(NSString *)word
+{
+    return [self lookupWord:word includeDetail:NO];
 }
 
 - (NSString *)ratingForWord:(NSString *)word

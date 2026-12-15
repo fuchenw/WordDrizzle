@@ -23,6 +23,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSArray<NSDictionary<NSString *, id> *> *)paragraphsForChapterID:(NSInteger)chapterID;
 // Shared definitions provide plain detail_text; book-local results keep detail_json.
 - (NSArray<NSDictionary<NSString *, id> *> *)definitionsForWord:(NSString *)word;
+// For visible-word decoration only; does not read the detailed definition column.
+- (nullable NSDictionary<NSString *, id> *)summaryForWord:(NSString *)word;
 
 - (nullable NSString *)ratingForWord:(NSString *)word;
 - (BOOL)saveRating:(NSString *)rating

@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  closeSync, constants, fstatSync, mkdirSync, mkdtempSync, openSync, readSync, rmSync, writeFileSync
+  closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, rmSync, writeFileSync
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -45,6 +45,33 @@ function limitedFile(path, max) {
     check(readSync(fd, Buffer.alloc(1), 0, 1, offset) === 0, 'Input changed while being read');
     return result;
   } finally { closeSync(fd); }
+}
+
+// Independent of the Git index: this audit must also work on a sparse source export.
+const nativeModules = [
+  'AppDelegate', 'WDBenchLogger', 'WDBookshelfViewController', 'WDExchange',
+  'WDGlossLayoutManager', 'WDReaderViewController', 'WDStorage', 'WDTextLayout', 'WDVocabViewController'
+];
+
+function verifyNativeSources() {
+  const directory = join(root, 'ios9-native');
+  const sources = join(directory, 'Sources');
+  check(lstatSync(sources).isDirectory(), 'Expected a native source directory');
+  const names = ['main.m', ...nativeModules.flatMap(name => [name + '.h', name + '.m'])];
+  const entries = readdirSync(sources, { withFileTypes: true });
+  check(entries.length === names.length && entries.every(entry => entry.isFile() && names.includes(entry.name)),
+    'Unexpected or missing native source, header or file type');
+  for (const name of names) {
+    const source = decoder.decode(limitedFile(join(sources, name), 512 * 1024));
+    check(source.trim() && !source.includes('\0'), 'Expected nonempty UTF-8 source: ' + name);
+  }
+  const makefile = decoder.decode(limitedFile(join(directory, 'Makefile'), 64 * 1024));
+  const lines = makefile.replace(/\\\r?\n/g, ' ');
+  const lists = [...lines.matchAll(/^[ \t]*WordDrizzle_FILES[ \t]*([:+?]?=)[ \t]*([^#\r\n]*)/gm)];
+  check(lists.length === 1 && lists[0][1] === '=', 'Expected a single native Makefile source list');
+  const units = lists[0][2].trim().split(/\s+/).sort();
+  const required = names.filter(name => name.endsWith('.m')).map(name => 'Sources/' + name).sort();
+  check(units.join(' ') === required.join(' '), 'Build every native implementation exactly once');
 }
 
 function run(command, args, maxBuffer, input) {
@@ -139,10 +166,13 @@ function debControl(bytes) {
   check(bytes.length > 0 && bytes.length <= 16384, 'Invalid Debian control size');
   const fields = new Map();
   let current;
-  for (const line of decoder.decode(bytes).trimEnd().split('\n')) {
+  // Windows checkouts can use CRLF. Do not silently strip embedded or stray CR.
+  const control = decoder.decode(bytes);
+  check(!/\r(?!\n)|\0/.test(control), 'Invalid Debian control character');
+  for (const line of control.trimEnd().split(/\r?\n/)) {
     if (/^[ \t]/.test(line)) {
       check(current !== undefined && current !== 'package' && current !== 'architecture' &&
-        current !== 'version', 'Invalid Debian control continuation');
+        current !== 'version' && current !== 'depends', 'Invalid Debian control continuation');
       continue;
     }
     const match = /^([A-Za-z0-9-]+):[ \t]*(.*)$/.exec(line);
@@ -182,8 +212,13 @@ function appPlist(bytes) {
   check(info.CFBundleIdentifier === appID && info.CFBundleExecutable === executable &&
     info.MinimumOSVersion === '9.0' && info.CFBundlePackageType === 'APPL' &&
     info.CFBundleShortVersionString === version && Array.isArray(info.UIDeviceFamily) &&
-    info.UIDeviceFamily.length === 1 && info.UIDeviceFamily[0] === 2 && info.LSRequiresIPhoneOS === true,
+    info.UIDeviceFamily.length === 1 && info.UIDeviceFamily[0] === 2 && info.LSRequiresIPhoneOS === true &&
+    info.UIRequiresFullScreen === true,
   'Incorrect app identity, device family or minimum version in Info.plist');
+  check(!Object.keys(info).some(key => /^NS.*UsageDescription$/.test(key)) &&
+    !Object.hasOwn(info, 'UIBackgroundModes') && !Object.hasOwn(info, 'NSAppTransportSecurity') &&
+    !info.UIFileSharingEnabled && !info.LSSupportsOpeningDocumentsInPlace,
+  'Unexpected privacy, background, network or document-sharing settings in offline Info.plist');
 }
 
 function appEntitlements(bytes) {
@@ -408,10 +443,13 @@ try {
     'Use --source-only or --deb FILE.deb, and --report FILE.md');
   debControl(limitedFile(join(root, 'ios9-native', 'control'), 16384));
   appPlist(limitedFile(join(root, 'ios9-native', 'Resources', 'Info.plist'), maxPlist));
+  verifyNativeSources();
   const sample = knownSample();
   const lines = [
     '# WordDrizzle iOS 9 static audit', '',
     '- Source metadata: rootful package ' + appID + ', architecture iphoneos-arm, iPad app, iOS 9.0 minimum.',
+    '- Source registration: ' + nativeModules.length + ' header/implementation pairs and main.m; each implementation listed once.',
+    '- Info.plist: full-screen iPad; no usage-description keys, background modes, ATS overrides or document sharing.',
     '- Reviewed synthetic sample: SQLite content v1; 2 chapters, 4 paragraphs, 3 definitions.',
     '- Sample SHA-256: ' + sha(sample)
   ];

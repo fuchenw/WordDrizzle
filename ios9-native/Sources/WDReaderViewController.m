@@ -2,38 +2,103 @@
 #import "WDStorage.h"
 #import "WDTextLayout.h"
 #import "WDBenchLogger.h"
+#import "WDGlossLayoutManager.h"
+#import <math.h>
 
-static UIColor *WDRatingColor(NSString *rating) {
-    NSInteger grade = rating.integerValue;
-    switch (grade) {
-        case 1: return [UIColor colorWithRed:0.60 green:0.16 blue:0.12 alpha:1];
-        case 2: return [UIColor colorWithRed:0.56 green:0.29 blue:0.14 alpha:1];
-        case 3: return [UIColor colorWithRed:0.24 green:0.26 blue:0.60 alpha:1];
-        case 4: return [UIColor colorWithRed:0.06 green:0.34 blue:0.38 alpha:1];
-        case 5: return [UIColor colorWithRed:0.12 green:0.35 blue:0.22 alpha:1];
-        default: return nil;
-    }
+static NSArray<NSString *> *WDRatings(void) {
+    return @[@"1", @"2", @"3", @"4", @"5", @"w", @"i"];
 }
 
-@interface WDReaderViewController () <UITextViewDelegate>
+static NSString *WDShortGloss(NSString *brief) {
+    NSCharacterSet *separators = [NSCharacterSet characterSetWithCharactersInString:@";；,，\r\n"];
+    brief = [brief stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSRange stop = [brief rangeOfCharacterFromSet:separators];
+    if (stop.location != NSNotFound) brief = [brief substringToIndex:stop.location];
+    NSUInteger end = 0;
+    for (NSUInteger i = 0; i < 8 && end < brief.length; i++)
+        end = NSMaxRange([brief rangeOfComposedCharacterSequenceAtIndex:end]);
+    return [brief substringToIndex:end];
+}
+
+static NSString *WDDefinition(NSDictionary *entry) {
+    NSString *detail = entry[@"detail_text"];
+    if (detail.length) return detail;
+    NSString *brief = entry[@"brief_zh"];
+    NSString *json = entry[@"detail_json"];
+    if (json.length) {
+        id parsed = [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding]
+            options:NSJSONReadingAllowFragments error:NULL];
+        if ([parsed isKindOfClass:[NSString class]]) detail = parsed;
+        else if ([parsed isKindOfClass:[NSArray class]] || [parsed isKindOfClass:[NSDictionary class]]) {
+            if ([parsed count]) {
+                NSData *pretty = [NSJSONSerialization dataWithJSONObject:parsed options:NSJSONWritingPrettyPrinted error:NULL];
+                detail = [[NSString alloc] initWithData:pretty encoding:NSUTF8StringEncoding];
+            }
+        }
+    }
+    if (detail.length) return brief.length ? [NSString stringWithFormat:@"%@\n\n%@", brief, detail] : detail;
+    return brief.length ? brief : @"词典未收录，可直接标记。";
+}
+
+// A scrolling table keeps chapter lists usable for long books, unlike an alert per chapter.
+@interface WDChapterList : UITableViewController
+@property (nonatomic, copy) NSArray<NSDictionary *> *rows;
+@property (nonatomic) NSUInteger current;
+@property (nonatomic, copy) void (^choose)(NSUInteger);
+@end
+
+@implementation WDChapterList
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)self.rows.count;
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"chapter"];
+    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"chapter"];
+    cell.textLabel.text = [NSString stringWithFormat:@"%ld   %@", (long)indexPath.row + 1,
+                            self.rows[indexPath.row][@"title"]];
+    cell.accessoryType = (NSUInteger)indexPath.row == self.current ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    return cell;
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    if (self.current < self.rows.count) {
+        [self.tableView scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:(NSInteger)self.current inSection:0]
+                              atScrollPosition:UITableViewScrollPositionMiddle animated:NO];
+    }
+}
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    void (^choose)(NSUInteger) = self.choose;
+    [self dismissViewControllerAnimated:YES completion:^{ if (choose) choose((NSUInteger)indexPath.row); }];
+}
+@end
+
+@interface WDReaderViewController () <UITextViewDelegate, UIPopoverPresentationControllerDelegate>
 @property (nonatomic, strong) WDStorage *storage;
 @property (nonatomic, copy) NSArray<NSDictionary<NSString *, id> *> *chapters;
 @property (nonatomic) NSUInteger currentChapter;
 @property (nonatomic, strong, nullable) WDTextLayout *chapterLayout;
+@property (nonatomic, strong, nullable) WDTextLayout *initialLayout;
 @property (nonatomic, strong) UITextView *reader;
 @property (nonatomic, strong) UILabel *status;
 @property (nonatomic, strong) UIView *lookupCard;
 @property (nonatomic, strong) UILabel *lookupWord;
-@property (nonatomic, strong) UILabel *lookupDefinition;
+@property (nonatomic, strong) UITextView *lookupDefinition;
 @property (nonatomic, strong) UILabel *lookupRating;
-@property (nonatomic, strong) NSLayoutConstraint *lookupTop;
-@property (nonatomic, strong) NSLayoutConstraint *lookupBottom;
+@property (nonatomic, strong) WDGlossLayoutManager *glossLayout;
+@property (nonatomic, strong) NSTextStorage *body;
+@property (nonatomic, strong) NSCache<NSString *, NSDictionary *> *summaries;
+@property (nonatomic, strong) NSArray<UIButton *> *layers;
+@property (nonatomic, strong) UIBarButtonItem *contentsButton;
+@property (nonatomic, strong) UIBarButtonItem *appearanceButton;
+@property (nonatomic) NSRange preparedRange;
+@property (nonatomic) BOOL refreshQueued;
+@property (nonatomic) BOOL preparing;
+@property (nonatomic) NSInteger theme;
+@property (nonatomic) NSInteger pointSize;
 @property (nonatomic, copy, nullable) NSString *lookupKey;
 @property (nonatomic, strong, nullable) NSNumber *pendingRestore;
 @property (nonatomic, strong, nullable) NSNumber *savedChapterID;
 @property (nonatomic) NSUInteger savedOffset;
-@property (nonatomic, strong) UIBarButtonItem *previousButton;
-@property (nonatomic, strong) UIBarButtonItem *nextButton;
 @property (nonatomic) NSRange highlightedWord;
 @end
 
@@ -47,28 +112,52 @@ static UIColor *WDRatingColor(NSString *rating) {
     return self;
 }
 
+- (nullable instancetype)initWithStorage:(WDStorage *)storage
+                                  bookID:(NSString *)bookID
+                            chapterIndex:(NSUInteger)chapterIndex
+                              charOffset:(NSUInteger)offset {
+    self = [self initWithStorage:storage];
+    if (!self || ![storage.bookID isEqualToString:bookID]) return nil;
+    NSArray *chapters = [storage chapters];
+    if (chapterIndex >= chapters.count) return nil;
+    NSDictionary *chapter = chapters[chapterIndex];
+    NSUInteger length = [chapter[@"char_count"] unsignedIntegerValue];
+    if (![chapter[@"chapter_index"] isEqual:@(chapterIndex)] || offset >= length) return nil;
+    // Validate the actual chapter, not just a filename or an imported offset.
+    // Keep the parsed layout for showChapter: so the jump reads it only once.
+    _initialLayout = [[WDTextLayout alloc] initWithParagraphs:[storage paragraphsForChapterID:(NSInteger)chapterIndex]
+                                               expectedLength:length];
+    if (!_initialLayout || [_initialLayout.text rangeOfComposedCharacterSequenceAtIndex:offset].location != offset) return nil;
+    _currentChapter = chapterIndex;
+    _pendingRestore = @(offset);
+    return self;
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor colorWithRed:0.97 green:0.96 blue:0.92 alpha:1];
     self.automaticallyAdjustsScrollViewInsets = NO;
-    self.previousButton = [[UIBarButtonItem alloc] initWithTitle:@"上一章"
-                                                          style:UIBarButtonItemStylePlain
-                                                         target:self action:@selector(previousChapter)];
-    self.nextButton = [[UIBarButtonItem alloc] initWithTitle:@"下一章"
-                                                      style:UIBarButtonItemStylePlain
-                                                     target:self action:@selector(nextChapter)];
-    self.navigationItem.leftBarButtonItem = self.previousButton;
-    self.navigationItem.rightBarButtonItem = self.nextButton;
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults registerDefaults:@{@"wd.reader.theme": @0, @"wd.reader.size": @19,
+        @"wd.reader.gloss": @YES, @"wd.reader.freq": @YES, @"wd.reader.vocab": @YES}];
+    self.theme = MIN(2, MAX(0, [defaults integerForKey:@"wd.reader.theme"]));
+    self.pointSize = MIN(32, MAX(15, [defaults integerForKey:@"wd.reader.size"]));
+    self.summaries = [[NSCache alloc] init];
+    self.summaries.countLimit = 1500;
+    [self buildToolbar];
 
-    UITextView *reader = [[UITextView alloc] initWithFrame:CGRectZero];
+    self.body = [[NSTextStorage alloc] init];
+    self.glossLayout = [[WDGlossLayoutManager alloc] init];
+    self.glossLayout.showsGloss = self.layers[0].selected;
+    [self.body addLayoutManager:self.glossLayout];
+    NSTextContainer *container = [[NSTextContainer alloc] initWithSize:CGSizeMake(0, CGFLOAT_MAX)];
+    container.widthTracksTextView = YES;
+    [self.glossLayout addTextContainer:container];
+    UITextView *reader = [[UITextView alloc] initWithFrame:CGRectZero textContainer:container];
     reader.translatesAutoresizingMaskIntoConstraints = NO;
     reader.editable = NO;
     reader.delegate = self;
     reader.selectable = NO;
     reader.backgroundColor = [UIColor clearColor];
-    reader.textColor = [UIColor colorWithRed:0.15 green:0.19 blue:0.17 alpha:1];
-    reader.font = [UIFont fontWithName:@"Georgia" size:19] ?: [UIFont systemFontOfSize:19];
-    reader.textContainerInset = UIEdgeInsetsMake(22, 22, 24, 22);
     reader.accessibilityLabel = @"章节正文";
     reader.accessibilityIdentifier = @"wd.reader";
     [reader addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self
@@ -97,9 +186,10 @@ static UIColor *WDRatingColor(NSString *rating) {
     ]];
 
     [self buildLookupCard];
+    [self applyAppearance];
     self.chapters = [self.storage chapters];
-    NSUInteger openIndex = 0;
-    NSDictionary<NSString *, id> *progress = [self.storage readingProgress];
+    NSUInteger openIndex = self.currentChapter;
+    NSDictionary<NSString *, id> *progress = self.initialLayout ? nil : [self.storage readingProgress];
     NSNumber *savedID = progress[@"chapter_index"];
     NSNumber *savedOffset = progress[@"char_offset"];
     if ([savedID isKindOfClass:[NSNumber class]] && [savedOffset isKindOfClass:[NSNumber class]] &&
@@ -126,10 +216,156 @@ static UIColor *WDRatingColor(NSString *rating) {
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    if (!self.pendingRestore || CGRectIsEmpty(self.reader.bounds)) return;
-    NSUInteger anchor = self.pendingRestore.unsignedIntegerValue;
-    self.pendingRestore = nil;
-    [self.chapterLayout revealUTF16Index:anchor inTextView:self.reader];
+    if (CGRectIsEmpty(self.reader.bounds) || self.preparing) return;
+    if (self.pendingRestore) {
+        NSUInteger anchor = self.pendingRestore.unsignedIntegerValue;
+        self.pendingRestore = nil;
+        if (anchor < self.body.length) {
+            [self.chapterLayout revealUTF16Index:anchor inTextView:self.reader];
+            // The helper scrolls to a container-relative line. For this reader
+            // the viewport also has a top inset; avoid leaving the previous line visible.
+            if (anchor && [self.chapterLayout firstVisibleUTF16IndexInTextView:self.reader] < anchor) {
+                CGFloat limit = MAX(0, self.reader.contentSize.height - CGRectGetHeight(self.reader.bounds));
+                CGFloat top = self.reader.contentOffset.y + self.reader.textContainerInset.top;
+                [self.reader setContentOffset:CGPointMake(0, MIN(top, limit)) animated:NO];
+            }
+        }
+    }
+    [self queueDecoration];
+}
+
+- (void)viewWillTransitionToSize:(CGSize)size
+       withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    if (self.chapterLayout && !self.pendingRestore) {
+        NSUInteger anchor = [self.chapterLayout firstVisibleUTF16IndexInTextView:self.reader];
+        if (anchor != NSNotFound) self.pendingRestore = @(anchor);
+    }
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+}
+
+- (void)buildToolbar {
+    self.contentsButton = [[UIBarButtonItem alloc] initWithTitle:@"目录" style:UIBarButtonItemStylePlain
+                                                          target:self action:@selector(showContents)];
+    self.navigationItem.leftItemsSupplementBackButton = YES;
+    self.navigationItem.leftBarButtonItem = self.contentsButton;
+    self.appearanceButton = [[UIBarButtonItem alloc] initWithTitle:@"Aa" style:UIBarButtonItemStylePlain
+                                                            target:self action:@selector(showAppearance)];
+    self.appearanceButton.accessibilityLabel = @"主题与字号";
+    NSMutableArray *buttons = [NSMutableArray array];
+    NSMutableArray *items = [NSMutableArray arrayWithObject:self.appearanceButton];
+    NSArray *names = @[@"译", @"频", @"词"];
+    NSArray *labels = @[@"行间译文", @"词频底色", @"生词底色"];
+    NSArray *keys = @[@"wd.reader.gloss", @"wd.reader.freq", @"wd.reader.vocab"];
+    for (NSUInteger i = 0; i < names.count; i++) {
+        UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+        button.frame = CGRectMake(0, 0, 44, 44);
+        button.accessibilityIdentifier = keys[i];
+        button.accessibilityLabel = labels[i];
+        [button setTitle:names[i] forState:UIControlStateNormal];
+        [button setTitleColor:[UIColor grayColor] forState:UIControlStateNormal];
+        [button setTitleColor:[UIColor colorWithRed:0.03 green:0.35 blue:0.33 alpha:1] forState:UIControlStateSelected];
+        button.selected = [[NSUserDefaults standardUserDefaults] boolForKey:keys[i]];
+        [self updateLayerStyle:button];
+        [button addTarget:self action:@selector(toggleLayer:) forControlEvents:UIControlEventTouchUpInside];
+        [buttons addObject:button];
+        [items insertObject:[[UIBarButtonItem alloc] initWithCustomView:button] atIndex:1];
+    }
+    self.layers = buttons;
+    self.navigationItem.rightBarButtonItems = items;
+}
+
+- (void)updateLayerStyle:(UIButton *)button {
+    button.titleLabel.font = button.selected ? [UIFont boldSystemFontOfSize:17] : [UIFont systemFontOfSize:17];
+    button.accessibilityValue = button.selected ? @"开" : @"关";
+    button.backgroundColor = button.selected ? [UIColor colorWithRed:0.84 green:0.94 blue:0.91 alpha:1]
+                                              : [UIColor clearColor];
+}
+
+- (void)toggleLayer:(UIButton *)sender {
+    sender.selected = !sender.selected;
+    [self updateLayerStyle:sender];
+    [[NSUserDefaults standardUserDefaults] setBool:sender.selected forKey:sender.accessibilityIdentifier];
+    if (sender == self.layers[0]) self.glossLayout.showsGloss = sender.selected;
+    else [self decorateViewport:YES matchingKey:nil];
+}
+
+- (UIModalPresentationStyle)adaptivePresentationStyleForPresentationController:(UIPresentationController *)controller {
+    // Preserve tap-outside dismissal even in iPad compact split view.
+    return UIModalPresentationNone;
+}
+
+- (void)showContents {
+    if (self.presentedViewController || !self.chapters.count) return;
+    WDChapterList *list = [[WDChapterList alloc] initWithStyle:UITableViewStylePlain];
+    list.rows = self.chapters;
+    list.current = self.currentChapter;
+    __weak WDReaderViewController *weakSelf = self;
+    list.choose = ^(NSUInteger index) {
+        WDReaderViewController *reader = weakSelf;
+        if (reader && index != reader.currentChapter && index < reader.chapters.count) [reader goToChapter:index];
+    };
+    list.modalPresentationStyle = UIModalPresentationPopover;
+    list.preferredContentSize = CGSizeMake(380, 480);
+    list.popoverPresentationController.barButtonItem = self.contentsButton;
+    list.popoverPresentationController.delegate = self;
+    [self presentViewController:list animated:YES completion:nil];
+}
+
+- (void)showAppearance {
+    if (self.presentedViewController) return;
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:
+        [NSString stringWithFormat:@"阅读设置 · %ld pt", (long)self.pointSize]
+        message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray *choices = @[@"纸色", @"纯白", @"夜间", @"缩小字号", @"放大字号"];
+    __weak WDReaderViewController *weakSelf = self;
+    for (NSInteger i = 0; i < (NSInteger)choices.count; i++) {
+        NSString *title = i == self.theme ? [@"✓ " stringByAppendingString:choices[i]] : choices[i];
+        UIAlertAction *action = [UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *selected) {
+                WDReaderViewController *reader = weakSelf;
+                if (!reader) return;
+                if (i < 3) reader.theme = i;
+                else reader.pointSize = MIN(32, MAX(15, reader.pointSize + (i == 3 ? -1 : 1)));
+                [[NSUserDefaults standardUserDefaults] setInteger:reader.theme forKey:@"wd.reader.theme"];
+                [[NSUserDefaults standardUserDefaults] setInteger:reader.pointSize forKey:@"wd.reader.size"];
+                [reader applyAppearance];
+            }];
+        action.enabled = !(i == 3 && self.pointSize <= 15) && !(i == 4 && self.pointSize >= 32);
+        [sheet addAction:action];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.barButtonItem = self.appearanceButton;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)applyAppearance {
+    if (self.chapterLayout && !self.pendingRestore) {
+        NSUInteger anchor = [self.chapterLayout firstVisibleUTF16IndexInTextView:self.reader];
+        if (anchor != NSNotFound) self.pendingRestore = @(anchor);
+    }
+    BOOL night = self.theme == 2;
+    UIColor *ink = night ? [UIColor colorWithWhite:0.90 alpha:1] : [UIColor colorWithWhite:0.15 alpha:1];
+    self.view.backgroundColor = night ? [UIColor colorWithWhite:0.10 alpha:1] :
+        self.theme == 1 ? [UIColor whiteColor] : [UIColor colorWithRed:0.97 green:0.96 blue:0.92 alpha:1];
+    self.status.textColor = self.lookupWord.textColor = self.lookupDefinition.textColor = self.lookupRating.textColor = ink;
+    self.lookupCard.backgroundColor = night ? [UIColor colorWithWhite:0.18 alpha:1] : [UIColor colorWithWhite:0.97 alpha:1];
+    self.lookupCard.tintColor = night ? [UIColor colorWithRed:0.39 green:0.81 blue:0.90 alpha:1] :
+        [UIColor colorWithRed:0.03 green:0.35 blue:0.33 alpha:1];
+    self.glossLayout.glossFont = [UIFont systemFontOfSize:MAX(11, ceil(self.pointSize * 0.55))];
+    self.glossLayout.glossColor = night ? [UIColor colorWithRed:0.59 green:0.82 blue:0.78 alpha:1] :
+        [UIColor colorWithRed:0.15 green:0.41 blue:0.36 alpha:1];
+    CGFloat clearance = ceil(self.glossLayout.glossFont.lineHeight) + 4;
+    self.reader.textContainerInset = UIEdgeInsetsMake(20, 22, clearance + 16, 22);
+    NSMutableParagraphStyle *style = [[NSMutableParagraphStyle alloc] init];
+    style.lineSpacing = clearance;
+    style.paragraphSpacing = clearance + 6;
+    UIFont *font = [UIFont fontWithName:@"Georgia" size:self.pointSize] ?: [UIFont systemFontOfSize:self.pointSize];
+    if (self.body.length) {
+        [self.body addAttributes:@{NSFontAttributeName:font, NSForegroundColorAttributeName:ink,
+                                  NSParagraphStyleAttributeName:style} range:NSMakeRange(0, self.body.length)];
+    }
+    self.preparedRange = NSMakeRange(0, 0);
+    [self.view setNeedsLayout];
 }
 
 - (void)buildLookupCard {
@@ -152,11 +388,15 @@ static UIColor *WDRatingColor(NSString *rating) {
     [close addTarget:self action:@selector(hideLookup) forControlEvents:UIControlEventTouchUpInside];
     [card addSubview:close];
 
-    UILabel *definition = [[UILabel alloc] initWithFrame:CGRectZero];
+    UITextView *definition = [[UITextView alloc] initWithFrame:CGRectZero];
     definition.translatesAutoresizingMaskIntoConstraints = NO;
     definition.font = [UIFont systemFontOfSize:17];
-    definition.numberOfLines = 4;
-    definition.textColor = [UIColor darkGrayColor];
+    definition.editable = NO;
+    definition.scrollEnabled = YES;
+    definition.backgroundColor = [UIColor clearColor];
+    definition.textContainerInset = UIEdgeInsetsZero;
+    definition.textContainer.lineFragmentPadding = 0;
+    definition.accessibilityIdentifier = @"wd.lookup.detail";
     [card addSubview:definition];
 
     UILabel *rating = [[UILabel alloc] initWithFrame:CGRectZero];
@@ -170,13 +410,14 @@ static UIColor *WDRatingColor(NSString *rating) {
     ratings.translatesAutoresizingMaskIntoConstraints = NO;
     ratings.distribution = UIStackViewDistributionFillEqually;
     ratings.spacing = 8;
-    for (NSInteger n = 1; n <= 5; ++n) {
+    NSArray *grades = WDRatings();
+    for (NSUInteger n = 0; n < grades.count; ++n) {
         UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-        button.tag = n;
+        button.tag = (NSInteger)n;
         button.enabled = self.storage.canSaveState;
-        button.accessibilityLabel = [NSString stringWithFormat:@"熟悉度 %ld", (long)n];
-        button.accessibilityIdentifier = [NSString stringWithFormat:@"wd.rating.%ld", (long)n];
-        [button setTitle:[NSString stringWithFormat:@"%ld", (long)n] forState:UIControlStateNormal];
+        button.accessibilityLabel = [@"评级 " stringByAppendingString:grades[n]];
+        button.accessibilityIdentifier = [@"wd.rating." stringByAppendingString:grades[n]];
+        [button setTitle:grades[n] forState:UIControlStateNormal];
         [button addTarget:self action:@selector(rateWord:) forControlEvents:UIControlEventTouchUpInside];
         [ratings addArrangedSubview:button];
     }
@@ -186,14 +427,14 @@ static UIColor *WDRatingColor(NSString *rating) {
     self.lookupWord = word;
     self.lookupDefinition = definition;
     self.lookupRating = rating;
-    self.lookupTop = [card.topAnchor constraintEqualToAnchor:self.topLayoutGuide.bottomAnchor];
-    self.lookupBottom = [card.bottomAnchor constraintEqualToAnchor:self.bottomLayoutGuide.topAnchor];
-    self.lookupBottom.active = YES;
-
+    [card.bottomAnchor constraintEqualToAnchor:self.bottomLayoutGuide.topAnchor].active = YES;
+    NSLayoutConstraint *height = [card.heightAnchor constraintEqualToAnchor:self.reader.heightAnchor multiplier:0.42];
+    height.priority = UILayoutPriorityDefaultHigh;
+    height.active = YES;
     [NSLayoutConstraint activateConstraints:@[
         [card.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [card.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [card.bottomAnchor constraintLessThanOrEqualToAnchor:self.bottomLayoutGuide.topAnchor constant:0],
+        [card.heightAnchor constraintGreaterThanOrEqualToConstant:188],
         [card.topAnchor constraintGreaterThanOrEqualToAnchor:self.topLayoutGuide.bottomAnchor],
         [word.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:18],
         [word.trailingAnchor constraintLessThanOrEqualToAnchor:close.leadingAnchor constant:-8],
@@ -220,11 +461,11 @@ static UIColor *WDRatingColor(NSString *rating) {
     NSTimeInterval started = [WDBenchLogger now];
     [self hideLookup];
     self.currentChapter = index;
-    self.previousButton.enabled = index > 0 && index < self.chapters.count;
-    self.nextButton.enabled = index + 1 < self.chapters.count;
+    self.contentsButton.enabled = self.chapters.count > 0;
+    self.preparedRange = NSMakeRange(0, 0);
     self.status.hidden = YES;
     self.chapterLayout = nil;
-    self.reader.text = @"";
+    [self.body replaceCharactersInRange:NSMakeRange(0, self.body.length) withString:@""];
     self.reader.contentOffset = CGPointZero;
 
     if (index >= self.chapters.count) {
@@ -239,16 +480,21 @@ static UIColor *WDRatingColor(NSString *rating) {
                   (unsigned long)self.chapters.count, chapter[@"title"]];
     NSNumber *chapterID = chapter[@"chapter_index"];
     NSNumber *charCount = chapter[@"char_count"];
-    NSArray<NSDictionary<NSString *, id> *> *paragraphs = [self.storage paragraphsForChapterID:chapterID.integerValue];
-    self.chapterLayout = [[WDTextLayout alloc] initWithParagraphs:paragraphs
-                                                 expectedLength:charCount.unsignedIntegerValue];
+    self.chapterLayout = self.initialLayout;
+    self.initialLayout = nil;
+    if (!self.chapterLayout) {
+        NSArray *paragraphs = [self.storage paragraphsForChapterID:chapterID.integerValue];
+        self.chapterLayout = [[WDTextLayout alloc] initWithParagraphs:paragraphs
+                                                     expectedLength:charCount.unsignedIntegerValue];
+    }
     if (self.chapterLayout.text.length == 0) {
         self.status.text = self.chapterLayout ? @"本章没有正文。" : @"无法读取本章，可以切换到其他章节。";
         self.status.hidden = NO;
         return;
     }
-    self.reader.text = self.chapterLayout.text;
-    [self colorChapterRatings];
+    [self.body replaceCharactersInRange:NSMakeRange(0, 0) withString:self.chapterLayout.text];
+    if (!self.pendingRestore) self.pendingRestore = @0;
+    [self applyAppearance];
     [WDBenchLogger logEvent:@"chapter" startedAt:started];
 }
 
@@ -256,14 +502,6 @@ static UIColor *WDRatingColor(NSString *rating) {
     self.pendingRestore = nil;
     [self showChapter:index];
     if (self.chapterLayout.text.length) [self persistPosition:0];
-}
-
-- (void)previousChapter {
-    if (self.currentChapter > 0) [self goToChapter:self.currentChapter - 1];
-}
-
-- (void)nextChapter {
-    if (self.currentChapter + 1 < self.chapters.count) [self goToChapter:self.currentChapter + 1];
 }
 
 - (void)persistPosition:(NSUInteger)offset {
@@ -291,6 +529,12 @@ static UIColor *WDRatingColor(NSString *rating) {
     [self persistVisiblePosition];
 }
 
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    // Returning to the shelf may interrupt scrolling before its final callback.
+    if (self.isMovingFromParentViewController) [self persistVisiblePosition];
+}
+
 - (void)scrollViewDidEndDragging:(UIScrollView *)scrollView willDecelerate:(BOOL)decelerate {
     if (scrollView == self.reader && !decelerate) [self persistVisiblePosition];
 }
@@ -299,36 +543,126 @@ static UIColor *WDRatingColor(NSString *rating) {
     if (scrollView == self.reader) [self persistVisiblePosition];
 }
 
-- (void)applyRating:(NSString *)rating toRange:(NSRange)range {
-    UIColor *color = WDRatingColor(rating);
-    if (color) {
-        [self.reader.layoutManager addTemporaryAttribute:NSForegroundColorAttributeName
-                                                  value:color forCharacterRange:range];
-    }
+// Decorate two viewports at a time, off the draw path. Each cache entry has
+// only one short gloss, a rank and a rating; large definitions are tap-only.
+- (void)queueDecoration {
+    if (self.refreshQueued || !self.body.length || self.preparing) return;
+    self.refreshQueued = YES;
+    __weak WDReaderViewController *weakSelf = self;
+    [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+        WDReaderViewController *reader = weakSelf;
+        reader.refreshQueued = NO;
+        [reader decorateViewport:NO matchingKey:nil];
+    }];
 }
 
-- (void)colorChapterRatings {
-    NSMutableDictionary<NSString *, id> *cache = [NSMutableDictionary dictionary];
-    [self.chapterLayout enumerateWordsUsingBlock:^(NSString *key, NSRange range) {
-        id item = cache[key];
-        if (!item) {
-            item = [self.storage ratingForWord:key] ?: [NSNull null];
-            cache[key] = item;
-        }
-        if (item != [NSNull null]) [self applyRating:item toRange:range];
-    }];
+- (void)scrollViewDidScroll:(UIScrollView *)scrollView {
+    if (scrollView == self.reader) [self queueDecoration];
+}
+
+- (NSDictionary *)summary:(NSString *)key {
+    NSDictionary *item = [self.summaries objectForKey:key];
+    if (item) return item;
+    NSDictionary *entry = [self.storage summaryForWord:key];
+    id rank = entry[@"freq_rank"];
+    item = @{@"rating":[self.storage ratingForWord:key] ?: @"",
+             @"gloss":WDShortGloss(entry[@"brief_zh"] ?: @""),
+             @"freq_rank":[rank isKindOfClass:[NSNumber class]] ? rank : @0};
+    [self.summaries setObject:item forKey:key];
+    return item;
+}
+
+- (void)decorateWord:(NSString *)key range:(NSRange)range {
+    NSDictionary *item = [self summary:key];
+    NSString *rating = item[@"rating"];
+    NSString *gloss = item[@"gloss"];
+    BOOL hidden = [rating isEqualToString:@"w"] || [rating isEqualToString:@"i"];
+    if (!hidden && gloss.length) [self.body addAttribute:WDGlossAttributeName value:gloss range:range];
+    else [self.body removeAttribute:WDGlossAttributeName range:range];
+
+    UIColor *color = nil;
+    CGFloat opacity = self.theme == 2 ? 0.35 : 0.23;
+    if (rating.length && self.layers[2].selected && !hidden) {
+        CGFloat hue = (rating.integerValue - 1) * 0.10;
+        color = [UIColor colorWithHue:hue saturation:0.85 brightness:0.86 alpha:opacity];
+    } else if (!hidden && self.layers[1].selected && [item[@"freq_rank"] integerValue] > 0) {
+        // Lower frequency (larger rank) gets more contrast. NULL stays unmarked.
+        NSInteger rank = [item[@"freq_rank"] integerValue];
+        CGFloat intensity = rank <= 1000 ? 0.40 : rank <= 5000 ? 0.70 : 1.0;
+        color = [UIColor colorWithRed:0.21 green:0.62 blue:0.91 alpha:opacity * intensity];
+    }
+    if (color) [self.body addAttribute:NSBackgroundColorAttributeName value:color range:range];
+    else [self.body removeAttribute:NSBackgroundColorAttributeName range:range];
+}
+
+- (void)decorateViewport:(BOOL)force matchingKey:(NSString *)key {
+    if (!self.body.length || self.pendingRestore || self.preparing || CGRectIsEmpty(self.reader.bounds)) return;
+    self.preparing = YES;
+    UIEdgeInsets inset = self.reader.textContainerInset;
+    CGRect box = CGRectOffset(self.reader.bounds, -inset.left, -inset.top);
+    NSTextContainer *container = self.reader.textContainer;
+    NSRange glyphs = [self.glossLayout glyphRangeForBoundingRect:box inTextContainer:container];
+    if (!glyphs.length || glyphs.location == NSNotFound) {
+        self.preparing = NO;
+        return;
+    }
+    NSRange visible = [self.glossLayout characterRangeForGlyphRange:glyphs actualGlyphRange:NULL];
+    BOOL prepared = visible.length && NSIntersectionRange(visible, self.preparedRange).length == visible.length;
+    if ((!force && prepared) || !visible.length) {
+        self.preparing = NO;
+        return;
+    }
+    if (!prepared) {
+        CGRect expanded = CGRectInset(box, 0, -CGRectGetHeight(box) / 2);
+        NSRange more = [self.glossLayout glyphRangeForBoundingRect:expanded inTextContainer:container];
+        self.preparedRange = more.length && more.location != NSNotFound ?
+            [self.glossLayout characterRangeForGlyphRange:more actualGlyphRange:NULL] : visible;
+        key = nil; // A fresh viewport needs all layers, even if a rating just changed.
+    }
+    CGPoint offset = self.reader.contentOffset;
+    NSString *text = self.chapterLayout.text;
+    if (self.preparedRange.location >= text.length || self.preparedRange.length > text.length - self.preparedRange.location) {
+        self.preparing = NO;
+        return;
+    }
+    // A word split by a soft wrap can straddle the prefetch window. Search
+    // only a bounded margin for whitespace, never an entire long paragraph.
+    NSCharacterSet *space = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSUInteger start = self.preparedRange.location, end = NSMaxRange(self.preparedRange);
+    NSUInteger limit = MIN(128, start);
+    while (limit && ![space characterIsMember:[text characterAtIndex:start - 1]]) { start--; limit--; }
+    limit = MIN(128, text.length - end);
+    while (limit && ![space characterIsMember:[text characterAtIndex:end]]) { end++; limit--; }
+    NSRange words = [text rangeOfComposedCharacterSequencesForRange:NSMakeRange(start, end - start)];
+    [self.body beginEditing];
+    [text enumerateSubstringsInRange:words
+        options:NSStringEnumerationByWords | NSStringEnumerationSubstringNotRequired
+        usingBlock:^(NSString *substring, NSRange range, NSRange enclosing, BOOL *stop) {
+            @autoreleasepool {
+                if ((range.location == start && start && ![space characterIsMember:[text characterAtIndex:start - 1]]) ||
+                    (NSMaxRange(range) == end && end < text.length && ![space characterIsMember:[text characterAtIndex:end]])) return;
+                NSString *word = [self.chapterLayout wordKeyForRange:range];
+                if (word && (!key || [word isEqualToString:key])) [self decorateWord:word range:range];
+            }
+        }];
+    [self.body endEditing];
+    // Decoration never changes typography. Preserve even a partially visible
+    // first line instead of snapping to a page or rebuilding the text view.
+    if (!CGPointEqualToPoint(offset, self.reader.contentOffset)) [self.reader setContentOffset:offset animated:NO];
+    [self.glossLayout invalidateDisplayForCharacterRange:self.preparedRange];
+    self.preparing = NO;
 }
 
 - (void)updateRatingLabel:(nullable NSString *)rating {
     self.lookupRating.text = !self.storage.canSaveState ? @"只读 · 不会写入学习记录"
-        : rating.length ? [@"当前熟悉度：" stringByAppendingString:rating] : @"选择熟悉度（1–5）";
+        : rating.length ? [@"当前熟悉度：" stringByAppendingString:rating] : @"选择评级（1–5 / w / i）";
 }
 
 - (void)rateWord:(UIButton *)sender {
     NSString *key = self.lookupKey;
     NSRange range = self.highlightedWord;
     if (!key || !self.storage.canSaveState || self.currentChapter >= self.chapters.count ||
-        range.location >= self.chapterLayout.text.length || sender.tag < 1 || sender.tag > 5) return;
+        range.location >= self.chapterLayout.text.length || sender.tag < 0 || (NSUInteger)sender.tag >= WDRatings().count) return;
 
     NSString *text = self.chapterLayout.text;
     NSRange para = [text paragraphRangeForRange:range];
@@ -341,16 +675,17 @@ static UIColor *WDRatingColor(NSString *rating) {
             *stop = YES;
         }
     }];
-    NSString *rating = [NSString stringWithFormat:@"%ld", (long)sender.tag];
+    if (!context.length) context = [text substringWithRange:para];
+    context = [context stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *rating = WDRatings()[sender.tag];
     NSNumber *chapterID = self.chapters[self.currentChapter][@"chapter_index"];
     if (![self.storage saveRating:rating forWord:key contextSentence:context
                         chapterID:chapterID.integerValue charOffset:range.location]) {
         self.lookupRating.text = @"熟悉度未保存，原评级不变。";
         return;
     }
-    [self.chapterLayout enumerateWordsUsingBlock:^(NSString *word, NSRange wordRange) {
-        if ([word isEqualToString:key]) [self applyRating:rating toRange:wordRange];
-    }];
+    [self.summaries removeObjectForKey:key];
+    [self decorateViewport:YES matchingKey:key];
     [self updateRatingLabel:rating];
 }
 
@@ -358,7 +693,7 @@ static UIColor *WDRatingColor(NSString *rating) {
     NSRange range = self.highlightedWord;
     NSUInteger count = self.reader.textStorage.length;
     if (range.location != NSNotFound && range.location < count && range.length <= count - range.location) {
-        [self.reader.layoutManager removeTemporaryAttribute:NSBackgroundColorAttributeName forCharacterRange:range];
+        [self.body removeAttribute:NSUnderlineStyleAttributeName range:range];
     }
     self.highlightedWord = NSMakeRange(NSNotFound, 0);
 }
@@ -367,6 +702,7 @@ static UIColor *WDRatingColor(NSString *rating) {
     [self clearWordHighlight];
     self.lookupKey = nil;
     self.lookupCard.hidden = YES;
+    self.lookupDefinition.text = @"";
 }
 
 - (void)didTapReader:(UITapGestureRecognizer *)gesture {
@@ -381,22 +717,15 @@ static UIColor *WDRatingColor(NSString *rating) {
     }
 
     [self clearWordHighlight];
-    UIColor *tint = [UIColor colorWithRed:0.96 green:0.87 blue:0.63 alpha:1];
-    [self.reader.layoutManager addTemporaryAttribute:NSBackgroundColorAttributeName
-                                              value:tint forCharacterRange:range];
+    [self.body addAttribute:NSUnderlineStyleAttributeName value:@(NSUnderlineStyleSingle) range:range];
     self.highlightedWord = range;
     self.lookupKey = key;
 
     NSArray<NSDictionary<NSString *, id> *> *definitions = [self.storage definitionsForWord:key];
-    NSString *brief = definitions.firstObject[@"brief_zh"];
     self.lookupWord.text = [self.chapterLayout.text substringWithRange:range];
-    self.lookupDefinition.text = brief.length ? brief : @"示例词表未收录这个词。";
+    self.lookupDefinition.text = WDDefinition(definitions.firstObject);
+    [self.lookupDefinition setContentOffset:CGPointZero animated:NO];
     [self updateRatingLabel:[self.storage ratingForWord:key]];
-    // Put the card at the opposite edge so it does not cover the picked word.
-    BOOL preferTop = point.y - CGRectGetMinY(self.reader.bounds) > CGRectGetHeight(self.reader.bounds) / 2;
-    self.lookupTop.active = NO;
-    self.lookupBottom.active = !preferTop;
-    self.lookupTop.active = preferTop;
     self.lookupCard.hidden = NO;
     [WDBenchLogger logEvent:@"lookup" startedAt:started];
     UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, self.lookupWord);

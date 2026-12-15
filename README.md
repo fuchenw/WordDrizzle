@@ -4,8 +4,9 @@
 
 | 分支 | 使用场景 |
 | --- | --- |
-| [main](https://github.com/fuchenw/WordDrizzle/tree/main) | 现代浏览器，完整的 EPUB 阅读、进度、注音和词书管理 |
-| [ipad-ios9](https://github.com/fuchenw/WordDrizzle/tree/ipad-ios9) | 面向 iOS 9.0 Safari 的轻量文字版，生成单文件 HTML |
+| [main](https://github.com/fuchenw/WordDrizzle/tree/main) | 现代浏览器，完整的 EPUB 阅读、进度、注音和词书管理（PC Web 主干） |
+| [ipad-ios9](https://github.com/fuchenw/WordDrizzle/tree/ipad-ios9) | 面向 iOS 9.0 Safari / 离线查看器的轻量文字版，生成单文件 HTML |
+| [ios9-native](https://github.com/fuchenw/WordDrizzle/tree/ios9-native) | 面向越狱 iPad iOS 9.0 的 Objective-C / UIKit / TextKit / SQLite 原生 App，支持离线多书书架、大词典与跨端同步 |
 
 ## 开始阅读
 
@@ -50,3 +51,9 @@ StarDict 需要按小写词头排序的 32 位索引和 UTF-8 纯文本释义。
 - `npm run preview` 预览生产构建。
 
 `components/` 包含书架、阅读器和设置界面。`services/` 将 IndexedDB 事务、设置归一化、选区、注音排版、词书和词典索引分开。React 按需加载阅读器与设置页面，Tailwind 样式在构建时生成。
+
+## 分支与协作说明
+
+本项目按目标平台拆分为三条并行维护的长期分支：`main`（PC Web 现代版）、`ipad-ios9`（iOS 9 单文件 HTML 版）与 `ios9-native`（iOS 9 原生 App 版），由人类作者主导架构与验收，配合 Gemini（规划与关口复核）及 OpenAI Codex / GPT Dot（云端实现与回归验证）协同迭代。
+
+- 自动化验收入口：PC Web 执行 `npm test` 与 `npm run build`；`ipad-ios9` 与 `ios9-native` 的 PR 均通过默认分支上的 `/smoke` 云端流水线完成回归与静态审计。

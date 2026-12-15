@@ -652,21 +652,21 @@ static void WDStateError(NSError **error, NSInteger code, NSString *message)
             }
         }
     }
-    if (!byID.count) {
-        NSDictionary *sample = WDCatalogEntry(nil, nil, state);
-        if (sample) byID[sample[@"bookID"]] = sample;
-    }
+    NSDictionary *sample = WDCatalogEntry(nil, nil, state);
     sqlite3_close(state);
-    if (error && (!files || !byID.count)) {
-        *error = failure ?: [NSError errorWithDomain:@"com.fuchenw.worddrizzle.storage" code:2 userInfo:@{
-            NSLocalizedDescriptionKey: byID.count ? @"无法访问书架目录，暂时展示示例书。" : @"无法读取书架或示例书。"
-        }];
-    }
-    return [byID.allValues sortedArrayUsingDescriptors:@[
+    NSArray *catalog = [byID.allValues sortedArrayUsingDescriptors:@[
         [NSSortDescriptor sortDescriptorWithKey:@"updatedAt" ascending:NO],
         [NSSortDescriptor sortDescriptorWithKey:@"title" ascending:YES],
         [NSSortDescriptor sortDescriptorWithKey:@"bookID" ascending:YES]
     ]];
+    // A recent sample must not outrank external books or replace a matching import.
+    if (sample && !byID[sample[@"bookID"]]) catalog = [catalog arrayByAddingObject:sample];
+    if (error && (!files || !catalog.count)) {
+        *error = failure ?: [NSError errorWithDomain:@"com.fuchenw.worddrizzle.storage" code:2 userInfo:@{
+            NSLocalizedDescriptionKey: catalog.count ? @"无法访问书架目录，暂时展示示例书。" : @"无法读取书架或示例书。"
+        }];
+    }
+    return catalog;
 }
 
 - (instancetype)initWithError:(NSError **)error

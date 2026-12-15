@@ -9,6 +9,14 @@ static NSArray<NSString *> *WDRatings(void) {
     return @[@"1", @"2", @"3", @"4", @"5", @"w", @"i"];
 }
 
+static BOOL WDHasASCIILetter(NSString *word) {
+    for (NSUInteger i = 0; i < word.length; ++i) {
+        unichar c = [word characterAtIndex:i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) return YES;
+    }
+    return NO;
+}
+
 static NSString *WDShortGloss(NSString *brief) {
     NSCharacterSet *separators = [NSCharacterSet characterSetWithCharactersInString:@";；,，\r\n"];
     brief = [brief stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -80,6 +88,10 @@ static NSString *WDDefinition(NSDictionary *entry) {
 @property (nonatomic, strong, nullable) WDTextLayout *initialLayout;
 @property (nonatomic, strong) UITextView *reader;
 @property (nonatomic, strong) UILabel *status;
+@property (nonatomic, strong) UIButton *previousButton;
+@property (nonatomic, strong) UIButton *nextButton;
+@property (nonatomic, strong) UILabel *chapterProgress;
+@property (nonatomic, strong) UIButton *chapterEndButton;
 @property (nonatomic, strong) UIView *lookupCard;
 @property (nonatomic, strong) UILabel *lookupWord;
 @property (nonatomic, strong) UITextView *lookupDefinition;
@@ -174,9 +186,14 @@ static NSString *WDDefinition(NSDictionary *entry) {
     [self.view addSubview:status];
     self.status = status;
 
+    UIStackView *chaptersBar = [self buildChapterBar];
     [NSLayoutConstraint activateConstraints:@[
+        [chaptersBar.bottomAnchor constraintEqualToAnchor:self.bottomLayoutGuide.topAnchor],
+        [chaptersBar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:12],
+        [chaptersBar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-12],
+        [chaptersBar.heightAnchor constraintEqualToConstant:48],
         [reader.topAnchor constraintEqualToAnchor:self.topLayoutGuide.bottomAnchor],
-        [reader.bottomAnchor constraintEqualToAnchor:self.bottomLayoutGuide.topAnchor],
+        [reader.bottomAnchor constraintEqualToAnchor:chaptersBar.topAnchor],
         [reader.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [reader.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
         [status.centerXAnchor constraintEqualToAnchor:reader.centerXAnchor],
@@ -202,6 +219,12 @@ static NSString *WDDefinition(NSDictionary *entry) {
                 self.savedOffset = savedOffset.unsignedIntegerValue;
                 break;
             }
+        }
+    }
+    // A vocabulary jump or saved chapter (even chapter zero) takes priority.
+    if (!self.initialLayout && !self.savedChapterID) {
+        while (openIndex < self.chapters.count && ![self.chapters[openIndex][@"char_count"] unsignedIntegerValue]) {
+            ++openIndex;
         }
     }
     if (!self.storage.canSaveState) self.navigationItem.prompt = @"只读 · 学习记录不可写";
@@ -231,6 +254,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
             }
         }
     }
+    [self layoutChapterEnd];
     [self queueDecoration];
 }
 
@@ -241,6 +265,56 @@ static NSString *WDDefinition(NSDictionary *entry) {
         if (anchor != NSNotFound) self.pendingRestore = @(anchor);
     }
     [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+}
+
+- (UIButton *)chapterButton:(NSString *)title identifier:(NSString *)identifier action:(SEL)action {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    [button setTitle:title forState:UIControlStateNormal];
+    button.accessibilityLabel = title;
+    button.accessibilityIdentifier = identifier;
+    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    return button;
+}
+
+- (UIStackView *)buildChapterBar {
+    self.previousButton = [self chapterButton:@"上一章" identifier:@"wd.chapter.previous" action:@selector(previousChapter)];
+    self.nextButton = [self chapterButton:@"下一章" identifier:@"wd.chapter.next" action:@selector(nextChapter)];
+    self.chapterProgress = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.chapterProgress.accessibilityIdentifier = @"wd.chapter.progress";
+    self.chapterProgress.textAlignment = NSTextAlignmentCenter;
+    self.chapterProgress.font = [UIFont systemFontOfSize:15];
+    self.chapterProgress.adjustsFontSizeToFitWidth = YES;
+    UIStackView *bar = [[UIStackView alloc] initWithArrangedSubviews:@[self.previousButton, self.chapterProgress, self.nextButton]];
+    bar.translatesAutoresizingMaskIntoConstraints = NO;
+    bar.distribution = UIStackViewDistributionFillEqually;
+    [self.view addSubview:bar];
+
+    // A sibling, not a text attachment: never changes UTF-16 anchors or competes with word taps.
+    self.chapterEndButton = [self chapterButton:@"进入下一章" identifier:@"wd.chapter.end" action:@selector(nextChapter)];
+    self.chapterEndButton.hidden = YES;
+    [self.view addSubview:self.chapterEndButton];
+    return bar;
+}
+
+- (void)layoutChapterEnd {
+    CGFloat height = self.reader.contentSize.height;
+    CGRect bounds = self.reader.bounds;
+    BOOL show = self.nextButton.enabled && self.body.length && height > 0 &&
+                CGRectGetMaxY(bounds) >= height - 1;
+    self.chapterEndButton.hidden = !show;
+    if (show) {
+        CGRect slot = CGRectMake(CGRectGetMidX(bounds) - 80, height - 52, 160, 44);
+        self.chapterEndButton.frame = [self.reader convertRect:slot toView:self.view];
+    }
+}
+
+- (void)previousChapter {
+    if (self.currentChapter > 0 && self.currentChapter < self.chapters.count)
+        [self goToChapter:self.currentChapter - 1];
+}
+
+- (void)nextChapter {
+    if (self.currentChapter + 1 < self.chapters.count) [self goToChapter:self.currentChapter + 1];
 }
 
 - (void)buildToolbar {
@@ -351,11 +425,15 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.lookupCard.backgroundColor = night ? [UIColor colorWithWhite:0.18 alpha:1] : [UIColor colorWithWhite:0.97 alpha:1];
     self.lookupCard.tintColor = night ? [UIColor colorWithRed:0.39 green:0.81 blue:0.90 alpha:1] :
         [UIColor colorWithRed:0.03 green:0.35 blue:0.33 alpha:1];
+    self.chapterProgress.textColor = ink;
+    self.previousButton.tintColor = self.nextButton.tintColor = self.chapterEndButton.tintColor = self.lookupCard.tintColor;
+    self.chapterEndButton.backgroundColor = [self.lookupCard.tintColor colorWithAlphaComponent:0.10];
     self.glossLayout.glossFont = [UIFont systemFontOfSize:MAX(11, ceil(self.pointSize * 0.55))];
     self.glossLayout.glossColor = night ? [UIColor colorWithRed:0.59 green:0.82 blue:0.78 alpha:1] :
         [UIColor colorWithRed:0.15 green:0.41 blue:0.36 alpha:1];
     CGFloat clearance = ceil(self.glossLayout.glossFont.lineHeight) + 4;
-    self.reader.textContainerInset = UIEdgeInsetsMake(20, 22, clearance + 16, 22);
+    CGFloat footer = self.nextButton.enabled ? 60 : 0;
+    self.reader.textContainerInset = UIEdgeInsetsMake(20, 22, clearance + 16 + footer, 22);
     NSMutableParagraphStyle *style = [[NSMutableParagraphStyle alloc] init];
     style.lineSpacing = clearance;
     style.paragraphSpacing = clearance + 6;
@@ -462,6 +540,12 @@ static NSString *WDDefinition(NSDictionary *entry) {
     [self hideLookup];
     self.currentChapter = index;
     self.contentsButton.enabled = self.chapters.count > 0;
+    self.previousButton.enabled = index > 0 && index < self.chapters.count;
+    self.nextButton.enabled = index + 1 < self.chapters.count;
+    self.chapterProgress.text = index < self.chapters.count ?
+        [NSString stringWithFormat:@"第 %lu/%lu 章", (unsigned long)(index + 1), (unsigned long)self.chapters.count] : @"";
+    self.chapterProgress.accessibilityLabel = self.chapterProgress.text;
+    self.chapterEndButton.hidden = YES;
     self.preparedRange = NSMakeRange(0, 0);
     self.status.hidden = YES;
     self.chapterLayout = nil;
@@ -470,14 +554,13 @@ static NSString *WDDefinition(NSDictionary *entry) {
 
     if (index >= self.chapters.count) {
         self.title = @"WordDrizzle";
-        self.status.text = @"没有可以打开的示例章节。";
+        self.status.text = self.chapters.count ? @"本书没有可阅读的正文。" : @"没有可以打开的章节。";
         self.status.hidden = NO;
         return;
     }
 
     NSDictionary<NSString *, id> *chapter = self.chapters[index];
-    self.title = [NSString stringWithFormat:@"%lu/%lu · %@", (unsigned long)(index + 1),
-                  (unsigned long)self.chapters.count, chapter[@"title"]];
+    self.title = chapter[@"title"];
     NSNumber *chapterID = chapter[@"chapter_index"];
     NSNumber *charCount = chapter[@"char_count"];
     self.chapterLayout = self.initialLayout;
@@ -557,13 +640,17 @@ static NSString *WDDefinition(NSDictionary *entry) {
 }
 
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
-    if (scrollView == self.reader) [self queueDecoration];
+    if (scrollView == self.reader) {
+        [self layoutChapterEnd];
+        [self queueDecoration];
+    }
 }
 
 - (NSDictionary *)summary:(NSString *)key {
     NSDictionary *item = [self.summaries objectForKey:key];
     if (item) return item;
-    NSDictionary *entry = [self.storage summaryForWord:key];
+    // Skip the English dictionary on non-Latin runs, but keep saved vocabulary colors.
+    NSDictionary *entry = WDHasASCIILetter(key) ? [self.storage summaryForWord:key] : nil;
     id rank = entry[@"freq_rank"];
     item = @{@"rating":[self.storage ratingForWord:key] ?: @"",
              @"gloss":WDShortGloss(entry[@"brief_zh"] ?: @""),
@@ -721,7 +808,8 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.highlightedWord = range;
     self.lookupKey = key;
 
-    NSArray<NSDictionary<NSString *, id> *> *definitions = [self.storage definitionsForWord:key];
+    NSArray<NSDictionary<NSString *, id> *> *definitions = WDHasASCIILetter(key) ?
+        [self.storage definitionsForWord:key] : nil;
     self.lookupWord.text = [self.chapterLayout.text substringWithRange:range];
     self.lookupDefinition.text = WDDefinition(definitions.firstObject);
     [self.lookupDefinition setContentOffset:CGPointZero animated:NO];

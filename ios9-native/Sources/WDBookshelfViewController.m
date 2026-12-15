@@ -74,6 +74,8 @@
                 shelf.shelfNote = @"未能完整读取书架，请检查书库后刷新。";
             } else if (!shelf.books.firstObject[@"bookURL"]) {
                 shelf.shelfNote = @"暂未找到可用的本地图书。传入书籍后，下拉刷新书架。";
+            } else if (!shelf.books.lastObject[@"bookURL"]) {
+                shelf.shelfNote = @"最后一本是内置示例书，可供试读。";
             } else {
                 shelf.shelfNote = @"";
             }

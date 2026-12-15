@@ -1,0 +1,315 @@
+name: iOS 9 native audit
+
+on:
+  pull_request:
+    branches: [ipad-ios9]
+    paths:
+      - 'ios9-native/**'
+      - 'scripts/audit-ios9-deb.mjs'
+      - 'scripts/smoke-guard.mjs'
+      - '.github/workflows/ios9-native.yml'
+  push:
+    branches: [ipad-ios9]
+    paths:
+      - 'ios9-native/**'
+      - 'scripts/audit-ios9-deb.mjs'
+      - 'scripts/smoke-guard.mjs'
+      - '.github/workflows/ios9-native.yml'
+  workflow_dispatch:
+    inputs:
+      build_package:
+        description: 'Opt in to an audited .deb build with the licensed SDK environment'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  source-only:
+    name: Native source audit (no SDK)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout only audit inputs
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /ios9-native/Sources/
+            /ios9-native/Makefile
+            /ios9-native/control
+            /ios9-native/Resources/Info.plist
+            /ios9-native/Resources/sample_content.sqlite
+            /scripts/smoke-guard.mjs
+            /scripts/audit-ios9-deb.mjs
+
+      - name: Setup Node.js 24 without dependency installation
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+
+      - name: Check privacy, legacy API use and bundled sample schema
+        run: |
+          node scripts/smoke-guard.mjs
+          mkdir -p "$RUNNER_TEMP/worddrizzle-source-audit"
+          node scripts/audit-ios9-deb.mjs --source-only --report "$RUNNER_TEMP/worddrizzle-source-audit/build-audit.md"
+          cat "$RUNNER_TEMP/worddrizzle-source-audit/build-audit.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload source-only report (no binary)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: worddrizzle-ios9-source-audit-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/worddrizzle-source-audit/build-audit.md
+          if-no-files-found: error
+          retention-days: 7
+
+  package:
+    name: Licensed iOS 9 package (owner dispatch only)
+    needs: source-only
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.build_package &&
+      github.repository == 'fuchenw/WordDrizzle' &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      (github.ref == 'refs/heads/ipad-ios9' ||
+       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) &&
+      github.ref_protected
+    # Configure this private environment with owner approval and only these protected branches.
+    environment: ios9-licensed-sdk
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Stage a digest-verified private SDK only when configured
+        id: sdk
+        env:
+          SDK_URL: ${{ secrets.WORDDRIZZLE_IOS9_SDK_URL }}
+          SDK_SHA256: ${{ secrets.WORDDRIZZLE_IOS9_SDK_SHA256 }}
+          SDK_HOST: ${{ vars.WORDDRIZZLE_IOS9_SDK_HOST }}
+        run: |
+          set +x
+          if [[ -z "$SDK_URL" && -z "$SDK_SHA256" ]]; then
+            echo 'available=false' >> "$GITHUB_OUTPUT"
+            echo 'No licensed SDK configured. The separate source-only audit is the only result; no .deb was built.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ -z "$SDK_URL" || -z "$SDK_HOST" || ! "$SDK_SHA256" =~ ^[[:xdigit:]]{64}$ ]]; then
+            echo 'Incomplete private SDK configuration.' >&2
+            exit 1
+          fi
+
+          # Refuse credentials in authority, custom ports, fragments, control characters,
+          # and curl config escapes. A presigned HTTPS query string is permitted.
+          if ! python3 - <<'PY'
+          import os
+          import re
+          import sys
+          from urllib.parse import urlsplit
+
+          try:
+              raw = os.environ["SDK_URL"]
+              host = os.environ["SDK_HOST"].lower()
+              u = urlsplit(raw)
+              if not raw.startswith("https://") or any(c.isspace() or ord(c) < 32 or ord(c) == 127 or
+                                                       c in '"\\' for c in raw):
+                  raise ValueError()
+              if not re.fullmatch(r"[a-z0-9][a-z0-9.-]*[a-z0-9]", host) or u.hostname != host or \
+                 u.port not in (None, 443) or u.username is not None or u.password is not None or u.fragment:
+                  raise ValueError()
+          except ValueError:
+              sys.exit(1)
+          PY
+          then
+            echo 'The private SDK URL does not match the approved HTTPS source.' >&2
+            exit 1
+          fi
+
+          umask 077
+          private="$RUNNER_TEMP/worddrizzle-ios9-private"
+          mkdir -p "$private/sdks"
+          archive="$private/ios9-sdk.tar"
+          trap 'rm -f -- "$archive"' EXIT
+
+          # Supply the URL via stdin rather than process arguments, never follow redirects,
+          # and suppress downloader output so a credential-bearing URL cannot end up in logs.
+          if ! status=$(printf 'url = "%s"\n' "$SDK_URL" |
+              curl -q --config - --proto '=https' --tlsv1.2 --silent --fail \
+                --connect-timeout 20 --max-time 180 --max-filesize 1073741824 \
+                --output "$archive" --write-out '%{http_code}' 2>/dev/null) || [[ "$status" != 200 ]]; then
+            echo 'Could not download the private SDK from the approved HTTPS endpoint.' >&2
+            exit 1
+          fi
+          if ! printf '%s  %s\n' "${SDK_SHA256,,}" "$archive" | sha256sum --check --status; then
+            echo 'Private SDK digest mismatch.' >&2
+            exit 1
+          fi
+          unset SDK_URL SDK_SHA256 SDK_HOST
+
+          # Accept one iPhoneOS 9.x SDK at the archive root. Only internal links
+          # are permitted, and Python's data filter also enforces resolved containment.
+          if ! version=$(python3 - "$archive" "$private/sdks" <<'PY'
+          import pathlib
+          import posixpath
+          import re
+          import sys
+          import tarfile
+
+          def reject():
+              raise ValueError("unsafe SDK archive")
+
+          try:
+              with tarfile.open(sys.argv[1], "r:*") as tar:
+                  members = []
+                  roots = set()
+                  size = 0
+                  for m in tar:
+                      p = pathlib.PurePosixPath(m.name)
+                      if not p.parts or p.is_absolute() or ".." in p.parts or "\\" in m.name:
+                          reject()
+                      root = p.parts[0]
+                      if not re.fullmatch(r"iPhoneOS9\.[0-3]\.sdk", root):
+                          reject()
+                      roots.add(root)
+                      if len(roots) != 1 or not (m.isdir() or m.isfile() or m.issym() or m.islnk()):
+                          reject()
+                      if m.issym() or m.islnk():
+                          base = posixpath.dirname(m.name) if m.issym() else ""
+                          target = posixpath.normpath(posixpath.join(base, m.linkname))
+                          if "\\" in m.linkname or not target.startswith(root + "/"):
+                              reject()
+                      size += m.size
+                      members.append(m)
+                      if len(members) > 100000 or size > 2 * 1024**3:
+                          reject()
+                  if len(roots) != 1:
+                      reject()
+                  tar.extractall(sys.argv[2], members=members, filter="data")
+                  sdk = roots.pop()
+                  path = pathlib.Path(sys.argv[2]) / sdk
+                  if not any((path / settings).is_file() for settings in ("SDKSettings.plist", "SDKSettings.json")):
+                      reject()
+                  print(sdk.removeprefix("iPhoneOS").removesuffix(".sdk"))
+          except (OSError, TypeError, ValueError, tarfile.TarError):
+              sys.exit(1)
+          PY
+          ); then
+            echo 'Private SDK archive failed containment or SDK layout checks.' >&2
+            exit 1
+          fi
+          printf 'available=true\nversion=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout the audited trusted revision
+        if: steps.sdk.outputs.available == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /ios9-native/Sources/
+            /ios9-native/Makefile
+            /ios9-native/control
+            /ios9-native/Resources/Info.plist
+            /ios9-native/Resources/sample_content.sqlite
+            /scripts/smoke-guard.mjs
+            /scripts/audit-ios9-deb.mjs
+
+      - name: Setup Node.js 24 for binary audit
+        if: steps.sdk.outputs.available == 'true'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+
+      - name: Install pinned Theos tools (no SDK installer)
+        if: steps.sdk.outputs.available == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends fakeroot libtinfo6 rsync xz-utils zip
+
+          private="$RUNNER_TEMP/worddrizzle-ios9-private"
+          theos="$private/theos"
+          pinned_theos=cdc3404953920f96877a4701ed083f64616d7d4c
+          git init --quiet "$theos"
+          git -C "$theos" fetch --no-tags --depth 1 https://github.com/theos/theos.git "$pinned_theos"
+          git -C "$theos" checkout --quiet --detach FETCH_HEAD
+          test "$(git -C "$theos" rev-parse HEAD)" = "$pinned_theos"
+          git -C "$theos" -c protocol.file.allow=never submodule update --init --recursive --depth 1
+
+          # Pinned Linux toolchain from the maintainer referenced by Theos' Linux installer.
+          curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --max-time 180 \
+            https://github.com/L1ghtmann/llvm-project/releases/download/test-210562a/iOSToolchain-x86_64.tar.xz \
+            -o "$private/toolchain.tar.xz"
+          printf '%s  %s\n' 'a72a7a577e2fbe2838b6b5e9c72034fa7d114af96f0e1d4b016f18730ce4056e' "$private/toolchain.tar.xz" |
+            sha256sum --check --status
+          mkdir -p "$theos/toolchain"
+          tar --no-same-owner --no-same-permissions -xJf "$private/toolchain.tar.xz" -C "$theos/toolchain"
+          test -x "$theos/toolchain/linux/iphone/bin/clang"
+          "$theos/toolchain/linux/iphone/bin/clang" --version
+
+          curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --max-time 60 \
+            https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_linux_x86_64 \
+            -o "$private/ldid"
+          printf '%s  %s\n' 'd7d8c8b06ec913b2778e3e2e0306b5383e83fafe994a3f8acf25f4a525e2a9e9' "$private/ldid" |
+            sha256sum --check --status
+          chmod 0755 "$private/ldid"
+          echo 'Verified Procursus ldid v2.1.5-procursus8.'
+
+      - name: Cross-build and pseudo-sign only the sample app
+        if: steps.sdk.outputs.available == 'true'
+        env:
+          SDK_VERSION: ${{ steps.sdk.outputs.version }}
+        run: |
+          node scripts/smoke-guard.mjs
+          private="$RUNNER_TEMP/worddrizzle-ios9-private"
+          [[ "$SDK_VERSION" =~ ^9\.[0-3]$ ]]
+          test -d "$private/sdks/iPhoneOS$SDK_VERSION.sdk"
+          printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<plist version="1.0"><dict/></plist>' \
+            > "$private/entitlements.plist"
+          version=$(sed -n 's/^Version: //p' ios9-native/control)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+
+          make -C ios9-native -j2 package \
+            THEOS="$private/theos" THEOS_SDKS_PATH="$private/sdks" \
+            THEOS_BUILD_DIR="$private/build" THEOS_PACKAGE_DIR="$private/packages" \
+            ARCHS=arm64 TARGET="iphone:clang:$SDK_VERSION:9.0" \
+            THEOS_PACKAGE_SCHEME= FINALPACKAGE=1 PACKAGE_VERSION="$version" \
+            TARGET_CODESIGN="$private/ldid" WordDrizzle_CODESIGN_FLAGS="-Cadhoc -Hsha1 -S$private/entitlements.plist"
+
+      - name: Audit the exact binary before releasing any package artifact
+        if: steps.sdk.outputs.available == 'true'
+        run: |
+          private="$RUNNER_TEMP/worddrizzle-ios9-private"
+          audit="$RUNNER_TEMP/worddrizzle-ios9-audited"
+          mkdir -p "$audit"
+          shopt -s nullglob
+          packages=("$private/packages/"*.deb)
+          [[ "${#packages[@]}" == 1 && -f "${packages[0]}" && ! -L "${packages[0]}" ]]
+          out="$audit/WordDrizzle-ios9-arm64.deb"
+          install -m 0644 "${packages[0]}" "$out"
+          node scripts/audit-ios9-deb.mjs --deb "$out" --report "$audit/build-audit.md"
+          (cd "$audit" && sha256sum WordDrizzle-ios9-arm64.deb > WordDrizzle-ios9-arm64.deb.sha256)
+          cat "$audit/build-audit.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the audited .deb, checksum and report only
+        if: steps.sdk.outputs.available == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: worddrizzle-ios9-arm64-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/worddrizzle-ios9-audited/WordDrizzle-ios9-arm64.deb
+            ${{ runner.temp }}/worddrizzle-ios9-audited/WordDrizzle-ios9-arm64.deb.sha256
+            ${{ runner.temp }}/worddrizzle-ios9-audited/build-audit.md
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Discard private SDK and build staging
+        if: always()
+        run: rm -rf -- "${RUNNER_TEMP:?}/worddrizzle-ios9-private"

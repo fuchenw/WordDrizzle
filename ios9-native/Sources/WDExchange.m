@@ -3,12 +3,13 @@
 #import <errno.h>
 #import <fcntl.h>
 #import <math.h>
+#import <string.h>
 #import <sys/stat.h>
 #import <unistd.h>
 
 // JSON is fully validated before any merge. Bound the buffer on older devices;
 // never truncate a snapshot or generate a backup we cannot read back.
-static const NSUInteger WDJSONLimit = 32 * 1024 * 1024;
+static const NSUInteger WDExchangeLimit = 32 * 1024 * 1024;
 
 static id WDFail(NSError **error, NSString *message)
 {
@@ -71,14 +72,18 @@ static BOOL WDValidText(NSString *value)
     return YES;
 }
 
-static BOOL WDCanonicalWord(NSString *word)
+static NSString *WDNormalizedWord(NSString *word)
 {
-    if (!WDValidText(word) || !word.length) return NO;
     NSCharacterSet *trim = [NSCharacterSet characterSetWithCharactersInString:
         @"\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"];
-    NSString *key = [[[[word precomposedStringWithCanonicalMapping] stringByTrimmingCharactersInSet:trim]
+    return [[[[word precomposedStringWithCanonicalMapping] stringByTrimmingCharactersInSet:trim]
                       lowercaseString] precomposedStringWithCanonicalMapping];
-    return [word compare:key options:NSLiteralSearch] == NSOrderedSame;
+}
+
+static BOOL WDCanonicalWord(NSString *word)
+{
+    return WDValidText(word) && word.length &&
+        [word compare:WDNormalizedWord(word) options:NSLiteralSearch] == NSOrderedSame;
 }
 
 static BOOL WDSHA256(NSString *value)
@@ -196,7 +201,7 @@ static NSUInteger WDJSONFields(const unsigned char *bytes, NSUInteger length)
 
 static NSDictionary *WDParse(NSData *data)
 {
-    if (!data.length || data.length > WDJSONLimit) return nil;
+    if (!data.length || data.length > WDExchangeLimit) return nil;
     NSUInteger fields = WDJSONFields(data.bytes, data.length);
     if (!fields) return nil;
     NSDictionary *document = WDValidate([NSJSONSerialization JSONObjectWithData:data options:0 error:NULL]);
@@ -210,6 +215,90 @@ static NSDictionary *WDDocument(NSDictionary *raw)
     return WDValidate(@{@"format_version": @1, @"source_platform": @"ios9-native",
                         @"exported_at": [WDUTCFormatter() stringFromDate:[NSDate date]],
                         @"vocab": raw[@"vocab"], @"reading_progress": raw[@"reading_progress"]});
+}
+
+// Only the Web exporter's flat "words:" map, not general YAML. No tags,
+// aliases, nesting, executable expressions or accidental partial imports.
+static BOOL WDWordbookSpace(unsigned char c)
+{
+    return c == ' ' || c == '\t';
+}
+
+// A fixed-depth scanner: comments and blank lines are ignored. Keys are raw
+// Web terms, including spaces and apostrophes; the status may be quoted.
+static int WDWordbookLine(const unsigned char *line, size_t end, size_t *indent,
+                          size_t *begin, size_t *length, char *grade)
+{
+    if (end > 4096 || memchr(line, 0, end)) return -1;
+    size_t start = 0;
+    while (start < end && WDWordbookSpace(line[start])) start++;
+    if (start == end || line[start] == '#') return 0;
+    const unsigned char *comment = memchr(line + start, '#', end - start);
+    if (comment) end = (size_t)(comment - line);
+    while (end > start && WDWordbookSpace(line[end - 1])) end--;
+    if (!start) {
+        if (*indent || end != 6 || memcmp(line, "words:", 6)) return -1;
+        *indent = SIZE_MAX; // Header seen; first term sets the indentation.
+        return 0;
+    }
+    if (!*indent || (*indent != SIZE_MAX && start != *indent)) return -1;
+    *indent = start;
+    const unsigned char *colon = memchr(line + start, ':', end - start);
+    if (!colon || strchr("!*&[]{}|>\"%", line[start])) return -1;
+    size_t stop = (size_t)(colon - line), at = stop + 1;
+    while (stop > start && WDWordbookSpace(line[stop - 1])) stop--;
+    if (stop == start || (stop - start == 2 && !memcmp(line + start, "<<", 2))) return -1;
+    while (at < end && WDWordbookSpace(line[at])) at++;
+    if (end - at == 3 && (line[at] == '"' || line[at] == '\'') && line[at] == line[end - 1]) {
+        at++;
+        end--;
+    }
+    if (end - at != 1 || !strchr("12345wiWI", line[at])) return -1;
+    *begin = start;
+    *length = stop - start;
+    *grade = (char)line[at];
+    return 1;
+}
+
+static NSDictionary *WDParseWordbook(NSData *data)
+{
+    if (!data.length || data.length > WDExchangeLimit) return nil;
+    @autoreleasepool {
+        if (![[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]) return nil;
+    }
+    const unsigned char *bytes = data.bytes;
+    size_t start = data.length >= 3 && !memcmp(bytes, "\xEF\xBB\xBF", 3) ? 3 : 0;
+    size_t indent = 0;
+    NSMutableArray *rows = [NSMutableArray array];
+    while (start < data.length) {
+        @autoreleasepool {
+            size_t end = start;
+            while (end < data.length && bytes[end] != '\r' && bytes[end] != '\n') {
+                if (end - start >= 4096) return nil;
+                end++;
+            }
+            size_t begin = 0, length = 0;
+            char grade = 0;
+            int kind = WDWordbookLine(bytes + start, end - start, &indent, &begin, &length, &grade);
+            if (kind < 0) return nil;
+            if (kind > 0) {
+                if (rows.count >= 100000) return nil;
+                NSString *key = [[NSString alloc] initWithBytes:bytes + start + begin length:length
+                                                      encoding:NSUTF8StringEncoding];
+                if (!key.length) return nil;
+                // YAML has no clocks or anchors. Time zero lets new entries in,
+                // never replacing a local rating, sentence or UTF-16 location.
+                [rows addObject:@{@"word_key": WDNormalizedWord(key),
+                    @"rating": [[NSString stringWithFormat:@"%c", grade] lowercaseString],
+                    @"context_sentence": [NSNull null], @"book_id": [NSNull null],
+                    @"chapter_index": [NSNull null], @"char_offset": [NSNull null], @"updated_at": @0}];
+            }
+            start = end + 1;
+            while (start < data.length && (bytes[start] == '\r' || bytes[start] == '\n')) start++;
+        }
+    }
+    // Reuse v1 validation for duplicate normalized keys and malformed text.
+    return rows.count ? WDDocument(@{@"vocab": rows, @"reading_progress": @[]}) : nil;
 }
 
 static NSDictionary *WDPlan(NSDictionary *local, NSDictionary *incoming)
@@ -260,12 +349,17 @@ static NSString *WDFolderForSync(void)
     return WDPlainDirectory(folder, YES) ? folder : nil;
 }
 
-static NSData *WDReadJSON(NSString *path, BOOL requireReadOnly)
+static BOOL WDExchangeFile(const char *name, struct stat *st)
+{
+    return name && !lstat(name, st) && S_ISREG(st->st_mode) && st->st_nlink == 1 &&
+        st->st_size > 0 && st->st_size <= (off_t)WDExchangeLimit;
+}
+
+static NSData *WDReadExchange(NSString *path, BOOL requireReadOnly)
 {
     const char *name = path.fileSystemRepresentation;
     struct stat before, opened, after;
-    if (!name || lstat(name, &before) || !S_ISREG(before.st_mode) || before.st_nlink != 1 ||
-        before.st_size <= 0 || before.st_size > (off_t)WDJSONLimit) return nil;
+    if (!WDExchangeFile(name, &before)) return nil;
     int fd = open(name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
     if (fd < 0) return nil;
     BOOL ok = !fstat(fd, &opened) && S_ISREG(opened.st_mode) && opened.st_nlink == 1 &&
@@ -284,16 +378,15 @@ static NSData *WDReadJSON(NSString *path, BOOL requireReadOnly)
     return ok ? data : nil;
 }
 
-static NSURL *WDWriteJSON(NSString *folder, NSDictionary *document, BOOL backup, NSError **error)
+static NSURL *WDWriteExchange(NSString *folder, NSData *bytes, BOOL backup, BOOL csv, NSError **error)
 {
     NSString *exports = [folder stringByAppendingPathComponent:@"exports"];
     if (!WDPlainDirectory(folder, NO) || !WDPlainDirectory(exports, YES))
         return WDFail(error, @"请检查 WordDrizzle/exports 目录。");
-    NSData *bytes = [NSJSONSerialization dataWithJSONObject:document options:0 error:NULL];
-    if (!bytes.length || bytes.length > WDJSONLimit)
+    if (!bytes.length || bytes.length > WDExchangeLimit)
         return WDFail(error, @"无法生成完整的同步文件，单份文件上限为 32 MiB。");
-    NSString *file = [NSString stringWithFormat:@"%@-%@.json",
-                      backup ? @"backup" : @"export", [NSUUID UUID].UUIDString];
+    NSString *file = [NSString stringWithFormat:@"%@-%@.%@", csv ? @"vocab" : (backup ? @"backup" : @"export"),
+                      [NSUUID UUID].UUIDString, csv ? @"csv" : @"json"];
     NSString *path = [exports stringByAppendingPathComponent:file];
     const char *name = path.fileSystemRepresentation;
     int fd = name ? open(name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600) : -1;
@@ -317,11 +410,33 @@ static NSURL *WDWriteJSON(NSString *folder, NSDictionary *document, BOOL backup,
             close(dir);
         }
     }
-    if (!ok || ![WDReadJSON(path, backup) isEqualToData:bytes]) {
+    if (!ok || ![WDReadExchange(path, backup) isEqualToData:bytes]) {
         unlink(name);
         return WDFail(error, @"写入或回读同步文件失败。请检查权限及可用空间。");
     }
     return [NSURL fileURLWithPath:path isDirectory:NO];
+}
+
+static NSURL *WDWriteJSON(NSString *folder, NSDictionary *document, BOOL backup, NSError **error)
+{
+    NSData *bytes = [NSJSONSerialization dataWithJSONObject:document options:0 error:NULL];
+    return WDWriteExchange(folder, bytes, backup, NO, error);
+}
+
+// CSV quoting alone does not prevent a spreadsheet evaluating a formula.
+// Protect the spreadsheet copy only; JSON and the learning DB stay exact.
+static NSString *WDCSVText(id value)
+{
+    if (value == [NSNull null]) return @"\"\"";
+    NSString *text = value;
+    NSCharacterSet *trim = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSCharacterSet *operators = [NSCharacterSet characterSetWithCharactersInString:@"=+-@＝＋－＠"];
+    NSUInteger i = 0;
+    while (i < text.length && ([trim characterIsMember:[text characterAtIndex:i]] ||
+                               [text characterAtIndex:i] == 0xfeff)) i++;
+    BOOL formula = i < text.length && [operators characterIsMember:[text characterAtIndex:i]];
+    NSString *escaped = [text stringByReplacingOccurrencesOfString:@"\"" withString:@"\"\""];
+    return [NSString stringWithFormat:@"\"%@%@\"", formula ? @"'" : @"", escaped];
 }
 
 @implementation WDExchange
@@ -338,14 +453,61 @@ static NSURL *WDWriteJSON(NSString *folder, NSDictionary *document, BOOL backup,
     return WDWriteJSON(folder, local, NO, error);
 }
 
-+ (NSDictionary *)importWithError:(NSError **)error
++ (NSArray<NSString *> *)availableImportFiles
+{
+    NSString *folder = WDFolderForSync();
+    NSMutableArray *files = [NSMutableArray array];
+    for (NSString *file in @[@"import.json", @"wordbook.yaml"]) {
+        struct stat st;
+        if (WDExchangeFile([folder stringByAppendingPathComponent:file].fileSystemRepresentation, &st))
+            [files addObject:file];
+    }
+    return [files copy];
+}
+
++ (NSURL *)exportCSVForBookID:(NSString *)bookID error:(NSError **)error
+{
+    if (error) *error = nil;
+    if (bookID && !WDSHA256(bookID)) return WDFail(error, @"无效的书籍标识。");
+    NSString *folder = WDFolderForSync();
+    if (!folder) return WDFail(error, @"请检查 WordDrizzle 目录。");
+    NSDictionary *raw = [WDStorage stateSnapshotWithError:error];
+    if (!raw) return nil;
+    NSDictionary *local = WDDocument(raw);
+    if (!local) return WDFail(error, @"学习记录格式异常，未导出。");
+    NSString *header = @"\ufeffword_key,rating,context_sentence,book_id,updated_at\r\n";
+    NSMutableData *csv = [[header dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
+    BOOL complete = YES;
+    for (NSDictionary *row in local[@"vocab"]) {
+        if (bookID && ![row[@"book_id"] isEqual:bookID]) continue;
+        @autoreleasepool {
+            NSString *record = [NSString stringWithFormat:@"%@,%@,%@,%@,%@\r\n",
+                WDCSVText(row[@"word_key"]), row[@"rating"], WDCSVText(row[@"context_sentence"]),
+                WDCSVText(row[@"book_id"]), row[@"updated_at"]];
+            NSData *line = [record dataUsingEncoding:NSUTF8StringEncoding];
+            if (!line.length || line.length > WDExchangeLimit - csv.length) {
+                complete = NO;
+                break;
+            }
+            [csv appendData:line];
+        }
+    }
+    if (!complete) return WDFail(error, @"无法生成完整 CSV，单份文件上限为 32 MiB。");
+    return WDWriteExchange(folder, csv, NO, YES, error);
+}
+
++ (NSDictionary *)importWordbook:(BOOL)wordbook error:(NSError **)error
 {
     if (error) *error = nil;
     NSString *folder = WDFolderForSync();
-    NSData *data = WDReadJSON([folder stringByAppendingPathComponent:@"import.json"], NO);
-    if (!data) return WDFail(error, @"无法读取 WordDrizzle/import.json。请确认是普通文件且不超过 32 MiB。");
-    NSDictionary *incoming = WDParse(data);
-    if (!incoming) return WDFail(error, @"导入文件不是有效的 WordDrizzle JSON v1，未合并。");
+    NSString *filename = wordbook ? @"wordbook.yaml" : @"import.json";
+    NSData *data = WDReadExchange([folder stringByAppendingPathComponent:filename], NO);
+    if (!data) return WDFail(error, [NSString stringWithFormat:
+        @"无法读取 WordDrizzle/%@。请确认是普通文件且不超过 32 MiB。", filename]);
+    NSDictionary *incoming = wordbook ? WDParseWordbook(data) : WDParse(data);
+    if (!incoming) return WDFail(error, wordbook ?
+        @"词书为空、词条重复或格式错误。请使用 Web 导出的 words: 词书，最多 10 万条、每行 4096 字节。" :
+        @"导入文件不是有效的 WordDrizzle JSON v1，未合并。");
     NSDictionary *raw = [WDStorage stateSnapshotWithError:error];
     if (!raw) return nil;
     NSDictionary *local = WDDocument(raw);
@@ -353,11 +515,12 @@ static NSURL *WDWriteJSON(NSString *folder, NSDictionary *document, BOOL backup,
     NSDictionary *plan = WDPlan(local, incoming);
     // Two individually valid inputs could merge into a library too large to
     // back up next time. Do not strand the user with an unexportable state.
+    BOOL fits;
     @autoreleasepool {
         NSData *probe = [NSJSONSerialization dataWithJSONObject:plan[@"merged"] options:0 error:NULL];
-        if (!probe.length || probe.length > WDJSONLimit)
-            return WDFail(error, @"合并后将超过 32 MiB 同步上限，未合并。");
+        fits = probe.length && probe.length <= WDExchangeLimit;
     }
+    if (!fits) return WDFail(error, @"合并后将超过 32 MiB 同步上限，未合并。");
     NSURL *backup = WDWriteJSON(folder, plan[@"backup"], YES, error);
     if (!backup) return nil;
     // Keep the original raw row order for the storage-side concurrency check.
@@ -376,6 +539,16 @@ static NSURL *WDWriteJSON(NSString *folder, NSDictionary *document, BOOL backup,
         @"localWins": @(conflicts.count - wins), @"ties": @(ties), @"backup": backup.lastPathComponent};
     [[NSUserDefaults standardUserDefaults] setObject:summary forKey:@"wd.exchange.lastSummary"];
     return summary;
+}
+
++ (NSDictionary *)importWithError:(NSError **)error
+{
+    return [self importWordbook:NO error:error];
+}
+
++ (NSDictionary *)importWordbookWithError:(NSError **)error
+{
+    return [self importWordbook:YES error:error];
 }
 
 @end

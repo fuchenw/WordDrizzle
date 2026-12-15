@@ -147,14 +147,17 @@
     [self.navigationController pushViewController:review animated:YES];
 }
 
-- (void)runExchangeImport:(BOOL)importing {
+- (void)runExchangeForFile:(NSString *)name {
+    BOOL importing = name != nil;
     if (!self.refreshButton.enabled) return;
     [self setShelfBusy:YES];
     self.navigationItem.prompt = importing ? @"正在备份并合并学习记录…" : @"正在导出学习记录…";
     __weak WDBookshelfViewController *weakSelf = self;
     [self.catalogQueue addOperationWithBlock:^{
         NSError *error = nil;
-        NSDictionary *result = importing ? [WDExchange importWithError:&error] : nil;
+        NSDictionary *result = nil;
+        if ([name isEqualToString:@"wordbook.yaml"]) result = [WDExchange importWordbookWithError:&error];
+        else if ([name isEqualToString:@"import.json"]) result = [WDExchange importWithError:&error];
         NSURL *file = importing ? nil : [WDExchange exportWithError:&error];
         NSString *title, *message;
         if (result) {
@@ -181,14 +184,35 @@
 
 - (void)showImport {
     if (self.presentedViewController || !self.refreshButton.enabled) return;
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"同步学习记录"
-        message:@"从 Documents/WordDrizzle/import.json 合并生词和阅读进度。先备份，较新的记录优先，同一时间保留本地。导出文件包含原句，请妥善保管。"
-        preferredStyle:UIAlertControllerStyleActionSheet];
+    [self setShelfBusy:YES];
     __weak WDBookshelfViewController *weakSelf = self;
+    [self.catalogQueue addOperationWithBlock:^{
+        NSArray *files = [WDExchange availableImportFiles];
+        [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+            WDBookshelfViewController *shelf = weakSelf;
+            [shelf setShelfBusy:NO];
+            if (shelf && shelf.navigationController.topViewController == shelf && !shelf.presentedViewController)
+                [shelf presentExchangeFiles:files];
+        }];
+    }];
+}
+
+- (void)presentExchangeFiles:(NSArray<NSString *> *)files {
+    NSString *found = files.count ? [@"已检测到：" stringByAppendingString:[files componentsJoinedByString:@"、"]]
+        : @"没有可导入的文件。请放入 import.json 或 wordbook.yaml。";
+    NSString *message = [NSString stringWithFormat:
+        @"Documents/WordDrizzle/\n%@\n\n导入前自动备份。JSON 采用较新的记录；YAML 只补入新词，保留已有评级和原句。导出文件含原句，请妥善保管。", found];
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"同步学习记录"
+        message:message preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak WDBookshelfViewController *weakSelf = self;
+    for (NSString *name in files) {
+        [sheet addAction:[UIAlertAction actionWithTitle:[@"备份并导入 " stringByAppendingString:name]
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                [weakSelf runExchangeForFile:name];
+            }]];
+    }
     [sheet addAction:[UIAlertAction actionWithTitle:@"导出 JSON" style:UIAlertActionStyleDefault
-        handler:^(UIAlertAction *action) { [weakSelf runExchangeImport:NO]; }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"备份并合并导入" style:UIAlertActionStyleDefault
-        handler:^(UIAlertAction *action) { [weakSelf runExchangeImport:YES]; }]];
+        handler:^(UIAlertAction *action) { [weakSelf runExchangeForFile:nil]; }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     sheet.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItems.lastObject;
     [self presentViewController:sheet animated:YES completion:nil];

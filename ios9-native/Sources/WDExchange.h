@@ -3,11 +3,16 @@
 NS_ASSUME_NONNULL_BEGIN
 
 // Synchronous. Use the shelf's serial worker, not the UIKit thread.
-// Only JSON in the app's WordDrizzle folder is exchanged, never a SQLite file.
+// Exchange files stay in the app’s WordDrizzle folder. Never exchange SQLite files.
 @interface WDExchange : NSObject
 + (nullable NSURL *)exportWithError:(NSError * _Nullable * _Nullable)error;
 // On success: conflicts, incomingWins, localWins, ties (counts), backup (basename).
 + (nullable NSDictionary *)importWithError:(NSError * _Nullable * _Nullable)error;
+// Fixed basenames only; selection is explicit even when both files exist.
++ (NSArray<NSString *> *)availableImportFiles;
++ (nullable NSDictionary *)importWordbookWithError:(NSError * _Nullable * _Nullable)error;
+// nil exports the entire vocabulary, including entries with no source book.
++ (nullable NSURL *)exportCSVForBookID:(nullable NSString *)bookID error:(NSError * _Nullable * _Nullable)error;
 @end
 
 NS_ASSUME_NONNULL_END

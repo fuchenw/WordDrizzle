@@ -77,6 +77,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
 @property (nonatomic, copy) NSArray<NSDictionary<NSString *, id> *> *chapters;
 @property (nonatomic) NSUInteger currentChapter;
 @property (nonatomic, strong, nullable) WDTextLayout *chapterLayout;
+@property (nonatomic, strong, nullable) WDTextLayout *initialLayout;
 @property (nonatomic, strong) UITextView *reader;
 @property (nonatomic, strong) UILabel *status;
 @property (nonatomic, strong) UIView *lookupCard;
@@ -108,6 +109,27 @@ static NSString *WDDefinition(NSDictionary *entry) {
     if (!self) return nil;
     _storage = storage;
     _highlightedWord = NSMakeRange(NSNotFound, 0);
+    return self;
+}
+
+- (nullable instancetype)initWithStorage:(WDStorage *)storage
+                                  bookID:(NSString *)bookID
+                            chapterIndex:(NSUInteger)chapterIndex
+                              charOffset:(NSUInteger)offset {
+    self = [self initWithStorage:storage];
+    if (!self || ![storage.bookID isEqualToString:bookID]) return nil;
+    NSArray *chapters = [storage chapters];
+    if (chapterIndex >= chapters.count) return nil;
+    NSDictionary *chapter = chapters[chapterIndex];
+    NSUInteger length = [chapter[@"char_count"] unsignedIntegerValue];
+    if (![chapter[@"chapter_index"] isEqual:@(chapterIndex)] || offset >= length) return nil;
+    // Validate the actual chapter, not just a filename or an imported offset.
+    // Keep the parsed layout for showChapter: so the jump reads it only once.
+    _initialLayout = [[WDTextLayout alloc] initWithParagraphs:[storage paragraphsForChapterID:(NSInteger)chapterIndex]
+                                               expectedLength:length];
+    if (!_initialLayout || [_initialLayout.text rangeOfComposedCharacterSequenceAtIndex:offset].location != offset) return nil;
+    _currentChapter = chapterIndex;
+    _pendingRestore = @(offset);
     return self;
 }
 
@@ -166,8 +188,8 @@ static NSString *WDDefinition(NSDictionary *entry) {
     [self buildLookupCard];
     [self applyAppearance];
     self.chapters = [self.storage chapters];
-    NSUInteger openIndex = 0;
-    NSDictionary<NSString *, id> *progress = [self.storage readingProgress];
+    NSUInteger openIndex = self.currentChapter;
+    NSDictionary<NSString *, id> *progress = self.initialLayout ? nil : [self.storage readingProgress];
     NSNumber *savedID = progress[@"chapter_index"];
     NSNumber *savedOffset = progress[@"char_offset"];
     if ([savedID isKindOfClass:[NSNumber class]] && [savedOffset isKindOfClass:[NSNumber class]] &&
@@ -458,9 +480,13 @@ static NSString *WDDefinition(NSDictionary *entry) {
                   (unsigned long)self.chapters.count, chapter[@"title"]];
     NSNumber *chapterID = chapter[@"chapter_index"];
     NSNumber *charCount = chapter[@"char_count"];
-    NSArray<NSDictionary<NSString *, id> *> *paragraphs = [self.storage paragraphsForChapterID:chapterID.integerValue];
-    self.chapterLayout = [[WDTextLayout alloc] initWithParagraphs:paragraphs
-                                                 expectedLength:charCount.unsignedIntegerValue];
+    self.chapterLayout = self.initialLayout;
+    self.initialLayout = nil;
+    if (!self.chapterLayout) {
+        NSArray *paragraphs = [self.storage paragraphsForChapterID:chapterID.integerValue];
+        self.chapterLayout = [[WDTextLayout alloc] initWithParagraphs:paragraphs
+                                                     expectedLength:charCount.unsignedIntegerValue];
+    }
     if (self.chapterLayout.text.length == 0) {
         self.status.text = self.chapterLayout ? @"本章没有正文。" : @"无法读取本章，可以切换到其他章节。";
         self.status.hidden = NO;

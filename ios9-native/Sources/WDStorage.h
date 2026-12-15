@@ -9,6 +9,17 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly, copy) NSString *bookID;
 @property(nonatomic, readonly) BOOL canSaveState;
 
+// Detached v1 rows for the whole library, not just the current book. Each call
+// opens and closes its own state connection. Missing records never mean delete.
+// Keep this exact snapshot for the compare-and-apply step, after saving its backup.
++ (nullable NSDictionary *)stateSnapshotWithError:(NSError * _Nullable * _Nullable)error;
++ (BOOL)applyState:(NSDictionary *)merged
+       ifUnchanged:(NSDictionary *)baseline
+             error:(NSError * _Nullable * _Nullable)error;
++ (BOOL)updateRating:(NSString *)rating
+             forWord:(NSString *)key
+               error:(NSError * _Nullable * _Nullable)error;
+
 // A refresh may run on a serial worker; only immutable metadata crosses threads.
 // Rows: title, author, chapterCount, bookID, bookURL (absent for sample), and
 // chapterIndex/updatedAt when valid progress exists. Folder errors may accompany a fallback.

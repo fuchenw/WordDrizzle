@@ -1,6 +1,8 @@
 #import "WDBookshelfViewController.h"
 #import "WDReaderViewController.h"
 #import "WDStorage.h"
+#import "WDVocabViewController.h"
+#import "WDExchange.h"
 
 @interface WDBookshelfViewController ()
 @property (nonatomic, copy) NSArray<NSDictionary<NSString *, id> *> *books;
@@ -43,10 +45,16 @@
     [self refreshShelf];
 }
 
+- (void)setShelfBusy:(BOOL)busy {
+    self.navigationItem.leftBarButtonItem.enabled = !busy;
+    for (UIBarButtonItem *item in self.navigationItem.rightBarButtonItems) item.enabled = !busy;
+    self.tableView.allowsSelection = !busy;
+    self.refreshControl.enabled = !busy;
+}
+
 - (void)refreshShelf {
     if (!self.refreshButton.enabled) return;
-    self.refreshButton.enabled = NO;
-    self.tableView.allowsSelection = NO;
+    [self setShelfBusy:YES];
     self.navigationItem.prompt = @"正在整理书架…";
 
     // Only detached catalog rows cross queues. The reader owns its own handles.
@@ -71,8 +79,7 @@
             }
             [shelf.tableView reloadData];
             [shelf.refreshControl endRefreshing];
-            shelf.tableView.allowsSelection = YES;
-            shelf.refreshButton.enabled = YES;
+            [shelf setShelfBusy:NO];
         }];
     }];
 }
@@ -133,11 +140,56 @@
 }
 
 - (void)showVocabulary {
-    [self showNotice:@"生词本" message:@"当前版本可在阅读时标记单词。集中复习将在后续版本开放。"];
+    if (!self.refreshButton.enabled || self.navigationController.topViewController != self) return;
+    WDVocabViewController *review = [[WDVocabViewController alloc] initWithStyle:UITableViewStylePlain];
+    [self.navigationController pushViewController:review animated:YES];
+}
+
+- (void)runExchangeImport:(BOOL)importing {
+    if (!self.refreshButton.enabled) return;
+    [self setShelfBusy:YES];
+    self.navigationItem.prompt = importing ? @"正在备份并合并学习记录…" : @"正在导出学习记录…";
+    __weak WDBookshelfViewController *weakSelf = self;
+    [self.catalogQueue addOperationWithBlock:^{
+        NSError *error = nil;
+        NSDictionary *result = importing ? [WDExchange importWithError:&error] : nil;
+        NSURL *file = importing ? nil : [WDExchange exportWithError:&error];
+        NSString *title, *message;
+        if (result) {
+            title = @"导入完成";
+            message = [NSString stringWithFormat:
+                @"冲突 %@ 条：采用导入 %@ 条，保留本地 %@ 条。\n\n导入前备份：exports/%@",
+                result[@"conflicts"], result[@"incomingWins"], result[@"localWins"], result[@"backup"]];
+        } else if (file) {
+            title = @"导出完成";
+            message = [@"Documents/WordDrizzle/exports/" stringByAppendingString:file.lastPathComponent];
+        } else {
+            title = importing ? @"导入未完成" : @"导出未完成";
+            message = error.localizedDescription ?: @"请检查学习库与文件后重试。";
+        }
+        [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+            WDBookshelfViewController *shelf = weakSelf;
+            shelf.navigationItem.prompt = nil;
+            [shelf setShelfBusy:NO];
+            if (result) [shelf refreshShelf];
+            [shelf showNotice:title message:message];
+        }];
+    }];
 }
 
 - (void)showImport {
-    [self showNotice:@"导入同步" message:@"当前版本尚未开放学习记录导入与同步。"];
+    if (self.presentedViewController || !self.refreshButton.enabled) return;
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"同步学习记录"
+        message:@"从 Documents/WordDrizzle/import.json 合并生词和阅读进度。先备份，较新的记录优先，同一时间保留本地。导出文件包含原句，请妥善保管。"
+        preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak WDBookshelfViewController *weakSelf = self;
+    [sheet addAction:[UIAlertAction actionWithTitle:@"导出 JSON" style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *action) { [weakSelf runExchangeImport:NO]; }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"备份并合并导入" style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *action) { [weakSelf runExchangeImport:YES]; }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItems.lastObject;
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 @end

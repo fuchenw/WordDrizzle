@@ -115,9 +115,10 @@ const nativeRoot = 'ios9-native';
 const nativeSources = [
   'AppDelegate.h', 'AppDelegate.m', 'WDBenchLogger.h', 'WDBenchLogger.m',
   'WDBookshelfViewController.h', 'WDBookshelfViewController.m',
+  'WDExchange.h', 'WDExchange.m',
   'WDGlossLayoutManager.h', 'WDGlossLayoutManager.m',
   'WDReaderViewController.h', 'WDReaderViewController.m', 'WDStorage.h', 'WDStorage.m',
-  'WDTextLayout.h', 'WDTextLayout.m', 'main.m'
+  'WDTextLayout.h', 'WDTextLayout.m', 'WDVocabViewController.h', 'WDVocabViewController.m', 'main.m'
 ];
 const samplePath = nativeRoot + '/Resources/sample_content.sqlite';
 // Only the tracked, byte-exact artifact from prepare-native-db.mjs --sample is allowed.

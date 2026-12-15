@@ -47,6 +47,22 @@ function limitedFile(path, max) {
   } finally { closeSync(fd); }
 }
 
+function verifyExchangeSources() {
+  const directory = join(root, 'ios9-native');
+  const makefile = decoder.decode(limitedFile(join(directory, 'Makefile'), 64 * 1024));
+  const compileLine = makefile.replace(/\\\r?\n/g, ' ').match(/^WordDrizzle_FILES[ \t]*=[ \t]*([^#\r\n]*)/m);
+  check(compileLine, 'Native Makefile source list is missing');
+  const units = compileLine[1].trim().split(/\s+/);
+  for (const name of ['WDExchange', 'WDVocabViewController']) {
+    check(units.filter(unit => unit === 'Sources/' + name + '.m').length === 1,
+      name + ' must be built exactly once');
+    for (const extension of ['.h', '.m']) {
+      const source = decoder.decode(limitedFile(join(directory, 'Sources', name + extension), 512 * 1024));
+      check(!source.includes('\0'), 'Exchange modules must be UTF-8 source');
+    }
+  }
+}
+
 function run(command, args, maxBuffer, input) {
   const result = spawnSync(command, args, { input, maxBuffer, timeout: 15000, windowsHide: true });
   check(!result.error && result.status === 0, command + ' failed, timed out, or exceeded its output limit');
@@ -408,10 +424,12 @@ try {
     'Use --source-only or --deb FILE.deb, and --report FILE.md');
   debControl(limitedFile(join(root, 'ios9-native', 'control'), 16384));
   appPlist(limitedFile(join(root, 'ios9-native', 'Resources', 'Info.plist'), maxPlist));
+  verifyExchangeSources();
   const sample = knownSample();
   const lines = [
     '# WordDrizzle iOS 9 static audit', '',
     '- Source metadata: rootful package ' + appID + ', architecture iphoneos-arm, iPad app, iOS 9.0 minimum.',
+    '- Source registration: native exchange and vocabulary modules are present and built once.',
     '- Reviewed synthetic sample: SQLite content v1; 2 chapters, 4 paragraphs, 3 definitions.',
     '- Sample SHA-256: ' + sha(sample)
   ];

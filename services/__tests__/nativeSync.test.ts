@@ -431,3 +431,61 @@ test('malformed JSON v1 fails closed without altering local progress', () => {
   assert.throws(() => mergeNativeSync(local, 'broken'));
   assert.deepEqual(local, snapshot);
 });
+
+// Golden exchange data uses the exact Objective-C v1 field names, arbitrary
+// NSJSONSerialization key order, seconds-only UTC and real integer millisecond stamps.
+test('N4 golden native → web → native exchange keeps all context, UTF-16 anchors and progress winners', t => {
+  const path = sandbox(t);
+  run(path, ['--sample']);
+  const sentence = 'A 😀 café opens at dawn.';
+  const offset = sentence.indexOf('café');
+  assert.equal(offset, 5); // Not the UTF-8 byte position or code-point position.
+  const wire = `{
+    "reading_progress":[{"updated_at":${early},"char_offset":${offset},"para_index":0,"chapter_index":0,"book_id":"${bookA}"}],
+    "vocab":[
+      {"updated_at":${early},"char_offset":${offset},"chapter_index":0,"book_id":"${bookA}","context_sentence":"A \\ud83d\\ude00 caf\\u00e9 opens at dawn.","rating":"2","word_key":"caf\\u00e9"},
+      {"updated_at":${later},"char_offset":null,"chapter_index":null,"book_id":null,"context_sentence":"Path C:\\/sample","rating":"i","word_key":"skip"}
+    ],
+    "source_platform":"ios9-native","exported_at":"2025-10-09T08:53:21Z","format_version":1
+  }`;
+  const local = parseNativeSync(wire);
+  assert.equal(local.vocab[0].context_sentence, sentence);
+  assert.equal(local.vocab[0].char_offset, offset);
+  assert.equal(local.vocab[1].context_sentence, 'Path C:/sample');
+  const imported = validateNativeSync({
+    ...envelope([
+      { ...local.vocab[0], rating: '5', updated_at: later },
+      { ...local.vocab[1], rating: 'w' },
+      word('review', '1', later)
+    ], [anchor(bookA, 1, 2, 19, later), anchor(bookB, 0, 0, 0, later)]),
+    source_platform: 'ios9-html'
+  });
+  const { merged, backup, conflicts } = mergeNativeSync(local, serializeNativeSync(imported));
+  assert.deepEqual(conflicts.map(c => [c.table, c.key, c.winner]), [
+    ['vocab', 'café', 'incoming'], ['vocab', 'skip', 'local'], ['reading_progress', bookA, 'incoming']
+  ]);
+  assert.deepEqual(restoreNativeSync(backup), local);
+  assert.deepEqual(parseNativeSync(serializeNativeSync(merged)), merged);
+
+  const state = path('user_state.sqlite');
+  withDb(state, db => {
+    const vocab = db.prepare('INSERT INTO vocab VALUES (?,?,?,?,?,?,?)');
+    for (const row of merged.vocab) {
+      vocab.run(row.word_key, row.rating, row.context_sentence, row.book_id, row.chapter_index, row.char_offset, row.updated_at);
+    }
+    const progress = db.prepare('INSERT INTO reading_progress VALUES (?,?,?,?,?)');
+    for (const row of merged.reading_progress) {
+      progress.run(row.book_id, row.chapter_index, row.para_index, row.char_offset, row.updated_at);
+    }
+    const reread = validateNativeSync({
+      format_version: 1, source_platform: 'ios9-native', exported_at: local.exported_at,
+      vocab: db.prepare('SELECT * FROM vocab').all(),
+      reading_progress: db.prepare('SELECT * FROM reading_progress').all()
+    });
+    assert.deepEqual(reread, merged);
+    assert.equal(reread.vocab[0].rating, '5');
+    assert.equal(reread.vocab[1].book_id, null);
+    assert.equal(reread.vocab[2].rating, 'i');
+    assert.equal(reread.reading_progress.find(x => x.book_id === bookA)?.char_offset, 19);
+  });
+});

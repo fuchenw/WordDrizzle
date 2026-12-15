@@ -166,17 +166,17 @@ function New-TicketFile {
   $now = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
   $shortSha = $Pr.head.sha.Substring(0, [Math]::Min(7, $Pr.head.sha.Length))
 
-  $titleLabel = [string]::Concat([char]0x7559, [char]0x8A00, [char]0x5361)
-  $createdLabel = [string]::Concat([char]0x521B, [char]0x5EFA, [char]0x65F6, [char]0x95F4)
-  $trackLabel = [string]::Concat([char]0x5F53, [char]0x524D, [char]0x8F68, [char]0x9053)
-  $baseLabel = [string]::Concat([char]0x5206, [char]0x652F, [char]0x4E0E, [char]0x63D0, [char]0x4EA4)
-  $sec1Label = [string]::Concat("## 1. ", [char]0x7CFB, [char]0x7EDF, [char]0x73B0, [char]0x573A, [char]0x6458, [char]0x8981)
-  $sec2Label = [string]::Concat("## 2. Gemini ", [char]0x88C1, [char]0x51B3)
-  $hintText = [string]::Concat(
+  $titleLabel = (-join @([char]0x7559, [char]0x8A00, [char]0x5361))
+  $createdLabel = (-join @([char]0x521B, [char]0x5EFA, [char]0x65F6, [char]0x95F4))
+  $trackLabel = (-join @([char]0x5F53, [char]0x524D, [char]0x8F68, [char]0x9053))
+  $baseLabel = (-join @([char]0x5206, [char]0x652F, [char]0x4E0E, [char]0x63D0, [char]0x4EA4))
+  $sec1Label = "## 1. " + (-join @([char]0x7CFB, [char]0x7EDF, [char]0x73B0, [char]0x573A, [char]0x6458, [char]0x8981))
+  $sec2Label = "## 2. Gemini " + (-join @([char]0x88C1, [char]0x51B3))
+  $hintText = (-join @(
     [char]0x8BF7, [char]0x4E3B, [char]0x7B56, [char]0x5212, [char]0x5728, [char]0x6B64,
     [char]0x8FFD, [char]0x52A0, " DECISION (APPROVE_GATE / RESUME_CLOUD / STOP_FOR_OWNER) ",
     [char]0x4E0E, [char]0x5177, [char]0x4F53, [char]0x6307, [char]0x4EE4, [char]0x3002
-  )
+  ))
 
   $content = @(
     "# ${titleLabel}: $safeMilestone ($Reason)",
@@ -244,9 +244,9 @@ function Sync-Once {
       Write-Host "[watcher] GEMINI_REPLIED without DECISION in $activeTicket; waiting."
       return
     }
-    $goudan = [string]::Concat("@", [char]0x72D7, [char]0x86CB)
-    $handoffText = [string]::Concat([char]0x4EA4, [char]0x63A5, [char]0x653E, [char]0x884C)
-    $stoppedTitle = [string]::Concat([char]0x5DF2, [char]0x505C, [char]0x5DE5, [char]0xFF0C, [char]0x7B49, [char]0x5F85, [char]0x4EBA, [char]0x5DE5, [char]0x786E, [char]0x8BA4)
+    $goudan = "@" + (-join @([char]0x72D7, [char]0x86CB))
+    $handoffText = (-join @([char]0x4EA4, [char]0x63A5, [char]0x653E, [char]0x884C))
+    $stoppedTitle = (-join @([char]0x5DF2, [char]0x505C, [char]0x5DE5, [char]0xFF0C, [char]0x7B49, [char]0x5F85, [char]0x4EBA, [char]0x5DE5, [char]0x786E, [char]0x8BA4))
 
     if ($verdict.Decision -eq "APPROVE_GATE" -or $verdict.Decision -eq "RESUME_CLOUD") {
       $commentBody = "$goudan $handoffText`n`n> Decision: ``$($verdict.Decision)`` (Ticket: ``$activeTicket``)`n`n$($verdict.SectionText)"

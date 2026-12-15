@@ -16,6 +16,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSRange)wordRangeAtUTF16Index:(NSUInteger)index;
 - (nullable NSString *)wordKeyForRange:(NSRange)range;
 - (void)enumerateWordsUsingBlock:(void (^)(NSString *wordKey, NSRange range))block;
+/// Absolute vertical offset for a tap turn; leaves scrolling and UTF-16 persistence to the reader.
+- (CGFloat)pageOffsetInTextView:(UITextView *)textView forward:(BOOL)forward;
 /// First visible UTF-16 anchor, not a page number or a scroll position.
 - (NSUInteger)firstVisibleUTF16IndexInTextView:(UITextView *)textView;
 - (void)revealUTF16Index:(NSUInteger)index inTextView:(UITextView *)textView;

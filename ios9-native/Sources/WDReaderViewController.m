@@ -9,6 +9,10 @@ static NSArray<NSString *> *WDRatings(void) {
     return @[@"1", @"2", @"3", @"4", @"5", @"w", @"i"];
 }
 
+static NSArray<NSNumber *> *WDWordLevels(void) {
+    return @[@0, @2000, @5000, @9000, @15000];
+}
+
 static BOOL WDHasASCIILetter(NSString *word) {
     for (NSUInteger i = 0; i < word.length; ++i) {
         unichar c = [word characterAtIndex:i];
@@ -80,7 +84,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
 }
 @end
 
-@interface WDReaderViewController () <UITextViewDelegate, UIPopoverPresentationControllerDelegate>
+@interface WDReaderViewController () <UITextViewDelegate, UIPopoverPresentationControllerDelegate, NSLayoutManagerDelegate>
 @property (nonatomic, strong) WDStorage *storage;
 @property (nonatomic, copy) NSArray<NSDictionary<NSString *, id> *> *chapters;
 @property (nonatomic) NSUInteger currentChapter;
@@ -107,6 +111,9 @@ static NSString *WDDefinition(NSDictionary *entry) {
 @property (nonatomic) BOOL preparing;
 @property (nonatomic) NSInteger theme;
 @property (nonatomic) NSInteger pointSize;
+@property (nonatomic) NSInteger userLevel;
+@property (nonatomic) NSInteger glossSize;
+@property (nonatomic) CGFloat clearance;
 @property (nonatomic, copy, nullable) NSString *lookupKey;
 @property (nonatomic, strong, nullable) NSNumber *pendingRestore;
 @property (nonatomic, strong, nullable) NSNumber *savedChapterID;
@@ -150,9 +157,14 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.automaticallyAdjustsScrollViewInsets = NO;
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     [defaults registerDefaults:@{@"wd.reader.theme": @0, @"wd.reader.size": @19,
+        @"wd.reader.userLevel": @0, @"wd.reader.glossSize": @1,
         @"wd.reader.gloss": @YES, @"wd.reader.freq": @YES, @"wd.reader.vocab": @YES}];
     self.theme = MIN(2, MAX(0, [defaults integerForKey:@"wd.reader.theme"]));
     self.pointSize = MIN(32, MAX(15, [defaults integerForKey:@"wd.reader.size"]));
+    NSInteger level = [defaults integerForKey:@"wd.reader.userLevel"];
+    self.userLevel = [WDWordLevels() containsObject:@(level)] ? level : 0;
+    NSInteger size = [defaults integerForKey:@"wd.reader.glossSize"];
+    self.glossSize = size >= 0 && size <= 2 ? size : 1;
     self.summaries = [[NSCache alloc] init];
     self.summaries.countLimit = 1500;
     [self buildToolbar];
@@ -176,6 +188,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
                                                                           action:@selector(didTapReader:)]];
     [self.view addSubview:reader];
     self.reader = reader;
+    self.glossLayout.delegate = self;
 
     UILabel *status = [[UILabel alloc] initWithFrame:CGRectZero];
     status.translatesAutoresizingMaskIntoConstraints = NO;
@@ -324,7 +337,8 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.navigationItem.leftBarButtonItem = self.contentsButton;
     self.appearanceButton = [[UIBarButtonItem alloc] initWithTitle:@"Aa" style:UIBarButtonItemStylePlain
                                                             target:self action:@selector(showAppearance)];
-    self.appearanceButton.accessibilityLabel = @"主题与字号";
+    self.appearanceButton.accessibilityLabel = @"阅读设置，主题、字号与词频门槛";
+    self.appearanceButton.accessibilityIdentifier = @"wd.reader.settings";
     NSMutableArray *buttons = [NSMutableArray array];
     NSMutableArray *items = [NSMutableArray arrayWithObject:self.appearanceButton];
     NSArray *names = @[@"译", @"频", @"词"];
@@ -385,31 +399,145 @@ static NSString *WDDefinition(NSDictionary *entry) {
     [self presentViewController:list animated:YES completion:nil];
 }
 
+- (void)addSetting:(NSString *)title key:(NSString *)key choices:(NSArray<NSString *> *)choices
+          selected:(NSInteger)selected action:(SEL)action to:(UIStackView *)stack {
+    UILabel *label = [[UILabel alloc] init];
+    label.text = title;
+    label.font = [UIFont systemFontOfSize:16];
+    [label.widthAnchor constraintEqualToConstant:78].active = YES;
+    UISegmentedControl *segments = [[UISegmentedControl alloc] initWithItems:choices];
+    segments.accessibilityLabel = title;
+    segments.accessibilityIdentifier = key;
+    segments.selectedSegmentIndex = selected;
+    [segments addTarget:self action:action forControlEvents:UIControlEventValueChanged];
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[label, segments]];
+    [stack addArrangedSubview:row];
+}
+
 - (void)showAppearance {
     if (self.presentedViewController) return;
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:
-        [NSString stringWithFormat:@"阅读设置 · %ld pt", (long)self.pointSize]
-        message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-    NSArray *choices = @[@"纸色", @"纯白", @"夜间", @"缩小字号", @"放大字号"];
-    __weak WDReaderViewController *weakSelf = self;
-    for (NSInteger i = 0; i < (NSInteger)choices.count; i++) {
-        NSString *title = i == self.theme ? [@"✓ " stringByAppendingString:choices[i]] : choices[i];
-        UIAlertAction *action = [UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
-            handler:^(UIAlertAction *selected) {
-                WDReaderViewController *reader = weakSelf;
-                if (!reader) return;
-                if (i < 3) reader.theme = i;
-                else reader.pointSize = MIN(32, MAX(15, reader.pointSize + (i == 3 ? -1 : 1)));
-                [[NSUserDefaults standardUserDefaults] setInteger:reader.theme forKey:@"wd.reader.theme"];
-                [[NSUserDefaults standardUserDefaults] setInteger:reader.pointSize forKey:@"wd.reader.size"];
-                [reader applyAppearance];
-            }];
-        action.enabled = !(i == 3 && self.pointSize <= 15) && !(i == 4 && self.pointSize >= 32);
-        [sheet addAction:action];
+    UIViewController *panel = [[UIViewController alloc] init];
+    panel.modalPresentationStyle = UIModalPresentationPopover;
+    panel.popoverPresentationController.barButtonItem = self.appearanceButton;
+    panel.popoverPresentationController.delegate = self;
+    panel.view.backgroundColor = [UIColor whiteColor];
+    UIStackView *stack = [[UIStackView alloc] initWithFrame:CGRectZero];
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.distribution = UIStackViewDistributionFillEqually;
+    stack.spacing = 12;
+    [panel.view addSubview:stack];
+    [self addSetting:@"阅读主题" key:@"wd.reader.theme" choices:@[@"纸色", @"纯白", @"夜间"]
+            selected:self.theme action:@selector(changeTheme:) to:stack];
+    [self addSetting:@"正文字号" key:@"wd.reader.size"
+             choices:@[@"缩小", [NSString stringWithFormat:@"%ld pt", (long)self.pointSize], @"放大"]
+            selected:1 action:@selector(changeBodySize:) to:stack];
+    [self addSetting:@"词频门槛" key:@"wd.reader.userLevel" choices:@[@"全部显示", @"2k+", @"5k+", @"9k+", @"15k+"]
+            selected:(NSInteger)[WDWordLevels() indexOfObject:@(self.userLevel)] action:@selector(changeLevel:) to:stack];
+    [self addSetting:@"译文字号" key:@"wd.reader.glossSize" choices:@[@"小", @"中", @"大"]
+            selected:self.glossSize action:@selector(changeGlossSize:) to:stack];
+    panel.preferredContentSize = CGSizeMake(500, 20 + 56 * stack.arrangedSubviews.count);
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.topAnchor constraintEqualToAnchor:panel.view.topAnchor constant:16],
+        [stack.leadingAnchor constraintEqualToAnchor:panel.view.leadingAnchor constant:16],
+        [stack.trailingAnchor constraintEqualToAnchor:panel.view.trailingAnchor constant:-16],
+        [stack.bottomAnchor constraintEqualToAnchor:panel.view.bottomAnchor constant:-16]
+    ]];
+    [self presentViewController:panel animated:YES completion:nil];
+}
+
+- (void)changeTheme:(UISegmentedControl *)sender {
+    self.theme = sender.selectedSegmentIndex;
+    [[NSUserDefaults standardUserDefaults] setInteger:self.theme forKey:@"wd.reader.theme"];
+    [self applyAppearance];
+}
+
+- (void)changeBodySize:(UISegmentedControl *)sender {
+    NSInteger next = MIN(32, MAX(15, self.pointSize + sender.selectedSegmentIndex - 1));
+    sender.selectedSegmentIndex = 1;
+    if (next == self.pointSize) return;
+    self.pointSize = next;
+    [sender setTitle:[NSString stringWithFormat:@"%ld pt", (long)next] forSegmentAtIndex:1];
+    [[NSUserDefaults standardUserDefaults] setInteger:next forKey:@"wd.reader.size"];
+    [self applyAppearance];
+}
+
+- (void)changeLevel:(UISegmentedControl *)sender {
+    NSUInteger index = (NSUInteger)sender.selectedSegmentIndex;
+    if (index >= WDWordLevels().count) return;
+    self.userLevel = WDWordLevels()[index].integerValue;
+    [[NSUserDefaults standardUserDefaults] setInteger:self.userLevel forKey:@"wd.reader.userLevel"];
+    // Summaries cache raw ranks, not visibility. Never reload the chapter for a filter.
+    self.preparedRange = NSMakeRange(0, 0);
+    [self decorateViewport:YES matchingKey:nil];
+}
+
+// Let TextKit consult the same metrics as the gloss renderer as lines are laid
+// out, without writing a paragraph attribute to every word on each size change.
+- (CGFloat)layoutManager:(NSLayoutManager *)manager lineSpacingAfterGlyphAtIndex:(NSUInteger)index
+        withProposedLineFragmentRect:(CGRect)rect {
+    return self.clearance;
+}
+
+- (CGFloat)layoutManager:(NSLayoutManager *)manager paragraphSpacingAfterGlyphAtIndex:(NSUInteger)index
+        withProposedLineFragmentRect:(CGRect)rect {
+    return self.clearance + 6;
+}
+
+- (void)updateGlossMetrics {
+    CGFloat base = MAX(11, ceil(self.pointSize * 0.55));
+    self.glossLayout.glossFont = [UIFont systemFontOfSize:base + 2 * (self.glossSize - 1)];
+    self.clearance = ceil(self.glossLayout.glossFont.lineHeight) + 4;
+    CGFloat footer = self.nextButton.enabled ? 60 : 0;
+    self.reader.textContainerInset = UIEdgeInsetsMake(20, 22, self.clearance + 16 + footer, 22);
+}
+
+- (CGRect)lineAtAnchor:(NSUInteger)anchor {
+    if (anchor >= self.body.length) return CGRectZero;
+    NSRange chars = [self.chapterLayout.text rangeOfComposedCharacterSequenceAtIndex:anchor];
+    NSRange glyphs = [self.glossLayout glyphRangeForCharacterRange:chars actualCharacterRange:NULL];
+    if (!glyphs.length || glyphs.location == NSNotFound) return CGRectZero;
+    return [self.glossLayout lineFragmentRectForGlyphAtIndex:glyphs.location effectiveRange:NULL];
+}
+
+- (void)placeGlossAnchorAtY:(CGFloat)y {
+    // Shrinking at chapter end can put the old first line beyond the new
+    // scroll limit. Keep just the missing space until the reader scrolls up.
+    y = MAX(0, y);
+    CGFloat bottom = self.reader.contentSize.height - CGRectGetHeight(self.reader.bounds);
+    CGFloat pad = y > 0 ? MAX(0, y - bottom) : 0;
+    self.reader.contentInset = UIEdgeInsetsMake(0, 0, pad, 0);
+    [self.reader setContentOffset:CGPointMake(0, y) animated:NO];
+}
+
+- (void)changeGlossSize:(UISegmentedControl *)sender {
+    NSInteger size = sender.selectedSegmentIndex;
+    if (size < 0 || size > 2 || size == self.glossSize) return;
+    NSUInteger anchor = self.pendingRestore || !self.body.length ? NSNotFound :
+        [self.chapterLayout firstVisibleUTF16IndexInTextView:self.reader];
+    CGRect oldLine = [self lineAtAnchor:anchor];
+    CGFloat within = self.reader.contentOffset.y - self.reader.textContainerInset.top - CGRectGetMinY(oldLine);
+    self.glossSize = size;
+    [[NSUserDefaults standardUserDefaults] setInteger:size forKey:@"wd.reader.glossSize"];
+    self.preparing = YES;
+    [self updateGlossMetrics];
+    // Spacing invalidates cached line geometry. Request layout only at the
+    // anchor; leave text, ratings and off-screen dictionary lookups alone.
+    if (self.body.length)
+        [self.glossLayout invalidateLayoutForCharacterRange:NSMakeRange(0, self.body.length) actualCharacterRange:NULL];
+    self.preparedRange = NSMakeRange(0, 0);
+    if (!CGRectIsEmpty(oldLine)) {
+        CGRect line = [self lineAtAnchor:anchor];
+        [self.reader layoutIfNeeded];
+        CGFloat top = CGRectGetMinY(line) + self.reader.textContainerInset.top;
+        [self placeGlossAnchorAtY:top + MIN(within, CGRectGetHeight(line) - 1)];
+        if ([self.chapterLayout firstVisibleUTF16IndexInTextView:self.reader] != anchor)
+            [self placeGlossAnchorAtY:top + 1];
     }
-    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.barButtonItem = self.appearanceButton;
-    [self presentViewController:sheet animated:YES completion:nil];
+    self.preparing = NO;
+    [self layoutChapterEnd];
+    [self decorateViewport:YES matchingKey:nil];
+    [self.view setNeedsLayout];
 }
 
 - (void)applyAppearance {
@@ -428,19 +556,13 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.chapterProgress.textColor = ink;
     self.previousButton.tintColor = self.nextButton.tintColor = self.chapterEndButton.tintColor = self.lookupCard.tintColor;
     self.chapterEndButton.backgroundColor = [self.lookupCard.tintColor colorWithAlphaComponent:0.10];
-    self.glossLayout.glossFont = [UIFont systemFontOfSize:MAX(11, ceil(self.pointSize * 0.55))];
+    self.reader.contentInset = UIEdgeInsetsZero;
+    [self updateGlossMetrics];
     self.glossLayout.glossColor = night ? [UIColor colorWithRed:0.59 green:0.82 blue:0.78 alpha:1] :
         [UIColor colorWithRed:0.15 green:0.41 blue:0.36 alpha:1];
-    CGFloat clearance = ceil(self.glossLayout.glossFont.lineHeight) + 4;
-    CGFloat footer = self.nextButton.enabled ? 60 : 0;
-    self.reader.textContainerInset = UIEdgeInsetsMake(20, 22, clearance + 16 + footer, 22);
-    NSMutableParagraphStyle *style = [[NSMutableParagraphStyle alloc] init];
-    style.lineSpacing = clearance;
-    style.paragraphSpacing = clearance + 6;
     UIFont *font = [UIFont fontWithName:@"Georgia" size:self.pointSize] ?: [UIFont systemFontOfSize:self.pointSize];
     if (self.body.length) {
-        [self.body addAttributes:@{NSFontAttributeName:font, NSForegroundColorAttributeName:ink,
-                                  NSParagraphStyleAttributeName:style} range:NSMakeRange(0, self.body.length)];
+        [self.body addAttributes:@{NSFontAttributeName:font, NSForegroundColorAttributeName:ink} range:NSMakeRange(0, self.body.length)];
     }
     self.preparedRange = NSMakeRange(0, 0);
     [self.view setNeedsLayout];
@@ -550,6 +672,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.status.hidden = YES;
     self.chapterLayout = nil;
     [self.body replaceCharactersInRange:NSMakeRange(0, self.body.length) withString:@""];
+    self.reader.contentInset = UIEdgeInsetsZero;
     self.reader.contentOffset = CGPointZero;
 
     if (index >= self.chapters.count) {
@@ -641,6 +764,9 @@ static NSString *WDDefinition(NSDictionary *entry) {
 
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
     if (scrollView == self.reader) {
+        if (!self.preparing && scrollView.contentInset.bottom > 0 && scrollView.contentOffset.y <=
+                MAX(0, scrollView.contentSize.height - CGRectGetHeight(scrollView.bounds)))
+            scrollView.contentInset = UIEdgeInsetsZero;
         [self layoutChapterEnd];
         [self queueDecoration];
     }
@@ -663,18 +789,20 @@ static NSString *WDDefinition(NSDictionary *entry) {
     NSDictionary *item = [self summary:key];
     NSString *rating = item[@"rating"];
     NSString *gloss = item[@"gloss"];
-    BOOL hidden = [rating isEqualToString:@"w"] || [rating isEqualToString:@"i"];
+    NSInteger rank = [item[@"freq_rank"] integerValue];
+    BOOL rated = rating.integerValue >= 1 && rating.integerValue <= 5;
+    BOOL hidden = [rating isEqualToString:@"w"] || [rating isEqualToString:@"i"] ||
+                  (!rated && rank > 0 && rank <= self.userLevel);
     if (!hidden && gloss.length) [self.body addAttribute:WDGlossAttributeName value:gloss range:range];
     else [self.body removeAttribute:WDGlossAttributeName range:range];
 
     UIColor *color = nil;
     CGFloat opacity = self.theme == 2 ? 0.35 : 0.23;
-    if (rating.length && self.layers[2].selected && !hidden) {
+    if (rated && self.layers[2].selected && !hidden) {
         CGFloat hue = (rating.integerValue - 1) * 0.10;
         color = [UIColor colorWithHue:hue saturation:0.85 brightness:0.86 alpha:opacity];
-    } else if (!hidden && self.layers[1].selected && [item[@"freq_rank"] integerValue] > 0) {
+    } else if (!hidden && self.layers[1].selected && rank > 0) {
         // Lower frequency (larger rank) gets more contrast. NULL stays unmarked.
-        NSInteger rank = [item[@"freq_rank"] integerValue];
         CGFloat intensity = rank <= 1000 ? 0.40 : rank <= 5000 ? 0.70 : 1.0;
         color = [UIColor colorWithRed:0.21 green:0.62 blue:0.91 alpha:opacity * intensity];
     }

@@ -26,7 +26,7 @@ textarea { display: block; width: 100%; margin: 12px 0; }
 #chapter { max-width: 63%; }
 article { font: 21px/2 Georgia, "Times New Roman", serif; color: #262f2b; word-wrap: break-word; }
 article span { cursor: pointer; border-radius: 3px; padding: 2px 0; }
-article em { font: normal .65em sans-serif; color: #57746b; margin-left: 2px; }
+article em.wd-gloss { font: normal .65em sans-serif; color: #57746b; margin-left: 2px; }
 .freq { background: #f7e7af; }
 .r1 { background: #a4c9de; } .r2 { background: #b8d8e9; } .r3 { background: #c9e4f3; }
 .r4 { background: #cee7d8; } .r5 { background: #e0eee3; }

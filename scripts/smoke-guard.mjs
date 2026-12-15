@@ -42,6 +42,7 @@ const SQLITE_ALLOWLIST = new Set([
 ]);
 
 const IOS10_BLACKLIST = [
+  'NSISO8601DateFormatter',
   'safeAreaLayoutGuide',
   'safeAreaInsets',
   'UIImpactFeedbackGenerator',
@@ -114,6 +115,7 @@ const nativeRoot = 'ios9-native';
 const nativeSources = [
   'AppDelegate.h', 'AppDelegate.m', 'WDBenchLogger.h', 'WDBenchLogger.m',
   'WDBookshelfViewController.h', 'WDBookshelfViewController.m',
+  'WDGlossLayoutManager.h', 'WDGlossLayoutManager.m',
   'WDReaderViewController.h', 'WDReaderViewController.m', 'WDStorage.h', 'WDStorage.m',
   'WDTextLayout.h', 'WDTextLayout.m', 'main.m'
 ];
@@ -211,7 +213,7 @@ function verifyNativeMetadata() {
     'Native Makefile must install WordDrizzle.app under /Applications');
   expect(value('WordDrizzle_RESOURCE_DIRS') === 'Resources', 'Native Makefile must bundle Resources');
   expect(value('WordDrizzle_LIBRARIES') === 'sqlite3', 'Native Makefile must link only system libsqlite3');
-  expect(value('WordDrizzle_FRAMEWORKS').split(/\s+/).sort().join(' ') === 'Foundation UIKit',
+  expect(value('WordDrizzle_FRAMEWORKS').split(/\s+/).sort().join(' ') === 'CoreGraphics Foundation UIKit',
     'Native Makefile must link only the expected system frameworks');
   const units = value('WordDrizzle_FILES').split(/\s+/).sort();
   const required = nativeSources.filter(name => name.endsWith('.m')).map(name => 'Sources/' + name).sort();

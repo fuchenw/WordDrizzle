@@ -24,19 +24,27 @@
     self.catalogQueue = [[NSOperationQueue alloc] init];
     self.catalogQueue.maxConcurrentOperationCount = 1;
     self.tableView.accessibilityIdentifier = @"wd.shelf";
+    self.tableView.accessibilityLabel = @"书架";
     self.tableView.rowHeight = 84;
     self.tableView.backgroundColor = [UIColor colorWithRed:0.97 green:0.96 blue:0.92 alpha:1];
 
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"生词本"
         style:UIBarButtonItemStylePlain target:self action:@selector(showVocabulary)];
+    self.navigationItem.leftBarButtonItem.accessibilityIdentifier = @"wd.shelf.vocab";
+    self.navigationItem.leftBarButtonItem.accessibilityLabel = @"打开生词本";
     UIBarButtonItem *sync = [[UIBarButtonItem alloc] initWithTitle:@"导入同步"
         style:UIBarButtonItemStylePlain target:self action:@selector(showImport)];
+    sync.accessibilityIdentifier = @"wd.shelf.sync";
+    sync.accessibilityLabel = @"导入或导出学习记录";
     self.refreshButton = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
         target:self action:@selector(refreshShelf)];
+    self.refreshButton.accessibilityIdentifier = @"wd.shelf.refresh";
     self.refreshButton.accessibilityLabel = @"刷新书架";
     self.navigationItem.rightBarButtonItems = @[self.refreshButton, sync];
 
     self.refreshControl = [[UIRefreshControl alloc] init];
+    self.refreshControl.accessibilityIdentifier = @"wd.shelf.pullRefresh";
+    self.refreshControl.accessibilityLabel = @"下拉刷新书架";
     [self.refreshControl addTarget:self action:@selector(refreshShelf) forControlEvents:UIControlEventValueChanged];
 }
 
@@ -113,6 +121,8 @@
     cell.detailTextLabel.text = [NSString stringWithFormat:@"%@%@ · 共 %@ 章 · %@",
         book[@"bookURL"] ? @"" : @"内置示例 · ", progress, book[@"chapterCount"],
         author.length ? author : @"作者不详"];
+    cell.accessibilityIdentifier = [NSString stringWithFormat:@"wd.shelf.book.%ld", (long)indexPath.row];
+    cell.accessibilityLabel = [NSString stringWithFormat:@"打开《%@》，%@", cell.textLabel.text, cell.detailTextLabel.text];
     return cell;
 }
 

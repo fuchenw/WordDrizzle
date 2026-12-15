@@ -118,6 +118,15 @@ static NSString *WDDefinition(NSDictionary *entry) {
 @property (nonatomic, strong) UIButton *previousButton;
 @property (nonatomic, strong) UIButton *nextButton;
 @property (nonatomic, strong) UILabel *chapterProgress;
+@property (nonatomic, strong) UILabel *chapterTitle;
+@property (nonatomic, strong) UIProgressView *chapterMeter;
+@property (nonatomic) NSInteger chapterPercent;
+@property (nonatomic) BOOL tapPaging;
+@property (nonatomic) BOOL immersive;
+@property (nonatomic) BOOL rotating;
+// Preserve the original character, not a progressively earlier line start after every reflow.
+@property (nonatomic, strong, nullable) NSNumber *restoredAnchor;
+@property (nonatomic) CGFloat restoredY;
 @property (nonatomic, strong) UIButton *chapterEndButton;
 @property (nonatomic, strong) UIView *lookupCard;
 @property (nonatomic, strong) UILabel *lookupWord;
@@ -188,7 +197,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.automaticallyAdjustsScrollViewInsets = NO;
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     [defaults registerDefaults:@{@"wd.reader.theme": @0, @"wd.reader.size": @19,
-        @"wd.reader.userLevel": @0, @"wd.reader.glossSize": @1,
+        @"wd.reader.tapPaging": @NO, @"wd.reader.userLevel": @0, @"wd.reader.glossSize": @1,
         @"wd.reader.frequencyPalette": @0, @"wd.reader.vocabPalette": @0,
         @"wd.reader.gloss": @YES, @"wd.reader.freq": @YES, @"wd.reader.vocab": @YES}];
     self.theme = MIN(2, MAX(0, [defaults integerForKey:@"wd.reader.theme"]));
@@ -224,6 +233,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
                                                                           action:@selector(didTapReader:)]];
     [self.view addSubview:reader];
     self.reader = reader;
+    [self applyTapPaging:[defaults boolForKey:@"wd.reader.tapPaging"]];
     self.glossLayout.delegate = self;
 
     UILabel *status = [[UILabel alloc] initWithFrame:CGRectZero];
@@ -286,22 +296,41 @@ static NSString *WDDefinition(NSDictionary *entry) {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
+- (NSUInteger)visibleAnchor {
+    if (self.restoredAnchor && fabs(self.reader.contentOffset.y - self.restoredY) < 0.5)
+        return self.restoredAnchor.unsignedIntegerValue;
+    return [self.chapterLayout firstVisibleUTF16IndexInTextView:self.reader];
+}
+
+- (void)rememberAnchor {
+    if (!self.pendingRestore && self.body.length && !CGRectIsEmpty(self.reader.bounds)) {
+        NSUInteger anchor = [self visibleAnchor];
+        if (anchor != NSNotFound) self.pendingRestore = @(anchor);
+    }
+}
+
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    if (CGRectIsEmpty(self.reader.bounds) || self.preparing) return;
+    if (CGRectIsEmpty(self.reader.bounds) || self.preparing || self.rotating) return;
     if (self.pendingRestore) {
+        self.preparing = YES;
         NSUInteger anchor = self.pendingRestore.unsignedIntegerValue;
-        self.pendingRestore = nil;
+        self.restoredAnchor = nil;
         if (anchor < self.body.length) {
+            [self.reader layoutIfNeeded];
             [self.chapterLayout revealUTF16Index:anchor inTextView:self.reader];
-            // The helper scrolls to a container-relative line. For this reader
-            // the viewport also has a top inset; avoid leaving the previous line visible.
-            if (anchor && [self.chapterLayout firstVisibleUTF16IndexInTextView:self.reader] < anchor) {
-                CGFloat limit = MAX(0, self.reader.contentSize.height - CGRectGetHeight(self.reader.bounds));
-                CGFloat top = self.reader.contentOffset.y + self.reader.textContainerInset.top;
-                [self.reader setContentOffset:CGPointMake(0, MIN(top, limit)) animated:NO];
+            CGRect line = [self lineAtAnchor:anchor];
+            if (!CGRectIsEmpty(line)) {
+                CGFloat y = CGRectGetMinY(line);
+                // Retain the top margin on the first line. Near the chapter end,
+                // use the same temporary bottom padding as a gloss-size change.
+                [self placeGlossAnchorAtY:y > 0 ? y + self.reader.textContainerInset.top : 0];
+                self.restoredAnchor = @(anchor);
+                self.restoredY = self.reader.contentOffset.y;
             }
         }
+        self.pendingRestore = nil;
+        self.preparing = NO;
     }
     [self layoutChapterEnd];
     [self queueDecoration];
@@ -309,11 +338,35 @@ static NSString *WDDefinition(NSDictionary *entry) {
 
 - (void)viewWillTransitionToSize:(CGSize)size
        withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
-    if (self.chapterLayout && !self.pendingRestore) {
-        NSUInteger anchor = [self.chapterLayout firstVisibleUTF16IndexInTextView:self.reader];
-        if (anchor != NSNotFound) self.pendingRestore = @(anchor);
-    }
+    [self rememberAnchor];
+    self.rotating = YES;
     [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    // Intermediate bounds can still reflect the outgoing orientation.
+    __weak WDReaderViewController *weakSelf = self;
+    if (![coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+        WDReaderViewController *reader = weakSelf;
+        reader.rotating = NO;
+        [reader.viewIfLoaded setNeedsLayout];
+    }]) {
+        self.rotating = NO;
+        [self.viewIfLoaded setNeedsLayout];
+    }
+}
+
+- (BOOL)prefersStatusBarHidden {
+    return self.immersive;
+}
+
+- (void)showImmersiveReader:(BOOL)hidden {
+    if (self.immersive == hidden) return;
+    [self rememberAnchor];
+    self.preparing = YES;
+    self.immersive = hidden;
+    [self.navigationController setNavigationBarHidden:hidden animated:NO];
+    [self setNeedsStatusBarAppearanceUpdate];
+    [self.navigationController setNeedsStatusBarAppearanceUpdate];
+    self.preparing = NO;
+    [self.view setNeedsLayout];
 }
 
 - (UIButton *)chapterButton:(NSString *)title identifier:(NSString *)identifier action:(SEL)action {
@@ -331,9 +384,20 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.chapterProgress = [[UILabel alloc] initWithFrame:CGRectZero];
     self.chapterProgress.accessibilityIdentifier = @"wd.chapter.progress";
     self.chapterProgress.textAlignment = NSTextAlignmentCenter;
-    self.chapterProgress.font = [UIFont systemFontOfSize:15];
+    self.chapterProgress.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightRegular];
     self.chapterProgress.adjustsFontSizeToFitWidth = YES;
-    UIStackView *bar = [[UIStackView alloc] initWithArrangedSubviews:@[self.previousButton, self.chapterProgress, self.nextButton]];
+    self.chapterTitle = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.chapterTitle.accessibilityIdentifier = @"wd.chapter.title";
+    self.chapterTitle.font = [UIFont systemFontOfSize:14];
+    self.chapterTitle.textAlignment = NSTextAlignmentCenter;
+    self.chapterTitle.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.chapterMeter = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+    self.chapterMeter.accessibilityIdentifier = @"wd.chapter.meter";
+    self.chapterMeter.accessibilityLabel = @"本章阅读进度";
+    UIStackView *info = [[UIStackView alloc] initWithArrangedSubviews:@[self.chapterTitle, self.chapterProgress, self.chapterMeter]];
+    info.axis = UILayoutConstraintAxisVertical;
+    info.spacing = 3;
+    UIStackView *bar = [[UIStackView alloc] initWithArrangedSubviews:@[self.previousButton, info, self.nextButton]];
     bar.translatesAutoresizingMaskIntoConstraints = NO;
     bar.distribution = UIStackViewDistributionFillEqually;
     [self.view addSubview:bar];
@@ -345,7 +409,22 @@ static NSString *WDDefinition(NSDictionary *entry) {
     return bar;
 }
 
+- (void)updateChapterProgress {
+    if (self.currentChapter >= self.chapters.count) return;
+    CGFloat span = self.reader.contentSize.height - CGRectGetHeight(self.reader.bounds);
+    CGFloat offset = MAX(0, self.reader.contentOffset.y);
+    CGFloat fraction = !self.body.length ? 0 : (offset + 1 >= span ? 1 : offset / span);
+    NSInteger percent = (NSInteger)floor(100 * fraction);
+    if (percent == self.chapterPercent) return;
+    self.chapterPercent = percent;
+    self.chapterMeter.progress = (float)fraction;
+    self.chapterProgress.text = [NSString stringWithFormat:@"第 %lu/%lu 章 · %ld%%",
+        (unsigned long)self.currentChapter + 1, (unsigned long)self.chapters.count, (long)percent];
+    self.chapterProgress.accessibilityLabel = self.chapterProgress.text;
+}
+
 - (void)layoutChapterEnd {
+    [self updateChapterProgress];
     CGFloat height = self.reader.contentSize.height;
     CGRect bounds = self.reader.bounds;
     BOOL show = self.nextButton.enabled && self.body.length && height > 0 &&
@@ -373,7 +452,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.navigationItem.leftBarButtonItem = self.contentsButton;
     self.appearanceButton = [[UIBarButtonItem alloc] initWithTitle:@"Aa" style:UIBarButtonItemStylePlain
                                                             target:self action:@selector(showAppearance)];
-    self.appearanceButton.accessibilityLabel = @"阅读设置，主题、字号、词频门槛与配色";
+    self.appearanceButton.accessibilityLabel = @"阅读设置，阅读方式、主题、字号、词频门槛与配色";
     self.appearanceButton.accessibilityIdentifier = @"wd.reader.settings";
     NSMutableArray *buttons = [NSMutableArray array];
     NSMutableArray *items = [NSMutableArray arrayWithObject:self.appearanceButton];
@@ -463,6 +542,8 @@ static NSString *WDDefinition(NSDictionary *entry) {
     stack.distribution = UIStackViewDistributionFillEqually;
     stack.spacing = 12;
     [panel.view addSubview:stack];
+    [self addSetting:@"阅读方式" key:@"wd.reader.tapPaging" choices:@[@"连续滚动", @"点击翻页"]
+            selected:self.tapPaging ? 1 : 0 action:@selector(changeReadingMode:) to:stack];
     [self addSetting:@"阅读主题" key:@"wd.reader.theme" choices:@[@"纸色", @"纯白", @"夜间"]
             selected:self.theme action:@selector(changeTheme:) to:stack];
     [self addSetting:@"正文字号" key:@"wd.reader.size"
@@ -484,6 +565,22 @@ static NSString *WDDefinition(NSDictionary *entry) {
         [stack.bottomAnchor constraintEqualToAnchor:panel.view.bottomAnchor constant:-16]
     ]];
     [self presentViewController:panel animated:YES completion:nil];
+}
+
+- (void)applyTapPaging:(BOOL)enabled {
+    self.tapPaging = enabled;
+    // Keep UITextView scrolling enabled for taps, TextKit and explicit offsets.
+    self.reader.panGestureRecognizer.enabled = !enabled;
+    self.reader.scrollsToTop = !enabled;
+    self.reader.accessibilityHint = enabled ? @"点词查义，轻点左右空白翻页，轻点中间空白切换全屏。" :
+        @"上下滑动阅读，点词查义，轻点空白切换全屏。";
+}
+
+- (void)changeReadingMode:(UISegmentedControl *)sender {
+    [self.reader setContentOffset:self.reader.contentOffset animated:NO];
+    [self applyTapPaging:sender.selectedSegmentIndex == 1];
+    [[NSUserDefaults standardUserDefaults] setBool:self.tapPaging forKey:@"wd.reader.tapPaging"];
+    [self persistVisiblePosition];
 }
 
 - (void)refreshPalettes {
@@ -574,8 +671,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
 - (void)changeGlossSize:(UISegmentedControl *)sender {
     NSInteger size = sender.selectedSegmentIndex;
     if (size < 0 || size > 2 || size == self.glossSize) return;
-    NSUInteger anchor = self.pendingRestore || !self.body.length ? NSNotFound :
-        [self.chapterLayout firstVisibleUTF16IndexInTextView:self.reader];
+    NSUInteger anchor = self.pendingRestore || !self.body.length ? NSNotFound : [self visibleAnchor];
     CGRect oldLine = [self lineAtAnchor:anchor];
     CGFloat within = self.reader.contentOffset.y - self.reader.textContainerInset.top - CGRectGetMinY(oldLine);
     self.glossSize = size;
@@ -592,7 +688,8 @@ static NSString *WDDefinition(NSDictionary *entry) {
         [self.reader layoutIfNeeded];
         CGFloat top = CGRectGetMinY(line) + self.reader.textContainerInset.top;
         [self placeGlossAnchorAtY:top + MIN(within, CGRectGetHeight(line) - 1)];
-        if ([self.chapterLayout firstVisibleUTF16IndexInTextView:self.reader] != anchor)
+        if (self.restoredAnchor) self.restoredY = self.reader.contentOffset.y;
+        else if ([self.chapterLayout firstVisibleUTF16IndexInTextView:self.reader] != anchor)
             [self placeGlossAnchorAtY:top + 1];
     }
     self.preparing = NO;
@@ -603,10 +700,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
 
 - (void)applyAppearance {
     [self refreshPalettes];
-    if (self.chapterLayout && !self.pendingRestore) {
-        NSUInteger anchor = [self.chapterLayout firstVisibleUTF16IndexInTextView:self.reader];
-        if (anchor != NSNotFound) self.pendingRestore = @(anchor);
-    }
+    [self rememberAnchor];
     BOOL night = self.theme == 2;
     UIColor *ink = night ? [UIColor colorWithWhite:0.90 alpha:1] : [UIColor colorWithWhite:0.15 alpha:1];
     self.view.backgroundColor = night ? [UIColor colorWithWhite:0.10 alpha:1] :
@@ -616,7 +710,9 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.lookupCard.tintColor = night ? [UIColor colorWithRed:0.39 green:0.81 blue:0.90 alpha:1] :
         [UIColor colorWithRed:0.03 green:0.35 blue:0.33 alpha:1];
     [self refreshLookupColors];
-    self.chapterProgress.textColor = ink;
+    self.chapterProgress.textColor = self.chapterTitle.textColor = ink;
+    self.chapterMeter.progressTintColor = self.lookupCard.tintColor;
+    self.chapterMeter.trackTintColor = [ink colorWithAlphaComponent:0.14];
     self.previousButton.tintColor = self.nextButton.tintColor = self.chapterEndButton.tintColor = self.lookupCard.tintColor;
     self.chapterEndButton.backgroundColor = [self.lookupCard.tintColor colorWithAlphaComponent:0.10];
     self.reader.contentInset = UIEdgeInsetsZero;
@@ -713,7 +809,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.lookupRatings = ratings;
     self.lookupDefinition = definition;
     self.lookupRating = rating;
-    [card.bottomAnchor constraintEqualToAnchor:self.bottomLayoutGuide.topAnchor].active = YES;
+    [card.bottomAnchor constraintEqualToAnchor:self.reader.bottomAnchor].active = YES;
     NSLayoutConstraint *height = [card.heightAnchor constraintEqualToAnchor:self.reader.heightAnchor multiplier:0.42];
     height.priority = UILayoutPriorityDefaultHigh;
     height.active = YES;
@@ -756,9 +852,12 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.contentsButton.enabled = self.chapters.count > 0;
     self.previousButton.enabled = index > 0 && index < self.chapters.count;
     self.nextButton.enabled = index + 1 < self.chapters.count;
-    self.chapterProgress.text = index < self.chapters.count ?
-        [NSString stringWithFormat:@"第 %lu/%lu 章", (unsigned long)(index + 1), (unsigned long)self.chapters.count] : @"";
-    self.chapterProgress.accessibilityLabel = self.chapterProgress.text;
+    self.restoredAnchor = nil;
+    self.chapterTitle.text = index < self.chapters.count ? self.chapters[index][@"title"] : @"";
+    self.chapterTitle.accessibilityLabel = self.chapterTitle.text;
+    self.chapterPercent = -1;
+    self.chapterProgress.text = self.chapterProgress.accessibilityLabel = @"";
+    self.chapterMeter.progress = 0;
     self.chapterEndButton.hidden = YES;
     self.preparedRange = NSMakeRange(0, 0);
     self.status.hidden = YES;
@@ -766,6 +865,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
     [self.body replaceCharactersInRange:NSMakeRange(0, self.body.length) withString:@""];
     self.reader.contentInset = UIEdgeInsetsZero;
     self.reader.contentOffset = CGPointZero;
+    [self updateChapterProgress];
 
     if (index >= self.chapters.count) {
         self.title = @"WordDrizzle";
@@ -817,8 +917,8 @@ static NSString *WDDefinition(NSDictionary *entry) {
 }
 
 - (void)persistVisiblePosition {
-    if (self.pendingRestore || !self.chapterLayout) return;
-    NSUInteger offset = [self.chapterLayout firstVisibleUTF16IndexInTextView:self.reader];
+    if (self.pendingRestore || self.rotating || self.preparing || !self.chapterLayout) return;
+    NSUInteger offset = [self visibleAnchor];
     if (offset != NSNotFound) [self persistPosition:offset];
 }
 
@@ -830,7 +930,8 @@ static NSString *WDDefinition(NSDictionary *entry) {
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     // Returning to the shelf may interrupt scrolling before its final callback.
-    if (self.isMovingFromParentViewController) [self persistVisiblePosition];
+    [self persistVisiblePosition];
+    [self showImmersiveReader:NO];
 }
 
 - (void)scrollViewDidEndDragging:(UIScrollView *)scrollView willDecelerate:(BOOL)decelerate {
@@ -856,6 +957,8 @@ static NSString *WDDefinition(NSDictionary *entry) {
 
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
     if (scrollView == self.reader) {
+        if (!self.preparing && !self.pendingRestore && fabs(scrollView.contentOffset.y - self.restoredY) >= 0.5)
+            self.restoredAnchor = nil;
         if (!self.preparing && scrollView.contentInset.bottom > 0 && scrollView.contentOffset.y <=
                 MAX(0, scrollView.contentSize.height - CGRectGetHeight(scrollView.bounds)))
             scrollView.contentInset = UIEdgeInsetsZero;
@@ -1057,14 +1160,37 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.lookupSentence = NSMakeRange(0, 0);
 }
 
+- (void)turnPageForward:(BOOL)forward {
+    CGFloat y = [self.chapterLayout pageOffsetInTextView:self.reader forward:forward];
+    if (fabs(y - self.reader.contentOffset.y) < 0.5) return;
+    self.restoredAnchor = nil;
+    [self.reader setContentOffset:CGPointMake(0, y) animated:NO];
+    [self layoutChapterEnd];
+    [self decorateViewport:NO matchingKey:nil];
+    [self persistVisiblePosition];
+}
+
 - (void)didTapReader:(UITapGestureRecognizer *)gesture {
-    if (gesture.state != UIGestureRecognizerStateEnded || !self.chapterLayout) return;
+    if (gesture.state != UIGestureRecognizerStateEnded || self.rotating || self.preparing || self.pendingRestore) return;
+    if (!self.body.length) {
+        [self showImmersiveReader:NO];
+        return;
+    }
     NSTimeInterval started = [WDBenchLogger now];
     CGPoint point = [gesture locationInView:self.reader];
     NSRange range = [self.chapterLayout wordRangeAtPoint:point inTextView:self.reader];
     NSString *key = [self.chapterLayout wordKeyForRange:range];
     if (!key) {
-        [self hideLookup];
+        // A real word always wins, even inside the 15% edge zones.
+        BOOL hadLookup = !self.lookupCard.hidden;
+        if (hadLookup) [self hideLookup];
+        CGRect bounds = self.reader.bounds;
+        CGFloat x = point.x - CGRectGetMinX(bounds);
+        CGFloat width = CGRectGetWidth(bounds);
+        if (self.tapPaging && width > 0 && (x <= width * 0.15 || x >= width * 0.85))
+            [self turnPageForward:x >= width * 0.85];
+        else if (!hadLookup)
+            [self showImmersiveReader:!self.immersive];
         return;
     }
 

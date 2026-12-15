@@ -5,6 +5,7 @@ on:
     branches: [ios9-native, ipad-ios9]
     paths:
       - 'ios9-native/**'
+      - 'scripts/prepare-native-db.mjs'
       - 'scripts/audit-ios9-deb.mjs'
       - 'scripts/smoke-guard.mjs'
       - '.github/workflows/ios9-native.yml'
@@ -12,13 +13,14 @@ on:
     branches: [ios9-native, ipad-ios9]
     paths:
       - 'ios9-native/**'
+      - 'scripts/prepare-native-db.mjs'
       - 'scripts/audit-ios9-deb.mjs'
       - 'scripts/smoke-guard.mjs'
       - '.github/workflows/ios9-native.yml'
   workflow_dispatch:
     inputs:
       build_package:
-        description: 'Opt in to an audited .deb build with the licensed SDK environment'
+        description: 'Owner only: build an audited .deb on protected ios9-native with the licensed SDK'
         type: boolean
         default: false
 
@@ -49,18 +51,31 @@ jobs:
             /ios9-native/Resources/sample_content.sqlite
             /scripts/smoke-guard.mjs
             /scripts/audit-ios9-deb.mjs
+            /scripts/prepare-native-db.mjs
 
       - name: Setup Node.js 24 without dependency installation
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24'
 
-      - name: Check privacy, legacy API use and bundled sample schema
+      - name: Check DB tool syntax, N1–N4 sources, permissions, plist and bundled sample
         run: |
+          node --check scripts/prepare-native-db.mjs
           node scripts/smoke-guard.mjs
           mkdir -p "$RUNNER_TEMP/worddrizzle-source-audit"
           node scripts/audit-ios9-deb.mjs --source-only --report "$RUNNER_TEMP/worddrizzle-source-audit/build-audit.md"
           cat "$RUNNER_TEMP/worddrizzle-source-audit/build-audit.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Recheck Debian control with Windows line endings
+        run: |
+          # Exercise the same audit on the same sparse inputs, not the package worktree.
+          fixture=$(mktemp -d "$RUNNER_TEMP/worddrizzle-crlf.XXXXXX")
+          cp -R --parents ios9-native/{Sources,Makefile,control,Resources/Info.plist,Resources/sample_content.sqlite} \
+            scripts/audit-ios9-deb.mjs "$fixture/"
+          sed -i 's/\r$//;s/$/\r/' "$fixture/ios9-native/control"
+          node "$fixture/scripts/audit-ios9-deb.mjs" --source-only --report "$fixture/crlf-audit.md"
+          cmp "$RUNNER_TEMP/worddrizzle-source-audit/build-audit.md" "$fixture/crlf-audit.md"
+          echo 'Debian control: CRLF source audit matches the original checkout.' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload source-only report (no binary)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -79,10 +94,9 @@ jobs:
       github.repository == 'fuchenw/WordDrizzle' &&
       github.actor == github.repository_owner &&
       github.triggering_actor == github.repository_owner &&
-      (github.ref == 'refs/heads/ipad-ios9' ||
-       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) &&
+      github.ref == 'refs/heads/ios9-native' &&
       github.ref_protected
-    # Configure this private environment with owner approval and only these protected branches.
+    # Configure owner approval and restrict this environment to the protected ios9-native branch.
     environment: ios9-licensed-sdk
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -273,7 +287,7 @@ jobs:
           test -d "$private/sdks/iPhoneOS$SDK_VERSION.sdk"
           printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<plist version="1.0"><dict/></plist>' \
             > "$private/entitlements.plist"
-          version=$(sed -n 's/^Version: //p' ios9-native/control)
+          version=$(sed -n 's/\r$//;s/^Version: //p' ios9-native/control)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 
           make -C ios9-native -j2 package \

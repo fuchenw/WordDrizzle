@@ -202,6 +202,16 @@ function verifyNativeMetadata() {
     'Native bundle and Debian versions must match');
   expect(plist.get('UIDeviceFamily')?.replace(/\s/g, '') === '<array><integer>2</integer></array>',
     'Native app must target the iPad device family');
+  for (const key of ['LSRequiresIPhoneOS', 'UIRequiresFullScreen']) {
+    expect(/^<true\s*\/>$/.test(plist.get(key)), 'Native Info.plist must enable ' + key);
+  }
+  for (const key of plist.keys()) {
+    expect(!/^NS.*UsageDescription$/.test(key) && key !== 'UIBackgroundModes' && key !== 'NSAppTransportSecurity',
+      'Unexpected permission or network setting in offline Info.plist: ' + key);
+  }
+  for (const key of ['UIFileSharingEnabled', 'LSSupportsOpeningDocumentsInPlace']) {
+    expect(!plist.has(key) || /^<false\s*\/>$/.test(plist.get(key)), 'Unexpected document sharing: ' + key);
+  }
   const makefile = readText(nativeRoot + '/Makefile').replace(/\\\r?\n/g, ' ');
   function value(key) {
     const fields = [...makefile.matchAll(new RegExp('^' + key + '[ \\t]*(?::|\\?)?=[ \\t]*([^#\\r\\n]*)', 'gm'))];
@@ -213,6 +223,7 @@ function verifyNativeMetadata() {
   expect(value('APPLICATION_NAME') === 'WordDrizzle' && value('WordDrizzle_INSTALL_PATH') === '/Applications',
     'Native Makefile must install WordDrizzle.app under /Applications');
   expect(value('WordDrizzle_RESOURCE_DIRS') === 'Resources', 'Native Makefile must bundle Resources');
+  expect(value('WordDrizzle_CFLAGS') === '-fobjc-arc', 'Native Makefile must enable ARC');
   expect(value('WordDrizzle_LIBRARIES') === 'sqlite3', 'Native Makefile must link only system libsqlite3');
   expect(value('WordDrizzle_FRAMEWORKS').split(/\s+/).sort().join(' ') === 'CoreGraphics Foundation UIKit',
     'Native Makefile must link only the expected system frameworks');

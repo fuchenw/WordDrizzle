@@ -9,10 +9,13 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly, copy) NSString *bookID;
 @property(nonatomic, readonly) BOOL canSaveState;
 
-// Detached v1 rows for the whole library, not just the current book. Each call
+// Detached v1 or v2 rows for the whole library, not just the current book. Each call
 // opens and closes its own state connection. Missing records never mean delete.
 // Keep this exact snapshot for the compare-and-apply step, after saving its backup.
 + (nullable NSDictionary *)stateSnapshotWithError:(NSError * _Nullable * _Nullable)error;
+// Full sync projection: also includes lookup_count and all five v2 arrays,
+// even when empty. The original selector still returns just the v1 fields.
++ (nullable NSDictionary *)stateSnapshotV2WithError:(NSError * _Nullable * _Nullable)error;
 + (BOOL)applyState:(NSDictionary *)merged
        ifUnchanged:(NSDictionary *)baseline
              error:(NSError * _Nullable * _Nullable)error;

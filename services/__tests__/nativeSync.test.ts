@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { deflateSync } from 'node:zlib';
 import JSZip from 'jszip';
 import { formatWordbookYaml, parseWordbookFile } from '../wordbook';
 import {
@@ -183,6 +184,121 @@ test('existing learning state survives both successful content replacement and f
       book_id: bookA, chapter_index: 2, para_index: 4, char_offset: 17, updated_at: early
     });
   });
+});
+
+// Generate tiny unencrypted MDX streams independently of the decoder. The
+// final four bytes of an RFC 1950 stream are the big-endian Adler-32 checksum.
+function syntheticMdx(version: '1.2' | '2.0', encoding: 'utf8' | 'utf16le', options: {
+  encrypted?: string; codec?: number; badOffset?: boolean; overSize?: boolean; badCount?: boolean;
+} = {}) {
+  const v2 = version === '2.0', unit = encoding === 'utf8' ? 1 : 2;
+  const number = (n: number, width = v2 ? 8 : 4) => {
+    const bytes = Buffer.alloc(width);
+    if (width === 8) bytes.writeBigUInt64BE(BigInt(n));
+    else bytes.writeUIntBE(n, 0, width);
+    return bytes;
+  };
+  const checksum = (b: Buffer) => deflateSync(b).subarray(-4);
+  const block = (bytes: Buffer, codec: number) => Buffer.concat([
+    number(codec, 4).reverse(), checksum(bytes), codec === 0 ? bytes : deflateSync(bytes)
+  ]);
+  const header = Buffer.from('<Dictionary GeneratedByEngineVersion="' + version + '" Encrypted="' +
+    (options.encrypted ?? 'No') + '" Encoding="' + (unit === 1 ? 'UTF-8' : 'UTF-16') + '"/>\r\n\0', 'utf16le');
+  const entries = [
+    ['CAFE\u0301', '<style>.hidden{}</style><div>n. 咖啡馆；咖啡厅</div>'],
+    ['café', '咖啡'], ['Café', '咖啡'], ['Dogs', '<script>no()</script><p>n. &#x72D7;；犬</p>'],
+    ['river', 'n. 河，江；河流\n(中高 664/876)']
+  ];
+  const definitions = entries.map(([, detail]) => Buffer.from(detail + '\0', encoding));
+  let offset = 0;
+  const pairs = entries.map(([word], i) => {
+    const key = Buffer.from(word, encoding);
+    const item = Buffer.concat([number(options.badOffset && i === 2 ? 0 : offset), key, Buffer.alloc(unit)]);
+    offset += definitions[i].length;
+    return { item, boundary: Buffer.concat([number(key.length / unit, v2 ? 2 : 1), key, Buffer.alloc(v2 ? unit : 0)]) };
+  });
+  const keyInfo: Buffer[] = [];
+  const keyBlocks = [pairs.slice(0, 2), pairs.slice(2)].map((part, i) => {
+    const bytes = Buffer.concat(part.map(x => x.item));
+    const data = block(bytes, options.codec ?? (i ? 0 : 2));
+    keyInfo.push(number(part.length), part[0].boundary, part[part.length - 1].boundary,
+      number(data.length), number(bytes.length));
+    return data;
+  });
+  const index = Buffer.concat(keyInfo);
+  const info = v2 ? block(index, 2) : index;
+  const preamble = Buffer.concat([number(keyBlocks.length), number(entries.length),
+    ...(v2 ? [number(index.length)] : []), number(info.length), number(Buffer.concat(keyBlocks).length)]);
+  const all = Buffer.concat(definitions);
+  const split = all.indexOf(Buffer.from('咖', encoding)) + 1; // split mid-character
+  const sizes: Buffer[] = [];
+  const records = [all.subarray(0, split), all.subarray(split)].map((bytes, i) => {
+    const data = block(bytes, i ? 2 : 0);
+    sizes.push(number(data.length), number(options.overSize ? 2 ** 31 : bytes.length));
+    return data;
+  });
+  return Buffer.concat([
+    number(header.length, 4), header, checksum(header).reverse(), preamble, ...(v2 ? [checksum(preamble)] : []),
+    info, ...keyBlocks, number(records.length), number(options.badCount ? 1 : entries.length),
+    number(Buffer.concat(sizes).length), number(Buffer.concat(records).length), ...sizes, ...records
+  ]);
+}
+
+function mdxCli(path: ReturnType<typeof sandbox>, bytes: Buffer, ...flags: string[]) {
+  writeFileSync(path('Pocket.mdx'), bytes);
+  return JSON.parse(execFileSync(process.execPath, [cli, '--mdx', 'Pocket.mdx', ...flags], {
+    cwd: path('.'), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe']
+  }));
+}
+
+test('MDX 1.2 and 2.0 decode mixed blocks, byte offsets and UTF-16 keys into indexed WDDI v1', t => {
+  const path = sandbox(t);
+  writeFileSync(path('rank.json'), JSON.stringify([{ headword: 'DOGS', lemma: 'Dog', freq_rank: 819 }]));
+  for (const version of ['1.2', '2.0'] as const) {
+    for (const encoding of ['utf8', 'utf16le'] as const) {
+      const flags = version === '2.0' ? ['--frequency', 'rank.json', '--dictionary', 'custom.sqlite'] : [];
+      assert.equal(mdxCli(path, syntheticMdx(version, encoding), ...flags).entries, 3);
+      withDb(path(flags.length ? 'custom.sqlite' : 'dictionaries/Pocket.sqlite'), db => {
+        assert.equal(db.prepare('PRAGMA application_id').get()?.application_id, 0x57444449);
+        assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 1);
+        assert.equal(db.prepare('PRAGMA integrity_check').get()?.integrity_check, 'ok');
+        const lookup = db.prepare('SELECT * FROM dictionary WHERE headword = ?');
+        assert.deepEqual({ ...lookup.get('café') }, {
+          headword: 'café', lemma: 'café', freq_rank: null, brief_zh: '咖啡馆',
+          detail_text: '<style>.hidden{}</style><div>n. 咖啡馆；咖啡厅</div>\n咖啡'
+        });
+        assert.deepEqual({ ...lookup.get('dogs') }, {
+          headword: 'dogs', lemma: flags.length ? 'dog' : 'dogs', freq_rank: flags.length ? 819 : null,
+          brief_zh: '狗', detail_text: '<script>no()</script><p>n. &#x72D7;；犬</p>'
+        });
+        assert.equal(lookup.get('river')?.freq_rank, 876);
+        assert.equal(db.prepare('PRAGMA index_list(dictionary)').all().length, 3);
+      }, true);
+    }
+  }
+});
+
+test('MDX integrity, bounds, encryption and role checks preserve previous outputs after failures', t => {
+  const path = sandbox(t);
+  const good = syntheticMdx('2.0', 'utf8');
+  mdxCli(path, good);
+  run(path, ['--sample']);
+  const files = ['dictionaries/Pocket.sqlite', 'content.sqlite', 'user_state.sqlite'];
+  const before = files.map(name => readFileSync(path(name)));
+  for (const target of files.slice(1)) assert.throws(() => mdxCli(path, good, '--dictionary', target));
+  assert.throws(() => mdxCli(path, good, '--idx', 'x.idx'));
+  assert.throws(() => mdxCli(path, good.subarray(0, -1)), /record section/);
+  const corrupt = Buffer.from(good);
+  corrupt[8] ^= 1;
+  assert.throws(() => mdxCli(path, corrupt), /header checksum/);
+  const damaged = Buffer.from(good);
+  damaged[damaged.length - 1] ^= 1;
+  assert.throws(() => mdxCli(path, damaged));
+  for (const [input, reason] of [
+    [{ encrypted: '2' }, /encryption/], [{ codec: 1 }, /compression/], [{ badOffset: true }, /offset order/],
+    [{ overSize: true }, /block sizes/], [{ badCount: true }, /record counts/]
+  ] as const) assert.throws(() => mdxCli(path, syntheticMdx('1.2', 'utf16le', input)), reason);
+  assert.deepEqual(files.map(name => readFileSync(path(name))), before);
 });
 
 function starDict(path: ReturnType<typeof sandbox>, entries: [string, string][]) {

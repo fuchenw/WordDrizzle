@@ -51,7 +51,18 @@ NS_ASSUME_NONNULL_BEGIN
 // Results use the schema v1 column names; empty means no result or a read error.
 - (NSArray<NSDictionary<NSString *, id> *> *)chapters;
 - (NSArray<NSDictionary<NSString *, id> *> *)paragraphsForChapterID:(NSInteger)chapterID;
-// Shared definitions provide plain detail_text; book-local results keep detail_json.
+// Local device preferences only. Verified external sources, legacy root first.
+// Rows expose dictionaryID and title, never a URL. Empty catalog = book only;
+// otherwise missing/stale selections default to the first verified dictionary.
++ (NSArray<NSDictionary<NSString *, id> *> *)dictionaryCatalog;
++ (nullable NSString *)briefDictionaryIDForCatalog:(NSArray *)catalog;
++ (NSArray<NSString *> *)detailDictionaryIDsForCatalog:(NSArray *)catalog;
++ (void)setBriefDictionaryID:(NSString *)dictionaryID;
++ (void)setDetailDictionaryIDs:(NSArray<NSString *> *)dictionaryIDs;
+
+// Returns matches in detail preference order, with dictionaryID/dictionaryTitle.
+// Shared detail_text can contain untrusted HTML; book-local results keep detail_json.
+// A miss across all selected sources falls back to the book dictionary.
 - (NSArray<NSDictionary<NSString *, id> *> *)definitionsForWord:(NSString *)word;
 // For visible-word decoration only; does not read the detailed definition column.
 - (nullable NSDictionary<NSString *, id> *)summaryForWord:(NSString *)word;

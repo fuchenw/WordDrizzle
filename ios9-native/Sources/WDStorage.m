@@ -354,6 +354,78 @@ static BOOL WDDictionaryShape(sqlite3 *db, BOOL shared)
         @"brief_zh:TEXT:1:0", shared ? @"detail_text:TEXT:1:0" : @"detail_json:TEXT:1:0"]);
 }
 
+// Device-local choices are opaque keys, not paths or synced user-state fields.
+// A directory entry can never alias the legacy root, even with the same name.
+static NSString *const WDBriefChoice = @"WD.dictionary.brief";
+static NSString *const WDDetailChoices = @"WD.dictionary.details";
+static const NSUInteger WDMaxDictionaries = 16;
+
+static sqlite3 *WDOpenDictionary(NSURL *file)
+{
+    // Recheck both the library and dictionaries/ before reopening a cached URL.
+    NSURL *folder = file.URLByDeletingLastPathComponent;
+    if (WDKind(folder.URLByDeletingLastPathComponent) != WDDirectory || WDKind(folder) != WDDirectory) return NULL;
+    sqlite3 *db = WDOpenExisting(file, WDDictionaryID, NO);
+    if (!db) return NULL;
+    // WDDI permits 8 MiB definitions. Leave room for the other columns while
+    // bounding a malformed text field even before Objective-C materializes it.
+    sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 9 * 1024 * 1024);
+    if (!WDDictionaryShape(db, YES)) {
+        sqlite3_close(db);
+        return NULL;
+    }
+    return db;
+}
+
+// Inspect direct children only. Never construct a path from defaults or from
+// an untrusted dictionary's own metadata. Keep the validated URLs private.
+static NSArray *WDDictionaryFiles(void)
+{
+    NSURL *library = WDLibrary();
+    if (!library) return @[];
+    NSMutableArray *files = [NSMutableArray array];
+    NSURL *legacy = [library URLByAppendingPathComponent:@"dictionary.sqlite" isDirectory:NO];
+    sqlite3 *db = WDOpenDictionary(legacy);
+    if (db) {
+        [files addObject:@{@"dictionaryID": @"legacy", @"title": @"dictionary（根目录）", @"url": legacy}];
+        sqlite3_close(db);
+    }
+    NSURL *folder = [library URLByAppendingPathComponent:@"dictionaries" isDirectory:YES];
+    if (WDKind(folder) != WDDirectory) return [files copy];
+    NSDirectoryEnumerator *entries = [[NSFileManager defaultManager] enumeratorAtURL:folder
+        includingPropertiesForKeys:@[] options:NSDirectoryEnumerationSkipsSubdirectoryDescendants |
+            NSDirectoryEnumerationSkipsHiddenFiles errorHandler:nil];
+    NSMutableArray *names = [NSMutableArray array];
+    NSUInteger scanned = 0;
+    for (NSURL *entry in entries) {
+        if (++scanned > 256) break;
+        NSString *name = entry.lastPathComponent;
+        if ([name hasPrefix:@"."] || ![name.pathExtension.lowercaseString isEqualToString:@"sqlite"] ||
+            [name rangeOfCharacterFromSet:[NSCharacterSet controlCharacterSet]].location != NSNotFound ||
+            [name rangeOfString:@"/"].location != NSNotFound || [name rangeOfString:@"\\"].location != NSNotFound) continue;
+        [names addObject:name];
+    }
+    [names sortUsingSelector:@selector(compare:)];
+    NSUInteger attempted = 0;
+    for (NSString *name in names) {
+        if (files.count >= WDMaxDictionaries || ++attempted > 64) break;
+        NSURL *url = [folder URLByAppendingPathComponent:name isDirectory:NO];
+        db = WDOpenDictionary(url);
+        if (!db) continue;
+        sqlite3_close(db);
+        NSString *key = [@"file:" stringByAppendingString:name.precomposedStringWithCanonicalMapping];
+        [files addObject:@{@"dictionaryID": key, @"title": name.stringByDeletingPathExtension, @"url": url}];
+    }
+    return [files copy];
+}
+
+static NSDictionary *WDDictionaryForID(NSArray *files, id key)
+{
+    if (![key isKindOfClass:[NSString class]]) return nil;
+    for (NSDictionary *file in files) if ([file[@"dictionaryID"] isEqualToString:key]) return file;
+    return nil;
+}
+
 static sqlite3 *WDOpenBook(NSURL *books, NSURL *bookURL)
 {
     NSURL *url;
@@ -488,34 +560,50 @@ static NSArray<NSString *> *WDHeadwords(NSString *key)
     return words.array;
 }
 
-static NSDictionary *WDLookup(sqlite3 *db, BOOL shared, BOOL includeDetail, NSArray<NSString *> *words)
+// Reuse the primary-key statement on the scroll path. Never project detail
+// there; on a tap display at most 64K Unicode scalars per external dictionary.
+static NSDictionary *WDLookup(sqlite3 *db, BOOL shared, sqlite3_stmt **briefCache, NSArray<NSString *> *words)
 {
-    const char *query = !includeDetail ?
+    if (!db) return nil;
+    const char *query = briefCache ?
         "SELECT headword,lemma,freq_rank,brief_zh FROM dictionary WHERE headword=?1" : shared ?
-        "SELECT headword,lemma,freq_rank,brief_zh,detail_text FROM dictionary WHERE headword=?1" :
+        "SELECT headword,lemma,freq_rank,brief_zh,substr(detail_text,1,65537) FROM dictionary WHERE headword=?1"
+        " AND typeof(detail_text)='text' AND instr(CAST(detail_text AS BLOB),X'00')=0" :
         "SELECT headword,lemma,freq_rank,brief_zh,detail_json FROM dictionary WHERE headword=?1";
-    sqlite3_stmt *statement = NULL;
+    sqlite3_stmt *statement = briefCache ? *briefCache : NULL;
     NSDictionary *result = nil;
-    if (db && sqlite3_prepare_v2(db, query, -1, &statement, NULL) == SQLITE_OK) {
+    if (statement || sqlite3_prepare_v2(db, query, -1, &statement, NULL) == SQLITE_OK) {
         for (NSString *word in words) {
             if (sqlite3_reset(statement) != SQLITE_OK || !WDBindText(statement, 1, word)) break;
             if (sqlite3_step(statement) != SQLITE_ROW) continue;
+            if (shared && (sqlite3_column_type(statement, 0) != SQLITE_TEXT || sqlite3_column_type(statement, 1) != SQLITE_TEXT ||
+                           sqlite3_column_type(statement, 3) != SQLITE_TEXT ||
+                           sqlite3_column_bytes(statement, 0) > 4096 || sqlite3_column_bytes(statement, 1) > 4096 ||
+                           sqlite3_column_bytes(statement, 3) > 512)) continue;
             NSString *headword = WDText(statement, 0), *lemma = WDText(statement, 1);
             id rank = sqlite3_column_type(statement, 2) == SQLITE_NULL ? [NSNull null] : WDInteger(statement, 2);
             NSString *brief = WDText(statement, 3);
             if (![headword isEqualToString:word] || !lemma.length || !rank || !brief) continue;
-            if (!includeDetail) {
+            if (briefCache) {
                 result = @{@"headword": headword, @"lemma": lemma, @"freq_rank": rank, @"brief_zh": brief};
             } else {
                 NSString *detail = WDText(statement, 4);
                 if (!detail) continue;
+                if (shared && detail.length > 65536) {
+                    NSRange end = [detail rangeOfComposedCharacterSequenceAtIndex:65536];
+                    detail = [[detail substringToIndex:end.location] stringByAppendingString:@"\n…（长词条已截取）"];
+                }
                 result = @{@"headword": headword, @"lemma": lemma, @"freq_rank": rank,
                            @"brief_zh": brief, (shared ? @"detail_text" : @"detail_json"): detail};
             }
             break;
         }
     }
-    sqlite3_finalize(statement);
+    if (briefCache && statement) {
+        sqlite3_reset(statement); // release the read lock, including after a hit
+        sqlite3_clear_bindings(statement);
+        *briefCache = statement;
+    } else sqlite3_finalize(statement);
     return result;
 }
 
@@ -780,6 +868,9 @@ static NSString *WDFolderName(NSString *input, NSError **error)
 }
 
 @interface WDStorage ()
+// A setter on another thread may invalidate the choice, but must not close
+// a reader's handles. Rebuild the route lazily on the reader's own thread.
+@property (atomic) BOOL briefResolved;
 - (BOOL)validChapter:(NSInteger)chapterID offset:(NSUInteger)offset;
 - (nullable NSNumber *)paragraphIndexForChapter:(NSInteger)chapterID offset:(NSUInteger)offset;
 @end
@@ -787,8 +878,9 @@ static NSString *WDFolderName(NSString *input, NSError **error)
 @implementation WDStorage {
     sqlite3 *_content;
     sqlite3 *_state;
-    sqlite3 *_dictionary;
-    BOOL _triedDictionary;
+    NSArray *_dictionaryFiles;
+    sqlite3 *_briefDB;
+    sqlite3_stmt *_sharedBrief, *_bookBrief;
     NSArray<NSDictionary<NSString *, id> *> *_chapters;
 }
 
@@ -1035,6 +1127,8 @@ static NSString *WDFolderName(NSString *input, NSError **error)
         _chapters = WDReadChapters(_content);
         if (WDBookID(_bookID) && _title.length && _chapters.count) {
             _state = WDOpenState(folder, YES); // State failure must not block reading.
+            [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(briefChanged:)
+                name:WDBriefChoice object:nil];
             return self;
         }
     }
@@ -1048,7 +1142,10 @@ static NSString *WDFolderName(NSString *input, NSError **error)
 
 - (void)dealloc
 {
-    sqlite3_close(_dictionary);
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:WDBriefChoice object:nil];
+    sqlite3_finalize(_sharedBrief);
+    sqlite3_finalize(_bookBrief);
+    sqlite3_close(_briefDB);
     sqlite3_close(_state);
     sqlite3_close(_content);
 }
@@ -1147,32 +1244,91 @@ static NSString *WDFolderName(NSString *input, NSError **error)
     return status == SQLITE_DONE && endOffset == total ? [rows copy] : @[];
 }
 
-- (nullable NSDictionary<NSString *, id> *)lookupWord:(NSString *)word includeDetail:(BOOL)includeDetail
++ (NSArray<NSDictionary<NSString *, id> *> *)dictionaryCatalog
 {
-    NSString *key = WDWordKey(word);
-    if (!key.length) return nil;
-    if (!_triedDictionary) {
-        _triedDictionary = YES;
-        NSURL *url = [WDLibrary() URLByAppendingPathComponent:@"dictionary.sqlite" isDirectory:NO];
-        _dictionary = WDOpenExisting(url, WDDictionaryID, NO);
-        if (_dictionary && !WDDictionaryShape(_dictionary, YES)) {
-            sqlite3_close(_dictionary);
-            _dictionary = NULL;
-        }
+    NSMutableArray *rows = [NSMutableArray array];
+    for (NSDictionary *file in WDDictionaryFiles())
+        [rows addObject:@{@"dictionaryID": file[@"dictionaryID"], @"title": file[@"title"]}];
+    return [rows copy];
+}
+
++ (NSString *)briefDictionaryIDForCatalog:(NSArray *)catalog
+{
+    NSString *stored = [[NSUserDefaults standardUserDefaults] stringForKey:WDBriefChoice];
+    return WDDictionaryForID(catalog, stored)[@"dictionaryID"] ?: catalog.firstObject[@"dictionaryID"];
+}
+
++ (NSArray<NSString *> *)detailDictionaryIDsForCatalog:(NSArray *)catalog
+{
+    NSArray *stored = [[NSUserDefaults standardUserDefaults] arrayForKey:WDDetailChoices];
+    NSMutableOrderedSet *keys = [NSMutableOrderedSet orderedSet];
+    for (NSUInteger i = 0; i < MIN(stored.count, WDMaxDictionaries); ++i) {
+        NSDictionary *file = WDDictionaryForID(catalog, stored[i]);
+        if (file) [keys addObject:file[@"dictionaryID"]];
     }
-    NSArray *words = WDHeadwords(key);
-    return WDLookup(_dictionary, YES, includeDetail, words) ?: WDLookup(_content, NO, includeDetail, words);
+    if (!keys.count && catalog.count) [keys addObject:catalog.firstObject[@"dictionaryID"]];
+    return keys.array;
+}
+
++ (void)setBriefDictionaryID:(NSString *)dictionaryID
+{
+    [[NSUserDefaults standardUserDefaults] setObject:dictionaryID forKey:WDBriefChoice];
+    [[NSNotificationCenter defaultCenter] postNotificationName:WDBriefChoice object:nil];
+}
+
+- (void)briefChanged:(NSNotification *)notification
+{
+    self.briefResolved = NO;
+}
+
++ (void)setDetailDictionaryIDs:(NSArray<NSString *> *)dictionaryIDs
+{
+    [[NSUserDefaults standardUserDefaults] setObject:dictionaryIDs forKey:WDDetailChoices];
 }
 
 - (NSArray<NSDictionary<NSString *, id> *> *)definitionsForWord:(NSString *)word
 {
-    NSDictionary *entry = [self lookupWord:word includeDetail:YES];
-    return entry ? @[entry] : @[];
+    NSString *key = WDWordKey(word);
+    if (!key.length) return @[];
+    if (!_dictionaryFiles) _dictionaryFiles = WDDictionaryFiles();
+    NSArray *words = WDHeadwords(key);
+    NSMutableArray *results = [NSMutableArray array];
+    // Open at most one extra handle at a time, only for explicitly requested
+    // details. No multi-dictionary fan-out on the scrolling path.
+    for (NSString *dictionaryID in [WDStorage detailDictionaryIDsForCatalog:_dictionaryFiles]) {
+        NSDictionary *file = WDDictionaryForID(_dictionaryFiles, dictionaryID);
+        sqlite3 *db = WDOpenDictionary(file[@"url"]);
+        if (!db) continue;
+        NSMutableDictionary *entry = [WDLookup(db, YES, NULL, words) mutableCopy];
+        sqlite3_close(db);
+        if (!entry) continue;
+        entry[@"dictionaryID"] = dictionaryID;
+        entry[@"dictionaryTitle"] = file[@"title"];
+        [results addObject:[entry copy]];
+    }
+    if (results.count) return [results copy];
+    NSMutableDictionary *local = [WDLookup(_content, NO, NULL, words) mutableCopy];
+    if (!local) return @[];
+    local[@"dictionaryID"] = @"book";
+    local[@"dictionaryTitle"] = @"本书词典";
+    return @[[local copy]];
 }
 
 - (nullable NSDictionary<NSString *, id> *)summaryForWord:(NSString *)word
 {
-    return [self lookupWord:word includeDetail:NO];
+    NSString *key = WDWordKey(word);
+    if (!key.length) return nil;
+    if (!_dictionaryFiles) _dictionaryFiles = WDDictionaryFiles();
+    if (!self.briefResolved) {
+        self.briefResolved = YES;
+        NSString *selected = [WDStorage briefDictionaryIDForCatalog:_dictionaryFiles];
+        sqlite3_finalize(_sharedBrief);
+        _sharedBrief = NULL;
+        sqlite3_close(_briefDB);
+        _briefDB = selected ? WDOpenDictionary(WDDictionaryForID(_dictionaryFiles, selected)[@"url"]) : NULL;
+    }
+    NSArray *words = WDHeadwords(key);
+    return WDLookup(_briefDB, YES, &_sharedBrief, words) ?: WDLookup(_content, NO, &_bookBrief, words);
 }
 
 - (NSString *)ratingForWord:(NSString *)word

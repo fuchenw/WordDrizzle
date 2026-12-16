@@ -116,7 +116,7 @@ const nativeSources = [
   'AppDelegate.h', 'AppDelegate.m', 'WDBenchLogger.h', 'WDBenchLogger.m',
   'WDBookInbox.h', 'WDBookInbox.m', 'WDBookImporter.h', 'WDBookImporter.m', 'WDBookImportContent.h', 'WDBookImportContent.m',
   'WDBookMedia.h', 'WDBookMedia.m', 'WDBookshelfViewController.h', 'WDBookshelfViewController.m',
-  'WDExchange.h', 'WDExchange.m',
+  'WDDictionaryUI.h', 'WDDictionaryUI.m', 'WDExchange.h', 'WDExchange.m',
   'WDGlossLayoutManager.h', 'WDGlossLayoutManager.m',
   'WDImagePreviewViewController.h', 'WDImagePreviewViewController.m',
   'WDReaderViewController.h', 'WDReaderViewController.m', 'WDStorage.h', 'WDStorage.m',

@@ -49,8 +49,8 @@ function limitedFile(path, max) {
 
 // Independent of the Git index: this audit must also work on a sparse source export.
 const nativeModules = [
-  'AppDelegate', 'WDBenchLogger', 'WDBookshelfViewController', 'WDExchange',
-  'WDGlossLayoutManager', 'WDReaderViewController', 'WDSettingsViewController', 'WDSettingsExchange', 'WDStorage', 'WDTextLayout', 'WDVocabViewController'
+  'AppDelegate', 'WDBenchLogger', 'WDBookInbox', 'WDBookImporter', 'WDBookImportContent', 'WDBookshelfViewController', 'WDExchange',
+  'WDGlossLayoutManager', 'WDReaderViewController', 'WDSettingsViewController', 'WDSettingsExchange', 'WDStorage', 'WDTextLayout', 'WDVocabViewController', 'WDZipArchive'
 ];
 
 function verifyNativeSources() {
@@ -72,6 +72,10 @@ function verifyNativeSources() {
   const units = lists[0][2].trim().split(/\s+/).sort();
   const required = names.filter(name => name.endsWith('.m')).map(name => 'Sources/' + name).sort();
   check(units.join(' ') === required.join(' '), 'Build every native implementation exactly once');
+  const libraries = [...lines.matchAll(/^[ \t]*WordDrizzle_LIBRARIES[ \t]*=[ \t]*([^#\r\n]*)/gm)];
+  check(libraries.length === 1 && libraries[0][1].trim().split(/\s+/).sort().join(' ') === 'sqlite3 z',
+    'Only libsqlite3 and libz are permitted here');
+
 }
 
 function run(command, args, maxBuffer, input) {
@@ -219,6 +223,21 @@ function appPlist(bytes) {
     !Object.hasOwn(info, 'UIBackgroundModes') && !Object.hasOwn(info, 'NSAppTransportSecurity') &&
     !info.UIFileSharingEnabled && !info.LSSupportsOpeningDocumentsInPlace,
   'Unexpected privacy, background, network or document-sharing settings in offline Info.plist');
+  const documentTypes = [
+    ['EPUB', 'org.idpf.epub-container', ['epub']],
+    ['HTML', 'public.html', ['html', 'htm']],
+    ['Markdown', 'net.daringfireball.markdown', ['md']]
+  ];
+  const docs = info.CFBundleDocumentTypes;
+  check(Array.isArray(docs) && docs.length === documentTypes.length &&
+    documentTypes.every(([name, type, extensions]) => docs.filter(entry =>
+      entry && typeof entry === 'object' && Object.keys(entry).length === 5 &&
+      entry.CFBundleTypeName === name && entry.CFBundleTypeRole === 'Viewer' &&
+      entry.LSHandlerRank === 'Alternate' &&
+      JSON.stringify(entry.LSItemContentTypes) === JSON.stringify([type]) &&
+      JSON.stringify(entry.CFBundleTypeExtensions) === JSON.stringify(extensions)
+    ).length === 1), 'Unexpected or missing native document associations');
+
 }
 
 function appEntitlements(bytes) {
@@ -300,7 +319,7 @@ function macho(bytes) {
   const commands = bytes.readUInt32LE(16), end = 32 + bytes.readUInt32LE(20);
   check(commands > 0 && commands <= 4096 && end <= bytes.length && commands * 8 <= end - 32,
     'Invalid Mach-O load-command table');
-  let cursor = 32, min = 0, symtab, signature, entry;
+  let cursor = 32, min = 0, zlib = 0, symtab, signature, entry;
   const strings = [], code = [];
   for (let i = 0; i < commands; i++) {
     check(cursor <= end - 8, 'Truncated Mach-O command');
@@ -312,6 +331,11 @@ function macho(bytes) {
       min++;
     } else if ([0x24, 0x2f, 0x30, 0x32, 0x80000033, 0x80000034].includes(type)) {
       throw new Error('Unexpected platform/version or modern dyld load command');
+    } else if (type === 0xc) { // LC_LOAD_DYLIB
+      check(size >= 24, 'Invalid dylib command');
+      const pathOffset = data.readUInt32LE(8);
+      check(pathOffset >= 24 && pathOffset < size, 'Invalid dylib path offset');
+      if (cString(data, pathOffset, size) === '/usr/lib/libz.1.dylib') zlib++;
     } else if (type === 0x2) { // LC_SYMTAB
       check(!symtab && size === 24, 'Invalid Mach-O symbol-table command');
       symtab = [8, 12, 16, 20].map(offset => data.readUInt32LE(offset));
@@ -342,7 +366,7 @@ function macho(bytes) {
     }
     cursor += size;
   }
-  check(cursor === end && min === 1 && symtab && signature &&
+  check(cursor === end && min === 1 && zlib === 1 && symtab && signature &&
     code.some(([a, b]) => entry >= a && entry < b) && strings.some(row => row.section === '__objc_methname' && row.end > row.start),
   'Missing iOS version, entrypoint, symbols, ObjC selectors or signature');
   const [sigStart, sigSize] = signature;

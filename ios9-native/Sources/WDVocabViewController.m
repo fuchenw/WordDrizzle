@@ -1,7 +1,8 @@
 #import "WDVocabViewController.h"
 #import "WDReaderViewController.h"
+#import "WDDictionaryUI.h"
 #import "WDStorage.h"
-#import "WDExchange.h"
+#import "WDOfflineSpeech.h"
 
 static NSArray<NSString *> *WDReviewFilters(void) {
     return @[@"全部", @"1", @"2", @"3", @"4", @"5", @"w", @"i"];
@@ -11,11 +12,13 @@ static NSString *WDReviewText(id value) {
     return [value isKindOfClass:[NSString class]] ? value : @"";
 }
 
-// Shared entries store plain text. Book-local entries may instead hold a
-// string, an array or an object in detail_json. Never render either as HTML.
+// Project shared MDX entries onto inert text only. Book-local JSON remains literal.
 static NSString *WDReviewDefinition(NSDictionary *entry) {
     NSString *detail = entry[@"detail_text"];
-    if (detail.length) return detail;
+    if (detail.length) {
+        detail = WDStyledDefinition(detail, YES, [UIColor blackColor], [UIColor blackColor]).string;
+        if (detail.length) return detail;
+    }
     NSString *brief = entry[@"brief_zh"];
     NSString *json = entry[@"detail_json"];
     if (json.length) {
@@ -36,6 +39,7 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
 @property (nonatomic, strong) UILabel *book;
 @property (nonatomic, strong) UILabel *meaning;
 @property (nonatomic, strong) UILabel *sentence;
+@property (nonatomic, strong) WDOfflineSpeech *speech;
 @property (nonatomic, strong) UIButton *grade;
 @property (nonatomic, strong) UIStackView *answer;
 @property (nonatomic, strong) UITextView *definition;
@@ -61,6 +65,8 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     _sentence = [[UILabel alloc] init];
     _sentence.font = [UIFont fontWithName:@"Georgia" size:18] ?: [UIFont systemFontOfSize:18];
     _sentence.numberOfLines = 0;
+    _speech = [WDOfflineSpeech controlsForWord:@"" sentence:@""];
+    _speech.tintColor = _word.textColor;
     _grade = [UIButton buttonWithType:UIButtonTypeSystem];
     _grade.titleLabel.font = [UIFont boldSystemFontOfSize:16];
     _grade.tintColor = _word.textColor;
@@ -74,18 +80,15 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     _definition.font = [UIFont systemFontOfSize:17];
     _definition.backgroundColor = [UIColor colorWithWhite:0.96 alpha:1];
     _definition.editable = NO;
-    _definition.accessibilityIdentifier = @"wd.vocab.definition";
     _definition.accessibilityLabel = @"完整词典释义";
     _ratings = [[UISegmentedControl alloc] initWithItems:[WDReviewFilters() subarrayWithRange:NSMakeRange(1, 7)]];
-    _ratings.accessibilityIdentifier = @"wd.vocab.rate";
     _ratings.tintColor = _word.textColor;
     _jump = [UIButton buttonWithType:UIButtonTypeSystem];
     [_jump setTitle:@"返回原文" forState:UIControlStateNormal];
-    _jump.accessibilityIdentifier = @"wd.vocab.jump";
     _answer = [[UIStackView alloc] initWithArrangedSubviews:@[_definition, _ratings, _jump]];
     _answer.axis = UILayoutConstraintAxisVertical;
     _answer.spacing = 0;
-    UIStackView *lines = [[UIStackView alloc] initWithArrangedSubviews:@[heading, _book, _meaning, _sentence, _answer]];
+    UIStackView *lines = [[UIStackView alloc] initWithArrangedSubviews:@[heading, _book, _meaning, _sentence, _speech, _answer]];
     lines.axis = UILayoutConstraintAxisVertical;
     lines.spacing = 6;
     lines.translatesAutoresizingMaskIntoConstraints = NO;
@@ -112,72 +115,18 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
 }
 @end
 
-// An imported vocabulary may refer to books no longer on the shelf.
-// Reuse table rows rather than creating one alert action per book.
-@interface WDCSVScopeController : UITableViewController
-@property (nonatomic, copy) NSArray<NSString *> *bookIDs;
-@property (nonatomic, copy) NSDictionary<NSString *, NSDictionary *> *catalog;
-@property (nonatomic, copy) void (^choose)(NSString *);
-@end
-
-@implementation WDCSVScopeController
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.title = @"导出 CSV";
-    self.tableView.accessibilityIdentifier = @"wd.vocab.csv.scope";
-    self.tableView.accessibilityLabel = @"选择生词导出范围";
-    self.tableView.rowHeight = 56;
-    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
-        target:self action:@selector(cancelExport)];
-    self.navigationItem.leftBarButtonItem.accessibilityIdentifier = @"wd.vocab.csv.cancel";
-    self.navigationItem.leftBarButtonItem.accessibilityLabel = @"取消导出";
-}
-- (void)cancelExport {
-    self.choose = nil;
-    [self dismissViewControllerAnimated:YES completion:nil];
-}
-- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    return @"含原句，不受搜索和评级筛选影响。";
-}
-- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    return @"疑似公式的文本会加前导单引号，不改学习记录。";
-}
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return 1 + self.bookIDs.count;
-}
-- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)path {
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"scope"];
-    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"scope"];
-    NSString *key = path.row ? self.bookIDs[path.row - 1] : nil;
-    cell.textLabel.text = key ? (self.catalog[key][@"title"] ?: @"原书不在书架") : @"导出全部生词";
-    cell.detailTextLabel.text = key ?: @"包括未关联书籍的词条";
-    cell.detailTextLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
-    cell.accessibilityIdentifier = key ? [NSString stringWithFormat:@"wd.vocab.csv.book.%ld", (long)path.row] : @"wd.vocab.csv.all";
-    cell.accessibilityLabel = key ? [NSString stringWithFormat:@"导出第 %ld 本书的生词，%@", (long)path.row, cell.textLabel.text]
-                                  : @"导出全部生词，包括未关联书籍的词条";
-    return cell;
-}
-- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)path {
-    if (!self.choose) return;
-    void (^action)(NSString *) = self.choose;
-    self.choose = nil;
-    NSString *key = path.row ? self.bookIDs[path.row - 1] : nil;
-    action(key);
-}
-@end
-
 @interface WDVocabViewController () <UISearchBarDelegate>
 @property (nonatomic, strong) UISearchBar *search;
 @property (nonatomic, strong) UISwitch *quiz;
 @property (nonatomic, strong) UISwitch *showBrief;
 @property (nonatomic, strong) UILabel *hint;
-@property (nonatomic, copy) NSArray<NSString *> *exportBookIDs;
 @property (nonatomic, copy) NSString *expandedKey;
 @property (nonatomic, copy) NSString *definition;
 @property (nonatomic, strong) NSOperationQueue *searchQueue;
 @property (nonatomic) NSUInteger revision;
 @property (nonatomic, strong) NSOperationQueue *queue;
 @property (nonatomic, strong) UISegmentedControl *filter;
+@property (nonatomic, strong) UISegmentedControl *sortOrder;
 @property (nonatomic, copy) NSArray<NSDictionary *> *allRows;
 @property (nonatomic, copy) NSArray<NSDictionary *> *visibleRows;
 @property (nonatomic, copy) NSDictionary<NSString *, NSDictionary *> *catalog;
@@ -191,13 +140,17 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"生词本";
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"导出 CSV"
-        style:UIBarButtonItemStylePlain target:self action:@selector(chooseCSVScope)];
-    self.navigationItem.rightBarButtonItem.accessibilityIdentifier = @"wd.vocab.csv";
-    self.navigationItem.rightBarButtonItem.accessibilityLabel = @"导出生词本 CSV";
     self.tableView.accessibilityIdentifier = @"wd.vocab";
     self.tableView.accessibilityLabel = @"生词本";
-    self.tableView.estimatedRowHeight = 124;
+    self.sortOrder = [[UISegmentedControl alloc] initWithItems:@[@"按词序", @"顽固词（查词最多）"]];
+    self.sortOrder.apportionsSegmentWidthsByContent = YES;
+    self.sortOrder.selectedSegmentIndex = 0;
+    self.sortOrder.accessibilityLabel = @"生词排序";
+    self.sortOrder.accessibilityIdentifier = @"wd.vocab.sort";
+    [self.sortOrder addTarget:self action:@selector(applyFilter) forControlEvents:UIControlEventValueChanged];
+    [self.sortOrder sizeToFit];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithCustomView:self.sortOrder];
+    self.tableView.estimatedRowHeight = 174;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     [self.tableView registerClass:[WDReviewCell class] forCellReuseIdentifier:@"review"];
     self.filter = [[UISegmentedControl alloc] initWithItems:WDReviewFilters()];
@@ -266,6 +219,11 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     [self loadRowsUpdatingWord:nil rating:nil];
 }
 
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [WDOfflineSpeech stop];
+}
+
 - (void)showNotice:(NSString *)message {
     if (self.presentedViewController || self.navigationController.topViewController != self) return;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"生词本" message:message
@@ -278,7 +236,6 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     if (self.busy) return;
     self.busy = YES;
     self.filter.enabled = NO;
-    self.navigationItem.rightBarButtonItem.enabled = NO;
     self.navigationItem.prompt = key ? @"正在保存评级…" : @"正在读取生词本…";
     NSArray *current = self.allRows;
     __weak WDVocabViewController *weakSelf = self;
@@ -288,13 +245,8 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
         BOOL saved = !key || [WDStorage updateRating:rating forWord:key error:NULL];
         NSArray *rows = current;
         NSMutableDictionary *catalog = [NSMutableDictionary dictionary];
-        NSMutableSet *ids = [NSMutableSet set];
         if (!key) {
-            rows = [WDStorage stateSnapshotWithError:NULL][@"vocab"];
-            for (NSDictionary *row in rows) {
-                NSString *bookID = WDReviewText(row[@"book_id"]);
-                if (bookID.length) [ids addObject:bookID];
-            }
+            rows = [WDStorage vocabularyWithError:NULL];
             for (NSDictionary *book in [WDStorage bookCatalogWithError:NULL]) catalog[book[@"bookID"]] = book;
         } else if (saved) {
             // A single grade change does not need another full SQLite snapshot.
@@ -309,22 +261,12 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
             rows = [next copy];
         }
         NSDictionary *books = [catalog copy];
-        NSArray *bookIDs = [ids.allObjects sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
-            NSString *left = books[a][@"title"] ?: a;
-            NSString *right = books[b][@"title"] ?: b;
-            NSComparisonResult order = [left localizedStandardCompare:right];
-            return order == NSOrderedSame ? [a compare:b] : order;
-        }];
         NSCountedSet *counts = [[NSCountedSet alloc] init];
         for (NSDictionary *row in rows) [counts addObject:row[@"rating"]];
         [[NSOperationQueue mainQueue] addOperationWithBlock:^{
             WDVocabViewController *review = weakSelf;
             if (!review) return;
-            if (!key) {
-                review.catalog = books;
-                review.exportBookIDs = bookIDs;
-            }
-            review.navigationItem.rightBarButtonItem.enabled = rows.count > 0;
+            if (!key) review.catalog = books;
             review.navigationItem.prompt = nil;
             review.busy = NO;
             review.filter.enabled = YES;
@@ -338,46 +280,6 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
             }
             [review applyFilter];
             if (!saved) [review showNotice:@"评级未保存，请检查学习库后重试。"];
-        }];
-    }];
-}
-
-- (void)chooseCSVScope {
-    if (self.busy || self.presentedViewController || !self.allRows.count) return;
-    [self.search resignFirstResponder];
-    WDCSVScopeController *scopes = [[WDCSVScopeController alloc] initWithStyle:UITableViewStylePlain];
-    scopes.bookIDs = self.exportBookIDs;
-    scopes.catalog = self.catalog;
-    UINavigationController *picker = [[UINavigationController alloc] initWithRootViewController:scopes];
-    picker.preferredContentSize = CGSizeMake(390, MIN(470, 202 + 56 * scopes.bookIDs.count));
-    __weak WDVocabViewController *weakSelf = self;
-    scopes.choose = ^(NSString *bookID) {
-        WDVocabViewController *review = weakSelf;
-        // Compact-width presentations can re-enter viewWillAppear while
-        // dismissing. Reserve the worker before the automatic vocabulary reload.
-        review.busy = YES;
-        review.navigationItem.rightBarButtonItem.enabled = NO;
-        [review dismissViewControllerAnimated:YES completion:^{ [review exportCSVForBook:bookID]; }];
-    };
-    picker.modalPresentationStyle = UIModalPresentationPopover;
-    picker.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItem;
-    [self presentViewController:picker animated:YES completion:nil];
-}
-
-- (void)exportCSVForBook:(NSString *)bookID {
-    self.navigationItem.prompt = @"正在导出生词…";
-    __weak WDVocabViewController *weakSelf = self;
-    [self.queue addOperationWithBlock:^{
-        NSError *error = nil;
-        NSURL *file = [WDExchange exportCSVForBookID:bookID error:&error];
-        NSString *message = file ? [@"已导出到 Documents/WordDrizzle/exports/" stringByAppendingString:file.lastPathComponent]
-            : (error.localizedDescription ?: @"CSV 导出失败，请检查学习库和存储空间。");
-        [[NSOperationQueue mainQueue] addOperationWithBlock:^{
-            WDVocabViewController *review = weakSelf;
-            review.busy = NO;
-            review.navigationItem.prompt = nil;
-            review.navigationItem.rightBarButtonItem.enabled = YES;
-            [review showNotice:message];
         }];
     }];
 }
@@ -418,7 +320,8 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     NSInteger choice = self.filter.selectedSegmentIndex;
     NSString *rating = choice > 0 ? WDReviewFilters()[choice] : nil;
     NSArray *rows = self.allRows;
-    if (!query.length && !rating) {
+    BOOL byLookup = self.sortOrder.selectedSegmentIndex == 1;
+    if (!query.length && !rating && !byLookup) {
         self.visibleRows = rows;
         [self.tableView reloadData];
         return;
@@ -432,6 +335,13 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
                 [WDReviewText(row[@"context_sentence"]) rangeOfString:query options:NSCaseInsensitiveSearch].location == NSNotFound)
                 continue;
             [group addObject:row];
+        }
+        // Input rows are ordered by word key. Preserve that order for ties,
+        // including records migrated from v1 with a zero lookup count.
+        if (byLookup) {
+            [group sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+                return [b[@"lookup_count"] compare:a[@"lookup_count"]];
+            }];
         }
         [[NSOperationQueue mainQueue] addOperationWithBlock:^{
             WDVocabViewController *review = weakSelf;
@@ -482,7 +392,10 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     cell.accessibilityIdentifier = [NSString stringWithFormat:@"wd.vocab.row.%ld", (long)path.row];
     cell.word.text = key;
     cell.word.accessibilityLabel = [@"词条：" stringByAppendingString:key];
-    cell.book.text = title.length ? title : (bookID.length ? @"原书不在书架" : @"未关联书籍");
+    NSString *source = title.length ? title : (bookID.length ? @"原书不在书架" : @"未关联书籍");
+    cell.book.text = [NSString stringWithFormat:@"查词 %@ 次 · %@", row[@"lookup_count"] ?: @0, source];
+    [cell.speech identifyVocabularyRow:path.row];
+    [cell.speech setWord:key sentence:sentence];
     cell.sentence.text = sentence.length ? sentence : @"暂无原句";
     cell.meaning.hidden = !showBrief;
     cell.meaning.isAccessibilityElement = showBrief;
@@ -501,6 +414,9 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     cell.word.accessibilityHint = self.quiz.on ? (expanded ? @"点按收起答案" : @"点按揭晓答案") : @"点按返回原文";
     cell.answer.hidden = !expanded;
     cell.answer.accessibilityElementsHidden = !expanded;
+    cell.definition.accessibilityIdentifier = [NSString stringWithFormat:@"wd.vocab.definition.%ld", (long)path.row];
+    cell.ratings.accessibilityIdentifier = [NSString stringWithFormat:@"wd.vocab.rate.%ld", (long)path.row];
+    cell.jump.accessibilityIdentifier = [NSString stringWithFormat:@"wd.vocab.jump.%ld", (long)path.row];
     cell.definition.text = expanded ? self.definition : nil;
     cell.definition.accessibilityValue = expanded ? self.definition : nil;
     cell.definition.contentOffset = CGPointZero;

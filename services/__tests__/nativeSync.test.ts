@@ -6,10 +6,11 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { deflateSync } from 'node:zlib';
 import JSZip from 'jszip';
 import { formatWordbookYaml, parseWordbookFile } from '../wordbook';
 import {
-  mergeNativeSync, normalizeWordKey, parseNativeSync, restoreNativeSync,
+  convertNativeSync, mergeNativeSync, normalizeWordKey, parseNativeSync, restoreNativeSync,
   serializeNativeSync, validateNativeSync, type NativeSyncDocument
 } from '../nativeSync';
 
@@ -183,6 +184,121 @@ test('existing learning state survives both successful content replacement and f
       book_id: bookA, chapter_index: 2, para_index: 4, char_offset: 17, updated_at: early
     });
   });
+});
+
+// Generate tiny unencrypted MDX streams independently of the decoder. The
+// final four bytes of an RFC 1950 stream are the big-endian Adler-32 checksum.
+function syntheticMdx(version: '1.2' | '2.0', encoding: 'utf8' | 'utf16le', options: {
+  encrypted?: string; codec?: number; badOffset?: boolean; overSize?: boolean; badCount?: boolean;
+} = {}) {
+  const v2 = version === '2.0', unit = encoding === 'utf8' ? 1 : 2;
+  const number = (n: number, width = v2 ? 8 : 4) => {
+    const bytes = Buffer.alloc(width);
+    if (width === 8) bytes.writeBigUInt64BE(BigInt(n));
+    else bytes.writeUIntBE(n, 0, width);
+    return bytes;
+  };
+  const checksum = (b: Buffer) => deflateSync(b).subarray(-4);
+  const block = (bytes: Buffer, codec: number) => Buffer.concat([
+    number(codec, 4).reverse(), checksum(bytes), codec === 0 ? bytes : deflateSync(bytes)
+  ]);
+  const header = Buffer.from('<Dictionary GeneratedByEngineVersion="' + version + '" Encrypted="' +
+    (options.encrypted ?? 'No') + '" Encoding="' + (unit === 1 ? 'UTF-8' : 'UTF-16') + '"/>\r\n\0', 'utf16le');
+  const entries = [
+    ['CAFE\u0301', '<style>.hidden{}</style><div>n. 咖啡馆；咖啡厅</div>'],
+    ['café', '咖啡'], ['Café', '咖啡'], ['Dogs', '<script>no()</script><p>n. &#x72D7;；犬</p>'],
+    ['river', 'n. 河，江；河流\n(中高 664/876)']
+  ];
+  const definitions = entries.map(([, detail]) => Buffer.from(detail + '\0', encoding));
+  let offset = 0;
+  const pairs = entries.map(([word], i) => {
+    const key = Buffer.from(word, encoding);
+    const item = Buffer.concat([number(options.badOffset && i === 2 ? 0 : offset), key, Buffer.alloc(unit)]);
+    offset += definitions[i].length;
+    return { item, boundary: Buffer.concat([number(key.length / unit, v2 ? 2 : 1), key, Buffer.alloc(v2 ? unit : 0)]) };
+  });
+  const keyInfo: Buffer[] = [];
+  const keyBlocks = [pairs.slice(0, 2), pairs.slice(2)].map((part, i) => {
+    const bytes = Buffer.concat(part.map(x => x.item));
+    const data = block(bytes, options.codec ?? (i ? 0 : 2));
+    keyInfo.push(number(part.length), part[0].boundary, part[part.length - 1].boundary,
+      number(data.length), number(bytes.length));
+    return data;
+  });
+  const index = Buffer.concat(keyInfo);
+  const info = v2 ? block(index, 2) : index;
+  const preamble = Buffer.concat([number(keyBlocks.length), number(entries.length),
+    ...(v2 ? [number(index.length)] : []), number(info.length), number(Buffer.concat(keyBlocks).length)]);
+  const all = Buffer.concat(definitions);
+  const split = all.indexOf(Buffer.from('咖', encoding)) + 1; // split mid-character
+  const sizes: Buffer[] = [];
+  const records = [all.subarray(0, split), all.subarray(split)].map((bytes, i) => {
+    const data = block(bytes, i ? 2 : 0);
+    sizes.push(number(data.length), number(options.overSize ? 2 ** 31 : bytes.length));
+    return data;
+  });
+  return Buffer.concat([
+    number(header.length, 4), header, checksum(header).reverse(), preamble, ...(v2 ? [checksum(preamble)] : []),
+    info, ...keyBlocks, number(records.length), number(options.badCount ? 1 : entries.length),
+    number(Buffer.concat(sizes).length), number(Buffer.concat(records).length), ...sizes, ...records
+  ]);
+}
+
+function mdxCli(path: ReturnType<typeof sandbox>, bytes: Buffer, ...flags: string[]) {
+  writeFileSync(path('Pocket.mdx'), bytes);
+  return JSON.parse(execFileSync(process.execPath, [cli, '--mdx', 'Pocket.mdx', ...flags], {
+    cwd: path('.'), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe']
+  }));
+}
+
+test('MDX 1.2 and 2.0 decode mixed blocks, byte offsets and UTF-16 keys into indexed WDDI v1', t => {
+  const path = sandbox(t);
+  writeFileSync(path('rank.json'), JSON.stringify([{ headword: 'DOGS', lemma: 'Dog', freq_rank: 819 }]));
+  for (const version of ['1.2', '2.0'] as const) {
+    for (const encoding of ['utf8', 'utf16le'] as const) {
+      const flags = version === '2.0' ? ['--frequency', 'rank.json', '--dictionary', 'custom.sqlite'] : [];
+      assert.equal(mdxCli(path, syntheticMdx(version, encoding), ...flags).entries, 3);
+      withDb(path(flags.length ? 'custom.sqlite' : 'dictionaries/Pocket.sqlite'), db => {
+        assert.equal(db.prepare('PRAGMA application_id').get()?.application_id, 0x57444449);
+        assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 1);
+        assert.equal(db.prepare('PRAGMA integrity_check').get()?.integrity_check, 'ok');
+        const lookup = db.prepare('SELECT * FROM dictionary WHERE headword = ?');
+        assert.deepEqual({ ...lookup.get('café') }, {
+          headword: 'café', lemma: 'café', freq_rank: null, brief_zh: '咖啡馆',
+          detail_text: '<style>.hidden{}</style><div>n. 咖啡馆；咖啡厅</div>\n咖啡'
+        });
+        assert.deepEqual({ ...lookup.get('dogs') }, {
+          headword: 'dogs', lemma: flags.length ? 'dog' : 'dogs', freq_rank: flags.length ? 819 : null,
+          brief_zh: '狗', detail_text: '<script>no()</script><p>n. &#x72D7;；犬</p>'
+        });
+        assert.equal(lookup.get('river')?.freq_rank, 876);
+        assert.equal(db.prepare('PRAGMA index_list(dictionary)').all().length, 3);
+      }, true);
+    }
+  }
+});
+
+test('MDX integrity, bounds, encryption and role checks preserve previous outputs after failures', t => {
+  const path = sandbox(t);
+  const good = syntheticMdx('2.0', 'utf8');
+  mdxCli(path, good);
+  run(path, ['--sample']);
+  const files = ['dictionaries/Pocket.sqlite', 'content.sqlite', 'user_state.sqlite'];
+  const before = files.map(name => readFileSync(path(name)));
+  for (const target of files.slice(1)) assert.throws(() => mdxCli(path, good, '--dictionary', target));
+  assert.throws(() => mdxCli(path, good, '--idx', 'x.idx'));
+  assert.throws(() => mdxCli(path, good.subarray(0, -1)), /record section/);
+  const corrupt = Buffer.from(good);
+  corrupt[8] ^= 1;
+  assert.throws(() => mdxCli(path, corrupt), /header checksum/);
+  const damaged = Buffer.from(good);
+  damaged[damaged.length - 1] ^= 1;
+  assert.throws(() => mdxCli(path, damaged));
+  for (const [input, reason] of [
+    [{ encrypted: '2' }, /encryption/], [{ codec: 1 }, /compression/], [{ badOffset: true }, /offset order/],
+    [{ overSize: true }, /block sizes/], [{ badCount: true }, /record counts/]
+  ] as const) assert.throws(() => mdxCli(path, syntheticMdx('1.2', 'utf16le', input)), reason);
+  assert.deepEqual(files.map(name => readFileSync(path(name))), before);
 });
 
 function starDict(path: ReturnType<typeof sandbox>, entries: [string, string][]) {
@@ -442,7 +558,7 @@ test('malformed JSON v1 fails closed without altering local progress', () => {
   const snapshot = structuredClone(local);
   const invalid = [
     null,
-    { ...local, format_version: 2 },
+    { ...local, format_version: 3 },
     { ...local, format_version: '1' },
     { ...local, exported_at: '2025-02-30T00:00:00Z' },
     { ...local, exported_at: '2025-10-09T08:53:21+01:00' },
@@ -649,4 +765,159 @@ test('U7 timestamp-free YAML only fills gaps and preserves UTF-16 context, progr
   const upgrade = mergeNativeSync(merged, envelope([word('river', '5', later)]));
   assert.equal(upgrade.merged.vocab.find(row => row.word_key === 'river')?.rating, '5');
   assert.deepEqual(restoreNativeSync(backup), local);
+});
+
+function v2Fixture() {
+  const sentence = '😀 A café by the river.';
+  const offset = sentence.indexOf('café');
+  const doc = convertNativeSync(envelope([{
+    ...word('café', '3'), context_sentence: sentence, book_id: bookA, chapter_index: 2, char_offset: offset
+  }], [anchor(bookA, 2, 0, offset)]), 2);
+  doc.vocab[0].lookup_count = 7;
+  doc.folders.push({ folder_id: 'shelf', name: '短篇', sort_order: 0, created_at: early });
+  doc.book_meta.push({ book_id: bookA, folder_id: 'shelf', cover_cached: 1, last_opened_at: early, vocab_rate: 0.25 });
+  doc.bookmarks.push({ bookmark_id: 'mark', book_id: bookA, chapter_id: 2, char_offset: offset, note: '记住😀', created_at: early });
+  doc.reading_sessions.push({ id: 1, book_id: bookA, date_key: '2024-02-29', duration_sec: 11, chars_read: 250 });
+  doc.vocab_events.push({ id: 1, word_key: 'café', old_rating: null, new_rating: '3', book_id: null, created_at: early });
+  return doc;
+}
+
+test('V1 queue: JSON v1 ↔ v2 preserves every v1 field, v2 extensions are optional and downgrade is explicit', () => {
+  const full = v2Fixture();
+  const v1 = convertNativeSync(full, 1);
+  assert.equal(full.vocab[0].char_offset, 5);
+  assert.equal(full.bookmarks[0].char_offset, 5);
+  assert.equal(Object.hasOwn(v1.vocab[0], 'lookup_count'), false);
+  assert.deepEqual(parseNativeSync(serializeNativeSync(full)), full);
+  const upgraded = parseNativeSync(JSON.stringify({ ...v1, format_version: 2 }));
+  assert.deepEqual(upgraded, convertNativeSync(v1, 2));
+  assert.equal(upgraded.vocab[0].lookup_count, 0);
+  assert.deepEqual(convertNativeSync(upgraded, 1), v1);
+  assert.deepEqual(mergeNativeSync(v1, full).merged, full);
+  assert.deepEqual(mergeNativeSync(full, v1).merged, full);
+  assert.throws(() => validateNativeSync({ ...v1, folders: [] }));
+  assert.throws(() => validateNativeSync({ ...v1, vocab: full.vocab }));
+});
+
+test('v2 merges newer metadata, keeps local ties, never downgrades lookup totals or loses omitted tables', () => {
+  const local = v2Fixture();
+  const original = structuredClone(local);
+  const incoming = v2Fixture();
+  incoming.source_platform = 'ios9-native';
+  incoming.vocab[0].lookup_count = 11;
+  incoming.folders[0].name = 'rename';
+  incoming.book_meta[0] = { book_id: bookA, folder_id: null, cover_cached: 0, last_opened_at: later, vocab_rate: null };
+  incoming.bookmarks[0].created_at = early - 1;
+  incoming.bookmarks[0].note = null;
+  incoming.bookmarks.push({ ...incoming.bookmarks[0], bookmark_id: 'new' });
+  const { merged, conflicts, backup } = mergeNativeSync(local, serializeNativeSync(incoming));
+  assert.ok(merged.format_version === 2 && backup.format_version === 2);
+  assert.equal(merged.source_platform, 'web');
+  assert.equal(merged.vocab[0].lookup_count, 11);
+  assert.deepEqual(merged.folders, local.folders);
+  assert.deepEqual(merged.book_meta, incoming.book_meta);
+  assert.deepEqual(merged.bookmarks, [...local.bookmarks, incoming.bookmarks[1]]);
+  assert.deepEqual(conflicts.map(c => [c.table, c.reason, c.winner]), [
+    ['folders', 'same-timestamp', 'local'], ['book_meta', 'newer-incoming', 'incoming'],
+    ['bookmarks', 'newer-local', 'local']
+  ]);
+  assert.ok(Object.isFrozen(backup.folders) && Object.isFrozen(backup.bookmarks[0]));
+  merged.bookmarks[0].note = 'different';
+  assert.deepEqual(restoreNativeSync(backup), original);
+  assert.deepEqual(local, original);
+  const legacy = convertNativeSync(local, 1);
+  legacy.vocab[0].rating = '5';
+  legacy.vocab[0].updated_at = later;
+  const updated = mergeNativeSync(merged, legacy).merged;
+  assert.deepEqual(updated, { ...merged, vocab: [{ ...legacy.vocab[0], lookup_count: 11 }] });
+});
+
+test('v2 history preserves same-device repeats and remaps cross-device collisions exactly once', () => {
+  const local = v2Fixture(), remote = v2Fixture();
+  const session = local.reading_sessions[0];
+  remote.reading_sessions = [
+    { ...session, id: 10 }, { ...session, duration_sec: 13 }, { ...session, id: 2 }
+  ];
+  remote.vocab_events[0].new_rating = 'i';
+  const merged = mergeNativeSync(local, remote).merged;
+  assert.ok(merged.format_version === 2);
+  assert.deepEqual(merged.reading_sessions, [session, { ...session, id: 10 }, { ...session, id: 11, duration_sec: 13 }]);
+  assert.deepEqual(merged.vocab_events, [...local.vocab_events, { ...remote.vocab_events[0], id: 2 }]);
+  assert.deepEqual(mergeNativeSync(merged, remote).merged, merged);
+  assert.deepEqual(mergeNativeSync(merged, local).merged, merged);
+  remote.vocab_events.push({ ...remote.vocab_events[0], id: Number.MAX_SAFE_INTEGER });
+  assert.throws(() => mergeNativeSync(local, remote), /history.id/);
+  assert.deepEqual(local, v2Fixture());
+});
+
+test('v2 rejects malformed, duplicated or unsafe extensions atomically without reading getters', () => {
+  const doc = v2Fixture();
+  const bad = [
+    { folders: null }, { folders: [{ ...doc.folders[0], name: '  ' }] },
+    { book_meta: [{ ...doc.book_meta[0], cover_cached: true }] },
+    { book_meta: [{ ...doc.book_meta[0], vocab_rate: 1.01 }] },
+    { vocab: [{ ...doc.vocab[0], lookup_count: -1 }] },
+    { bookmarks: [{ ...doc.bookmarks[0], chapter_id: '2' }] },
+    { bookmarks: [{ ...doc.bookmarks[0], note: '\ud800' }] },
+    { vocab_events: [{ ...doc.vocab_events[0], old_rating: 3 }] },
+    { vocab_events: [{ ...doc.vocab_events[0], id: 0 }] },
+    { reading_sessions: [{ ...doc.reading_sessions[0], date_key: '2025-02-29' }] },
+    { reading_sessions: [{ ...doc.reading_sessions[0], duration_sec: 0.5 }] },
+    { reading_sessions: [{ ...doc.reading_sessions[0], extra: true }] }
+  ];
+  for (const patch of bad) assert.throws(() => mergeNativeSync(doc, JSON.stringify({ ...doc, ...patch })));
+  for (const key of ['folders', 'book_meta', 'bookmarks', 'vocab_events', 'reading_sessions'] as const) {
+    assert.throws(() => validateNativeSync({ ...doc, [key]: [...doc[key], ...doc[key]] }), /duplicate primary/);
+  }
+  assert.throws(() => parseNativeSync(serializeNativeSync(doc).replace('"folders":', '"fold\\u0065rs": [], "folders":')), /duplicate object/);
+  let touched = false;
+  assert.throws(() => validateNativeSync({ ...doc, get bookmarks() { touched = true; return []; } }));
+  assert.equal(touched, false);
+  assert.deepEqual(doc, v2Fixture());
+});
+
+// Run the actual additive SQL, not a parallel CREATE TABLE fixture. The
+// surrounding Objective-C open/backup/rollback calls still require iOS.
+test('V1 WDStorage migration SQL keeps populated v1 state and accepts all JSON v2 tables', () => {
+  const source = readFileSync(new URL('../../ios9-native/Sources/WDStorage.m', import.meta.url), 'utf8');
+  function sql(name: string) {
+    const declaration = new RegExp('static const char ' + name + '\\[\\]\\s*=((?:\\s*"[^"]*")+);').exec(source);
+    assert.ok(declaration, name);
+    return [...declaration[1].matchAll(/"([^"]*)"/g)].map(match => match[1]).join('');
+  }
+  const doc = v2Fixture();
+  withDb(':memory:', db => {
+    db.exec(sql('WDStateSchema'));
+    const v1 = convertNativeSync(doc, 1);
+    db.prepare('INSERT INTO vocab VALUES (?,?,?,?,?,?,?)').run(...Object.values(v1.vocab[0]));
+    db.prepare('INSERT INTO reading_progress VALUES (?,?,?,?,?)').run(...Object.values(v1.reading_progress[0]));
+    const upgrade = () => {
+      db.exec('BEGIN IMMEDIATE');
+      if (!db.prepare('PRAGMA table_info(vocab)').all().some(row => row.name === 'lookup_count')) {
+        db.exec(sql('WDLookupMigration'));
+      }
+      db.exec(sql('WDExtensionSchema'));
+      db.exec('COMMIT');
+    };
+    const read = () => validateNativeSync({
+      format_version: 2, source_platform: 'web', exported_at: stamp,
+      vocab: db.prepare('SELECT * FROM vocab').all(),
+      reading_progress: db.prepare('SELECT * FROM reading_progress').all(),
+      folders: db.prepare('SELECT * FROM folders').all(),
+      book_meta: db.prepare('SELECT * FROM book_meta').all(),
+      vocab_events: db.prepare('SELECT * FROM vocab_events').all(),
+      reading_sessions: db.prepare('SELECT * FROM reading_sessions').all(),
+      bookmarks: db.prepare('SELECT * FROM bookmarks').all()
+    });
+    upgrade();
+    assert.deepEqual(read(), convertNativeSync(v1, 2));
+    db.exec('UPDATE vocab SET lookup_count = 7');
+    for (const name of ['folders', 'book_meta', 'vocab_events', 'reading_sessions', 'bookmarks'] as const) {
+      const values = Object.values(doc[name][0]);
+      db.prepare('INSERT INTO ' + name + ' VALUES (' + values.map(() => '?').join(',') + ')').run(...values);
+    }
+    upgrade();
+    assert.equal(db.prepare('PRAGMA integrity_check').get()?.integrity_check, 'ok');
+    assert.deepEqual(parseNativeSync(serializeNativeSync(read())), doc);
+  });
 });

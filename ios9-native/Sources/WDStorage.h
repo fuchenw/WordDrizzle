@@ -7,12 +7,18 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property(nonatomic, readonly, copy) NSString *title;
 @property(nonatomic, readonly, copy) NSString *bookID;
+@property(nonatomic, readonly, copy, nullable) NSURL *bookURL;
 @property(nonatomic, readonly) BOOL canSaveState;
 
-// Detached v1 rows for the whole library, not just the current book. Each call
+// Detached v1 or v2 rows for the whole library, not just the current book. Each call
 // opens and closes its own state connection. Missing records never mean delete.
 // Keep this exact snapshot for the compare-and-apply step, after saving its backup.
 + (nullable NSDictionary *)stateSnapshotWithError:(NSError * _Nullable * _Nullable)error;
+// Full sync projection: also includes lookup_count and all five v2 arrays,
+// even when empty. The original selector still returns just the v1 fields.
++ (nullable NSDictionary *)stateSnapshotV2WithError:(NSError * _Nullable * _Nullable)error;
+// Same v2 vocabulary rows without loading unrelated history into the review UI.
++ (nullable NSArray<NSDictionary *> *)vocabularyWithError:(NSError * _Nullable * _Nullable)error;
 + (BOOL)applyState:(NSDictionary *)merged
        ifUnchanged:(NSDictionary *)baseline
              error:(NSError * _Nullable * _Nullable)error;
@@ -20,10 +26,39 @@ NS_ASSUME_NONNULL_BEGIN
              forWord:(NSString *)key
                error:(NSError * _Nullable * _Nullable)error;
 
+// Independent immutable snapshot for a worker. Counts are in 1–5/w/i order.
+// seconds, total, mastered (5), streak, distribution and 90 local days ending
+// today (oldest first); each day includes date, seconds, chars and distribution.
++ (nullable NSDictionary *)statisticsWithError:(NSError * _Nullable * _Nullable)error;
+
 // A refresh may run on a serial worker; only immutable metadata crosses threads.
 // Rows: title, author, chapterCount, bookID, bookURL (absent for sample), and
 // chapterIndex/updatedAt when valid progress exists. Folder errors may accompany a fallback.
+// A catalog row can also include progressFraction and vocabRate (both 0…1),
+// coverCached, coverAssetID (imported V4 books), and folderID. Missing or unresolved folder IDs belong to the root.
 + (NSArray<NSDictionary<NSString *, id> *> *)bookCatalogWithError:(NSError * _Nullable * _Nullable)error;
+
+// Shelf worker only. Fresh, bounded sample per explicit request, never a full-book
+// claim. Returns English token count, candidate count and the durable 0…1 rate.
++ (nullable NSDictionary *)estimateBookID:(NSString *)bookID
+                                 bookURL:(nullable NSURL *)bookURL
+                               cancelled:(BOOL (^)(void))cancelled
+                                   error:(NSError * _Nullable * _Nullable)error;
+// Validate a private, staged direct child of NSTemporaryDirectory, never publish it.
++ (BOOL)validateWiFiDictionaryAtURL:(NSURL *)url;
+
+// Folder rows: folderID, name, sortOrder. Use IDs, not display names, for edits.
+// Shelf operations have their own state connection. nil folderID moves a book
+// to the root; nil bookURL must match the bundled sample's bookID.
++ (nullable NSArray<NSDictionary<NSString *, id> *> *)shelfFoldersWithError:(NSError * _Nullable * _Nullable)error;
++ (BOOL)createFolderNamed:(NSString *)name error:(NSError * _Nullable * _Nullable)error;
++ (BOOL)renameFolderID:(NSString *)folderID name:(NSString *)name error:(NSError * _Nullable * _Nullable)error;
++ (BOOL)deleteFolderID:(NSString *)folderID error:(NSError * _Nullable * _Nullable)error;
++ (BOOL)moveBookID:(NSString *)bookID
+           bookURL:(nullable NSURL *)bookURL
+        toFolderID:(nullable NSString *)folderID
+             error:(NSError * _Nullable * _Nullable)error;
+
 - (nullable instancetype)initWithBookURL:(nullable NSURL *)bookURL
                                   error:(NSError * _Nullable * _Nullable)error NS_DESIGNATED_INITIALIZER;
 - (nullable instancetype)initWithError:(NSError * _Nullable * _Nullable)error;
@@ -32,19 +67,51 @@ NS_ASSUME_NONNULL_BEGIN
 // Results use the schema v1 column names; empty means no result or a read error.
 - (NSArray<NSDictionary<NSString *, id> *> *)chapters;
 - (NSArray<NSDictionary<NSString *, id> *> *)paragraphsForChapterID:(NSInteger)chapterID;
-// Shared definitions provide plain detail_text; book-local results keep detail_json.
+
+// Independent read-only handle for a worker. Literal, case-insensitive,
+// at most 100 hits: chapter_index, title, char_offset (UTF-16), context.
++ (nullable NSArray<NSDictionary *> *)searchBookID:(NSString *)bookID
+                                         bookURL:(nullable NSURL *)bookURL
+                                           query:(NSString *)query;
+// Returns this book's navigable bookmark_id, chapter_id, char_offset, title, note.
+- (NSArray<NSDictionary *> *)bookmarks;
+- (BOOL)addBookmarkAtChapterID:(NSInteger)chapterID charOffset:(NSUInteger)offset note:(nullable NSString *)note;
+- (BOOL)removeBookmarkID:(NSString *)bookmarkID;
+// Local device preferences only. Verified external sources, legacy root first.
+// Rows expose dictionaryID and title, never a URL. Empty catalog = book only;
+// otherwise missing/stale selections default to the first verified dictionary.
++ (NSArray<NSDictionary<NSString *, id> *> *)dictionaryCatalog;
++ (nullable NSString *)briefDictionaryIDForCatalog:(NSArray *)catalog;
++ (NSArray<NSString *> *)detailDictionaryIDsForCatalog:(NSArray *)catalog;
++ (void)setBriefDictionaryID:(NSString *)dictionaryID;
++ (void)setDetailDictionaryIDs:(NSArray<NSString *> *)dictionaryIDs;
+
+// Returns matches in detail preference order, with dictionaryID/dictionaryTitle.
+// Shared detail_text can contain untrusted HTML; book-local results keep detail_json.
+// A miss across all selected sources falls back to the book dictionary.
 - (NSArray<NSDictionary<NSString *, id> *> *)definitionsForWord:(NSString *)word;
 // For visible-word decoration only; does not read the detailed definition column.
 - (nullable NSDictionary<NSString *, id> *)summaryForWord:(NSString *)word;
 
+// Optional illustrations: read just placement metadata on the reader's thread.
+// The media worker reopens the verified content file read-only on its own thread.
+- (NSArray<NSDictionary *> *)assetPlacementsForChapterID:(NSInteger)chapterID;
++ (nullable NSData *)assetDataWithID:(NSString *)assetID bookID:(NSString *)bookID bookURL:(NSURL *)bookURL;
+
 - (nullable NSString *)ratingForWord:(NSString *)word;
-// Only 1–5 ratings for canonical phrase keys in the reader's current viewport buffer.
-- (NSDictionary<NSString *, NSString *> *)ratingsForPhraseKeys:(NSArray<NSString *> *)keys;
+// Explicit lookup only, never inline decoration. Unrated counts remain local
+// until the word first receives a real rating, including via import.
+- (BOOL)recordLookupForWord:(NSString *)word;
+// Canonical phrase keys in the reader viewport: 1–5, with w/i only on explicit opt-in.
+- (NSDictionary<NSString *, NSString *> *)ratingsForPhraseKeys:(NSArray<NSString *> *)keys includeHiddenRatings:(BOOL)includeHiddenRatings;
 - (BOOL)saveRating:(NSString *)rating
            forWord:(NSString *)word
    contextSentence:(nullable NSString *)contextSentence
          chapterID:(NSInteger)chapterID
         charOffset:(NSUInteger)charOffset;
+// Foreground reading deltas only. Splits local midnights in one transaction;
+// immutable slices aggregate by date, retaining the v2 sync history contract.
+- (BOOL)recordReadingAtDate:(NSDate *)start durationSeconds:(NSUInteger)seconds characterCount:(NSUInteger)characters;
 // The paragraph index is derived from the chapter-relative UTF-16 offset, not a screen page.
 - (nullable NSDictionary<NSString *, id> *)readingProgress;
 - (BOOL)saveReadingProgressForChapterID:(NSInteger)chapterID charOffset:(NSUInteger)charOffset;

@@ -85,3 +85,23 @@ npm run test:sqlite
 1. 匹配主键，较新的 `updated_at` 胜出。时间相同但记录不同保留本地；完全相同不产生冲突。
 2. 冲突包含表名、主键、原因、胜方和两侧记录。来源中缺失的记录不视为删除。
 3. 导入前的只读快照可用 `restoreNativeSync` 取回校验后的独立副本。接入界面或原生端时，应先持久化备份，再以事务保存合并结果。合并保留本地导出元数据，下一次导出由调用方标记新时间。
+
+## v0.6.0 增量：原生状态库与 JSON v2
+
+这里的版本号指**交换格式**。旧 JSON v1 无需修改即可导入，不会更改词汇键、原句、书籍身份或 UTF-16 偏移口径。书库与词典库不参与个人状态迁移。原生端打开旧状态库时，在事务中补齐缺失的扩展表和 `vocab.lookup_count INTEGER DEFAULT 0`，不从旧评级猜测查词次数或历史事件。WDST 的 `PRAGMA user_version` 仍为 1；离线制书命令的 `--state` 只用于新库或旧版状态库，不要用它替换扩展后的个人库。
+
+JSON v2 保留上述五个顶层字段，将 `format_version` 设为数字 `2`。只有 v2 的 `vocab` 行可加 `lookup_count`（省略为 0）；`reading_progress` 不变。新增以下五个**可选顶层数组**，省略等价于空数组，不接受 `null` 表。每行必须恰好有列出的字段，括号注明的可空列也必须显式提供，数组内主键不得重复。
+
+| 表 | 完整行，首列为主键 | 约束 |
+| --- | --- | --- |
+| `folders` | `folder_id, name, sort_order, created_at` | ID 和名称为非空白字符串；排序从 0 起 |
+| `book_meta` | `book_id, folder_id, cover_cached, last_opened_at, vocab_rate` | 未归档时文件夹 ID 为 null；封面标记取数字 0/1；生词率为 0–1 的有限数，未计算为 null |
+| `vocab_events` | `id, word_key, old_rating, new_rating, book_id, created_at` | 首次评级可无旧值（null）；书籍可为 null；新评级必填 |
+| `reading_sessions` | `id, book_id, date_key, duration_sec, chars_read` | 日期为真实公历日 `YYYY-MM-DD`（0001–9999），直接保存日键，不做时区换算 |
+| `bookmarks` | `bookmark_id, book_id, chapter_id, char_offset, note, created_at` | 书签 ID 为非空白字符串；章号从 0 起，章内 UTF-16 偏移；备注为文本或 null |
+
+评级、词汇键、书籍 ID 和文本沿用 v1 校验。所有计数、序号、偏移与行时间戳（Unix 毫秒）为非负安全整数（上限 `9007199254740991`）；两张历史表的自增 `id` 必须大于 0。不接收布尔值代替数字。书籍、文件夹或原词未同时出现，不删除或迁移已有锚点。
+
+- **转换与备份**：`convertNativeSync(doc, 2)` 补齐空表与计数；显式 `convertNativeSync(doc, 1)` 仅导出 v1 可表达的字段，并不修改源文档。降级副本不能替代完整备份。合并双方都是 v1 时仍返回 v1，否则返回 v2；导入前的备份保留本地版本及该版本全部数据。
+- **更新**：词汇与进度仍按 `updated_at` 取新，查词数独立取两端最大值，不求和、不单列为评级冲突。文件夹与书签按 `created_at`、书籍元数据按 `last_opened_at` 取新；时间相同保留本地。缺行不表示删除。
+- **历史**：各设备自增 ID 不全局唯一。逐表按除 ID 外的完整内容匹配，每条本地记录只抵消一条同内容输入；保留两端同内容记录数的较大值。按输入 ID 升序追加未匹配行；若 ID 已被占用，从两侧最大 ID 加 1 起重新编号，超过安全范围则整次拒绝。这样重复导入不会重复计时，同一文件内不同 ID 的同内容记录也不会被压成一条。没有跨设备唯一标识时，无法区分两端独立生成但内容完全相同的记录与同一记录的副本。

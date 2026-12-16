@@ -17,6 +17,8 @@ NS_ASSUME_NONNULL_BEGIN
 // Full sync projection: also includes lookup_count and all five v2 arrays,
 // even when empty. The original selector still returns just the v1 fields.
 + (nullable NSDictionary *)stateSnapshotV2WithError:(NSError * _Nullable * _Nullable)error;
+// Same v2 vocabulary rows without loading unrelated history into the review UI.
++ (nullable NSArray<NSDictionary *> *)vocabularyWithError:(NSError * _Nullable * _Nullable)error;
 + (BOOL)applyState:(NSDictionary *)merged
        ifUnchanged:(NSDictionary *)baseline
              error:(NSError * _Nullable * _Nullable)error;
@@ -51,6 +53,16 @@ NS_ASSUME_NONNULL_BEGIN
 // Results use the schema v1 column names; empty means no result or a read error.
 - (NSArray<NSDictionary<NSString *, id> *> *)chapters;
 - (NSArray<NSDictionary<NSString *, id> *> *)paragraphsForChapterID:(NSInteger)chapterID;
+
+// Independent read-only handle for a worker. Literal, case-insensitive,
+// at most 100 hits: chapter_index, title, char_offset (UTF-16), context.
++ (nullable NSArray<NSDictionary *> *)searchBookID:(NSString *)bookID
+                                         bookURL:(nullable NSURL *)bookURL
+                                           query:(NSString *)query;
+// Returns this book's navigable bookmark_id, chapter_id, char_offset, title, note.
+- (NSArray<NSDictionary *> *)bookmarks;
+- (BOOL)addBookmarkAtChapterID:(NSInteger)chapterID charOffset:(NSUInteger)offset note:(nullable NSString *)note;
+- (BOOL)removeBookmarkID:(NSString *)bookmarkID;
 // Local device preferences only. Verified external sources, legacy root first.
 // Rows expose dictionaryID and title, never a URL. Empty catalog = book only;
 // otherwise missing/stale selections default to the first verified dictionary.
@@ -73,6 +85,9 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable NSData *)assetDataWithID:(NSString *)assetID bookID:(NSString *)bookID bookURL:(NSURL *)bookURL;
 
 - (nullable NSString *)ratingForWord:(NSString *)word;
+// Explicit lookup only, never inline decoration. Unrated counts remain local
+// until the word first receives a real rating, including via import.
+- (BOOL)recordLookupForWord:(NSString *)word;
 // Canonical phrase keys in the reader viewport: 1–5, with w/i only on explicit opt-in.
 - (NSDictionary<NSString *, NSString *> *)ratingsForPhraseKeys:(NSArray<NSString *> *)keys includeHiddenRatings:(BOOL)includeHiddenRatings;
 - (BOOL)saveRating:(NSString *)rating

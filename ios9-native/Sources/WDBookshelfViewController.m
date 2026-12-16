@@ -66,8 +66,8 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
 @end
 
 @interface WDShelfCell : UICollectionViewCell
-@property (nonatomic, strong) UILabel *titleLine, *author, *progress, *rate;
-@property (nonatomic, strong) UIButton *move;
+@property (nonatomic, strong) UILabel *titleLine, *author, *progress;
+@property (nonatomic, strong) UIButton *move, *rate;
 @property (nonatomic, strong) NSOperation *coverRequest;
 @property (nonatomic) NSUInteger coverGeneration;
 @end
@@ -85,9 +85,12 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
         _titleLine.numberOfLines = 2;
         _author = [[UILabel alloc] init];
         _progress = [[UILabel alloc] init];
-        _rate = [[UILabel alloc] init];
-        for (UILabel *label in @[_author, _progress, _rate]) label.font = [UIFont systemFontOfSize:14];
-        for (UILabel *label in @[_titleLine, _author, _progress, _rate]) {
+        _rate = [UIButton buttonWithType:UIButtonTypeSystem];
+        _rate.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+        _rate.titleLabel.adjustsFontSizeToFitWidth = YES;
+        [self.contentView addSubview:_rate];
+        for (UILabel *label in @[_author, _progress]) label.font = [UIFont systemFontOfSize:14];
+        for (UILabel *label in @[_titleLine, _author, _progress]) {
             label.isAccessibilityElement = NO;
             [self.contentView addSubview:label];
         }
@@ -105,8 +108,8 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
     CGFloat width = self.bounds.size.width;
     self.titleLine.frame = CGRectMake(14, 135, width - 28, 45);
     self.author.frame = CGRectMake(14, 183, width - 28, 19);
-    self.progress.frame = CGRectMake(14, 211, width - 28, 21);
-    self.rate.frame = CGRectMake(14, 234, width - 28, 20);
+    self.progress.frame = CGRectMake(14, 202, width - 28, 21);
+    self.rate.frame = CGRectMake(10, 223, width - 20, 44);
     self.move.frame = CGRectMake(width - 58, 4, 54, 44);
 }
 
@@ -118,6 +121,12 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
 - (BOOL)moveFromVoiceOver:(UIAccessibilityCustomAction *)action {
     if (self.move.hidden || !self.move.enabled) return NO;
     [self.move sendActionsForControlEvents:UIControlEventTouchUpInside];
+    return YES;
+}
+
+- (BOOL)estimateFromVoiceOver:(UIAccessibilityCustomAction *)action {
+    if (self.rate.hidden) return NO;
+    [self.rate sendActionsForControlEvents:UIControlEventTouchUpInside];
     return YES;
 }
 
@@ -159,18 +168,26 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
         }];
     }
     self.titleLine.textColor = WDInk(night);
-    self.author.textColor = self.rate.textColor = WDSecondary(night);
+    self.author.textColor = WDSecondary(night);
+    self.rate.hidden = folder;
+    self.rate.tintColor = WDAccent(night);
+    self.rate.backgroundColor = [WDAccent(night) colorWithAlphaComponent:0.08];
+    self.rate.accessibilityIdentifier = [NSString stringWithFormat:@"wd.shelf.estimate.%ld", (long)index];
     self.progress.textColor = self.move.tintColor = WDAccent(night);
     self.move.hidden = folder || !movable;
     self.move.accessibilityIdentifier = [NSString stringWithFormat:@"wd.shelf.move.%ld", (long)index];
     self.move.accessibilityLabel = [NSString stringWithFormat:@"移动《%@》", row[@"title"] ?: @""];
-    self.accessibilityCustomActions = self.move.hidden ? nil : @[
-        [[UIAccessibilityCustomAction alloc] initWithName:@"移动到文件夹" target:self selector:@selector(moveFromVoiceOver:)]];
+    NSMutableArray *actions = [NSMutableArray array];
+    if (!folder) [actions addObject:[[UIAccessibilityCustomAction alloc] initWithName:@"抽样预估生词率"
+        target:self selector:@selector(estimateFromVoiceOver:)]];
+    if (!self.move.hidden) [actions addObject:[[UIAccessibilityCustomAction alloc] initWithName:@"移动到文件夹"
+        target:self selector:@selector(moveFromVoiceOver:)]];
+    self.accessibilityCustomActions = actions;
     if (folder) {
         self.titleLine.text = row[@"name"];
         self.author.text = [NSString stringWithFormat:@"%@ 本书", row[@"count"]];
         self.progress.text = @"打开文件夹  ›";
-        self.rate.text = nil;
+        [self.rate setTitle:nil forState:UIControlStateNormal];
         self.accessibilityIdentifier = [NSString stringWithFormat:@"wd.shelf.folder.%ld", (long)index];
         self.accessibilityLabel = [NSString stringWithFormat:@"文件夹 %@，%@", self.titleLine.text, self.author.text];
         self.accessibilityHint = @"打开后可重命名或删除文件夹";
@@ -183,10 +200,12 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
             (unsigned long)chapter.unsignedIntegerValue + 1, row[@"chapterCount"]] :
             [NSString stringWithFormat:@"未读 · 共 %@ 章", row[@"chapterCount"]];
         self.progress.text = fraction ? [progress stringByAppendingFormat:@" · %.0f%%", fraction.doubleValue * 100] : progress;
-        self.rate.text = rate ? [NSString stringWithFormat:@"生词率 %.1f%%", rate.doubleValue * 100] : @"生词率 —";
+        NSString *label = rate ? [NSString stringWithFormat:@"上次预估生词率 %.1f%% · 重测", rate.doubleValue * 100] :
+            @"抽样预估生词率";
+        [self.rate setTitle:label forState:UIControlStateNormal];
         self.accessibilityIdentifier = [NSString stringWithFormat:@"wd.shelf.book.%ld", (long)index];
         self.accessibilityLabel = [NSString stringWithFormat:@"打开《%@》，%@，%@，%@",
-            self.titleLine.text, self.author.text, self.progress.text, self.rate.text];
+            self.titleLine.text, self.author.text, self.progress.text, label];
         self.accessibilityHint = movable ? @"双击阅读，也可使用移动操作" : @"双击阅读";
     }
 }
@@ -201,6 +220,7 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
 @property (nonatomic, copy) NSDictionary *currentFolder;
 @property (nonatomic, copy) NSString *shelfNote;
 @property (nonatomic, strong) NSOperationQueue *catalogQueue;
+@property (nonatomic, strong) NSOperation *estimate;
 @property (nonatomic, strong) UIBarButtonItem *refreshButton;
 @property (nonatomic) BOOL night, busy, foldersAvailable;
 @property (nonatomic) BOOL scanningInbox, rescanRequested, needsCatalogReload;
@@ -225,6 +245,8 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
     self.automaticallyAdjustsScrollViewInsets = NO;
     self.catalogQueue = [[NSOperationQueue alloc] init];
     self.catalogQueue.maxConcurrentOperationCount = 1;
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(cancelEstimateOnBackground:)
+        name:UIApplicationDidEnterBackgroundNotification object:nil];
 
     UIBarButtonItem *vocab = [[UIBarButtonItem alloc] initWithTitle:@"生词本"
         style:UIBarButtonItemStylePlain target:self action:@selector(showVocabulary)];
@@ -321,13 +343,22 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
     [self refreshShelf];
 }
 
+- (void)cancelEstimateOnBackground:(NSNotification *)notification { [self cancelEstimate]; }
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [_estimate cancel];
+}
+
 - (void)viewWillDisappear:(BOOL)animated {
+    [self cancelEstimate];
     [super viewWillDisappear:animated];
     self.navigationController.navigationBar.barStyle = UIBarStyleDefault;
     self.navigationController.navigationBar.tintColor = nil;
 }
 
 - (void)setShelfBusy:(BOOL)busy {
+    if (busy) [self cancelEstimate];
     self.busy = busy;
     for (UIBarButtonItem *item in self.navigationItem.leftBarButtonItems) item.enabled = !busy;
     for (UIBarButtonItem *item in self.navigationItem.rightBarButtonItems) item.enabled = !busy;
@@ -425,6 +456,7 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
 }
 
 - (void)reloadFolder:(NSString *)folderID {
+    [self cancelEstimate];
     NSDictionary *selected = nil;
     NSMutableDictionary *counts = [NSMutableDictionary dictionary];
     for (NSDictionary *folder in self.folders) {
@@ -474,6 +506,7 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
 - (UICollectionViewCell *)collectionView:(UICollectionView *)grid cellForItemAtIndexPath:(NSIndexPath *)indexPath {
     WDShelfCell *cell = [grid dequeueReusableCellWithReuseIdentifier:@"card" forIndexPath:indexPath];
     [cell display:self.rows[indexPath.item] index:indexPath.item night:self.night movable:self.foldersAvailable];
+    [cell.rate addTarget:self action:@selector(estimateButton:) forControlEvents:UIControlEventTouchUpInside];
     [cell.move addTarget:self action:@selector(moveButton:) forControlEvents:UIControlEventTouchUpInside];
     return cell;
 }
@@ -574,6 +607,58 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
 - (void)longPress:(UILongPressGestureRecognizer *)gesture {
     if (gesture.state == UIGestureRecognizerStateBegan)
         [self offerMoveAtPoint:[gesture locationInView:self.grid]];
+}
+
+- (void)cancelEstimate {
+    if (!self.estimate) return;
+    [self.estimate cancel];
+    self.estimate = nil;
+    self.note.text = self.shelfNote;
+}
+
+- (void)estimateButton:(UIButton *)sender {
+    if (self.busy || self.presentedViewController || self.navigationController.topViewController != self) return;
+    CGPoint center = CGPointMake(CGRectGetMidX(sender.bounds), CGRectGetMidY(sender.bounds));
+    NSIndexPath *index = [self.grid indexPathForItemAtPoint:[sender convertPoint:center toView:self.grid]];
+    if (!index || (NSUInteger)index.item >= self.rows.count) return;
+    NSDictionary *book = self.rows[index.item];
+    NSString *bookID = book[@"bookID"];
+    if (!bookID) return;
+    [self cancelEstimate];
+    self.note.text = [NSString stringWithFormat:@"正在抽样《%@》，离开书架将取消…", book[@"title"]];
+    __weak WDBookshelfViewController *weakSelf = self;
+    NSBlockOperation *job = [[NSBlockOperation alloc] init];
+    __weak NSOperation *weakJob = job;
+    [job addExecutionBlock:^{
+        NSError *error = nil;
+        NSDictionary *result = [WDStorage estimateBookID:bookID bookURL:book[@"bookURL"]
+            cancelled:^BOOL{ return !weakJob || weakJob.isCancelled; } error:&error];
+        [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+            WDBookshelfViewController *shelf = weakSelf;
+            if (!shelf.estimate || shelf.estimate != weakJob) return;
+            shelf.estimate = nil;
+            NSString *note = error.localizedDescription ?: @"无法估算生词率，请刷新后重试。";
+            if (result) {
+                // Do not retain a reused cell or assume its old grid position.
+                NSMutableArray *books = [shelf.books mutableCopy];
+                NSUInteger position = [books indexOfObjectIdenticalTo:book];
+                if (position == NSNotFound) { [shelf refreshShelf]; return; }
+                NSMutableDictionary *row = [book mutableCopy];
+                row[@"vocabRate"] = result[@"vocabRate"];
+                books[position] = [row copy];
+                shelf.books = books;
+                [shelf reloadFolder:shelf.currentFolder[@"folderID"]];
+                NSString *rule = [result[@"level"] integerValue] ?
+                    [NSString stringWithFormat:@"未评且超出 %@ 或无词频", result[@"level"]] : @"未评均计入（门槛：全部）";
+                note = [NSString stringWithFormat:@"抽样 %@ 词次，预估生词 %@ 次。计入 1–4 级、%@；不计 5/w/i。",
+                    result[@"total"], result[@"candidates"], rule];
+            }
+            shelf.note.text = note;
+            UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, note);
+        }];
+    }];
+    self.estimate = job;
+    [self.catalogQueue addOperation:job];
 }
 
 - (void)moveButton:(UIButton *)sender {

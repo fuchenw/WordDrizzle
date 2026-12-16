@@ -1,6 +1,8 @@
 #import "WDSettingsViewController.h"
 #import "WDSettingsExchange.h"
 #import "WDStorage.h"
+#import "WDWiFiTransferServer.h"
+#import "WDWiFiTransferInbox.h"
 #import <math.h>
 
 UIColor *WDSettingsColor(NSString *hex) {
@@ -72,6 +74,14 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
 @end
 
 @interface WDSettingsViewController ()
+@property (nonatomic, strong) WDWiFiTransferServer *transferServer;
+@property (nonatomic, weak) UISwitch *transferSwitch;
+@property (nonatomic, weak) UILabel *transferAddress;
+@property (nonatomic, weak) UILabel *transferStatus;
+@property (nonatomic, weak) UIButton *reviewTransfer;
+@property (nonatomic, weak) UIAlertController *confirmationAlert;
+@property (nonatomic, strong) NSMutableArray<WDWiFiTransferInbox *> *uploads;
+@property (nonatomic, strong) NSMutableArray<WDWiFiTransferInbox *> *pendingSync;
 @property (nonatomic, strong) UIButton *glossColorButton;
 @property (nonatomic, weak) UIStackView *dictionaryOptions;
 @property (nonatomic, copy) NSArray<NSDictionary *> *dictionaries;
@@ -186,6 +196,7 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
     self.previews = [NSMutableArray array];
     [self addPalette:NO toStack:stack];
     [self addPalette:YES toStack:stack];
+    [self addTransferToStack:stack];
     [self appendWordbookAndSyncToStack:stack];
     UIStackView *dictionary = [self addCard:@"词典" toStack:stack];
     UIStackView *options = [[UIStackView alloc] init];
@@ -203,6 +214,182 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
             [weakSelf showDictionariesFocusing:nil];
         }];
     }];
+}
+
+- (void)addTransferToStack:(UIStackView *)stack {
+    UIStackView *card = [self addCard:@"Wi-Fi 传书" toStack:stack];
+    UILabel *caption = [self label:@"允许本次接收" size:16];
+    caption.isAccessibilityElement = NO;
+    UISwitch *toggle = [[UISwitch alloc] init];
+    toggle.accessibilityIdentifier = @"wd.transfer.enabled";
+    toggle.accessibilityLabel = @"允许本次 Wi-Fi 传书";
+    [toggle addTarget:self action:@selector(changeTransfer:) forControlEvents:UIControlEventValueChanged];
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[caption, toggle]];
+    row.alignment = UIStackViewAlignmentCenter;
+    [row.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    [card addArrangedSubview:row];
+    self.transferSwitch = toggle;
+    [card addArrangedSubview:[self label:
+        @"仅在可信的同一 Wi-Fi 下使用。HTTP 未加密，请勿分享临时地址。10 分钟或 10 个文件后关闭；离开设置或切到后台立即关闭。"
+        size:15]];
+    UILabel *address = [self label:@"" size:17];
+    address.lineBreakMode = NSLineBreakByCharWrapping;
+    address.accessibilityIdentifier = @"wd.transfer.address";
+    address.hidden = YES;
+    [card addArrangedSubview:address];
+    self.transferAddress = address;
+    [card addArrangedSubview:[self label:
+        @"EPUB、HTML、MD 与 WDDI 词典 (.sqlite) 自动导入。import.json 和 wordbook.yaml 需在此确认备份并合并。不会覆盖同名文件。"
+        size:15]];
+    UILabel *status = [self label:@"" size:15];
+    status.accessibilityIdentifier = @"wd.transfer.status";
+    status.hidden = YES;
+    [card addArrangedSubview:status];
+    self.transferStatus = status;
+    UIButton *review = [UIButton buttonWithType:UIButtonTypeSystem];
+    review.accessibilityIdentifier = @"wd.transfer.review";
+    review.hidden = YES;
+    [review.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    [review addTarget:self action:@selector(confirmTransfer) forControlEvents:UIControlEventTouchUpInside];
+    [card addArrangedSubview:review];
+    self.reviewTransfer = review;
+    self.transferServer = [WDWiFiTransferServer new];
+    self.uploads = [NSMutableArray array];
+    self.pendingSync = [NSMutableArray array];
+    __weak typeof(self) weakSelf = self;
+    self.transferServer.onStop = ^{
+        // Natural expiry also closes the listener. Files already delivered
+        // to this foreground page may still be finishing on the catalog queue.
+        weakSelf.transferSwitch.on = NO;
+        weakSelf.transferAddress.text = nil;
+        weakSelf.transferAddress.hidden = YES;
+    };
+    self.transferServer.onUpload = ^(NSURL *file, NSString *name) {
+        WDWiFiTransferInbox *upload = [[WDWiFiTransferInbox alloc] initWithTemporaryFile:file name:name];
+        WDSettingsViewController *settings = weakSelf;
+        if (!upload) { [settings reportTransfer:@"接收文件无效，未导入。"]; return; }
+        if (!settings.transferSwitch.on) return;
+        [settings.uploads addObject:upload];
+        if (upload.requiresConfirmation) {
+            [settings.pendingSync addObject:upload];
+            [settings updateTransferReview];
+        } else {
+            [settings installUpload:upload confirmed:NO];
+        }
+    };
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(stopTransfers:)
+        name:UIApplicationWillResignActiveNotification object:nil];
+}
+
+- (void)changeTransfer:(UISwitch *)sender {
+    if (!sender.on) { [self stopTransfers:nil]; return; }
+    if (self.uploads.count) {
+        sender.on = NO;
+        [self reportTransfer:@"请先处理上次接收的文件。"];
+        return;
+    }
+    self.transferStatus.text = nil;
+    self.transferStatus.hidden = YES;
+    NSError *error = nil;
+    NSURL *url = [self.transferServer startWithError:&error];
+    if (!url) {
+        sender.on = NO;
+        [self reportTransfer:error.localizedDescription ?: @"未能开启传输。"];
+        return;
+    }
+    self.transferAddress.text = [@"请在电脑浏览器输入完整地址（含 # 后的口令）：\n"
+        stringByAppendingString:url.absoluteString];
+    self.transferAddress.hidden = NO;
+}
+
+- (void)reportTransfer:(NSString *)message {
+    NSString *previous = self.transferStatus.text;
+    self.transferStatus.text = previous.length && previous.length < 2048 ?
+        [NSString stringWithFormat:@"%@\n%@", previous, message] : message;
+    self.transferStatus.hidden = NO;
+    if (self.navigationController.topViewController == self)
+        UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, message);
+}
+
+- (void)updateTransferReview {
+    WDWiFiTransferInbox *first = self.pendingSync.firstObject;
+    self.reviewTransfer.hidden = !first;
+    if (!first) return;
+    NSString *title = [NSString stringWithFormat:@"确认导入 %@（待处理 %@）", first.name, @(self.pendingSync.count)];
+    [self.reviewTransfer setTitle:title forState:UIControlStateNormal];
+    self.reviewTransfer.accessibilityLabel = title;
+}
+
+- (void)confirmTransfer {
+    WDWiFiTransferInbox *first = self.pendingSync.firstObject;
+    if (!first || self.exchangeBusy || self.presentedViewController) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:first.name
+        message:@"请确认这是你刚刚发送的文件。导入前将备份学习记录；JSON 保留较新的记录，词书只补入新词。"
+        preferredStyle:UIAlertControllerStyleAlert];
+    self.confirmationAlert = alert;
+    __weak typeof(self) weakSelf = self;
+    void (^decide)(BOOL) = ^(BOOL accept) {
+        WDSettingsViewController *settings = weakSelf;
+        if (settings.pendingSync.firstObject != first) return;
+        [settings.pendingSync removeObjectAtIndex:0];
+        [settings updateTransferReview];
+        if (accept) [settings installUpload:first confirmed:YES];
+        else [settings.uploads removeObject:first];
+    };
+    [alert addAction:[UIAlertAction actionWithTitle:@"放弃此文件" style:UIAlertActionStyleCancel
+        handler:^(UIAlertAction *choice) { decide(NO); }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"备份并导入" style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *choice) { decide(YES); }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)installUpload:(WDWiFiTransferInbox *)upload confirmed:(BOOL)confirmed {
+    __weak typeof(self) weakSelf = self;
+    void (^refresh)(void) = self.onLibraryChanged;
+    [self.catalogQueue addOperationWithBlock:^{
+        BOOL changed = NO;
+        NSString *result = [upload installConfirmed:confirmed changed:&changed];
+        NSArray *catalog = changed && upload.dictionary ? [WDStorage dictionaryCatalog] : nil;
+        [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+            WDSettingsViewController *settings = weakSelf;
+            if (catalog && settings) {
+                // Preserve implicit choices too, when a new name sorts first.
+                NSArray *old = settings.dictionaries;
+                NSString *brief = [WDStorage briefDictionaryIDForCatalog:old];
+                NSArray *details = [WDStorage detailDictionaryIDsForCatalog:old];
+                if (brief && ![brief isEqual:[WDStorage briefDictionaryIDForCatalog:catalog]])
+                    [WDStorage setBriefDictionaryID:brief];
+                if (details.count && ![details isEqual:[WDStorage detailDictionaryIDsForCatalog:catalog]])
+                    [WDStorage setDetailDictionaryIDs:details];
+                settings.dictionaries = catalog;
+                [settings showDictionariesFocusing:nil];
+            }
+            if (changed && refresh) refresh();
+            if (![settings.uploads containsObject:upload]) return;
+            [settings.uploads removeObject:upload];
+            [settings reportTransfer:[NSString stringWithFormat:@"%@：%@", upload.name, result]];
+        }];
+    }];
+}
+
+- (void)stopTransfers:(NSNotification *)note {
+    [self.transferServer stop];
+    for (WDWiFiTransferInbox *file in self.uploads) file.cancelled = YES;
+    [self.uploads removeAllObjects];
+    [self.pendingSync removeAllObjects];
+    [self updateTransferReview];
+    if (self.confirmationAlert) [self.confirmationAlert dismissViewControllerAnimated:NO completion:nil];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [self stopTransfers:nil];
+}
+
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    [_transferServer stop];
+    for (WDWiFiTransferInbox *file in _uploads) file.cancelled = YES;
 }
 
 // Use the immutable catalog index as a button tag, never the displayed order

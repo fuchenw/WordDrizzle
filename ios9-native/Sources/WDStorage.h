@@ -38,6 +38,15 @@ NS_ASSUME_NONNULL_BEGIN
 // coverCached, coverAssetID (imported V4 books), and folderID. Missing or unresolved folder IDs belong to the root.
 + (NSArray<NSDictionary<NSString *, id> *> *)bookCatalogWithError:(NSError * _Nullable * _Nullable)error;
 
+// Shelf worker only. Fresh, bounded sample per explicit request, never a full-book
+// claim. Returns English token count, candidate count and the durable 0…1 rate.
++ (nullable NSDictionary *)estimateBookID:(NSString *)bookID
+                                 bookURL:(nullable NSURL *)bookURL
+                               cancelled:(BOOL (^)(void))cancelled
+                                   error:(NSError * _Nullable * _Nullable)error;
+// Validate a private, staged direct child of NSTemporaryDirectory, never publish it.
++ (BOOL)validateWiFiDictionaryAtURL:(NSURL *)url;
+
 // Folder rows: folderID, name, sortOrder. Use IDs, not display names, for edits.
 // Shelf operations have their own state connection. nil folderID moves a book
 // to the root; nil bookURL must match the bundled sample's bookID.

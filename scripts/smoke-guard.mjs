@@ -122,6 +122,7 @@ const nativeSources = [
   'WDOfflineSpeech.h', 'WDOfflineSpeech.m', 'WDReaderNavigator.h', 'WDReaderNavigator.m', 'WDReaderViewController.h', 'WDReaderViewController.m', 'WDStorage.h', 'WDStorage.m',
   'WDSettingsViewController.h', 'WDSettingsViewController.m', 'WDSettingsExchange.h', 'WDSettingsExchange.m',
   'WDStatsViewController.h', 'WDStatsViewController.m', 'WDTextLayout.h', 'WDTextLayout.m', 'WDVocabViewController.h', 'WDVocabViewController.m',
+  'WDWiFiTransferInbox.h', 'WDWiFiTransferInbox.m', 'WDWiFiTransferServer.h', 'WDWiFiTransferServer.m',
   'WDZipArchive.h', 'WDZipArchive.m', 'main.m'
 ];
 const samplePath = nativeRoot + '/Resources/sample_content.sqlite';

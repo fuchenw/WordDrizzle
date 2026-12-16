@@ -114,11 +114,16 @@ function checkTrackedPrivacy(files, violations) {
 const nativeRoot = 'ios9-native';
 const nativeSources = [
   'AppDelegate.h', 'AppDelegate.m', 'WDBenchLogger.h', 'WDBenchLogger.m',
-  'WDBookshelfViewController.h', 'WDBookshelfViewController.m',
-  'WDExchange.h', 'WDExchange.m',
+  'WDBookInbox.h', 'WDBookInbox.m', 'WDBookImporter.h', 'WDBookImporter.m', 'WDBookImportContent.h', 'WDBookImportContent.m',
+  'WDBookMedia.h', 'WDBookMedia.m', 'WDBookshelfViewController.h', 'WDBookshelfViewController.m',
+  'WDDictionaryUI.h', 'WDDictionaryUI.m', 'WDExchange.h', 'WDExchange.m',
   'WDGlossLayoutManager.h', 'WDGlossLayoutManager.m',
-  'WDReaderViewController.h', 'WDReaderViewController.m', 'WDStorage.h', 'WDStorage.m',
-  'WDTextLayout.h', 'WDTextLayout.m', 'WDVocabViewController.h', 'WDVocabViewController.m', 'main.m'
+  'WDImagePreviewViewController.h', 'WDImagePreviewViewController.m',
+  'WDOfflineSpeech.h', 'WDOfflineSpeech.m', 'WDReaderNavigator.h', 'WDReaderNavigator.m', 'WDReaderViewController.h', 'WDReaderViewController.m', 'WDStorage.h', 'WDStorage.m',
+  'WDSettingsViewController.h', 'WDSettingsViewController.m', 'WDSettingsExchange.h', 'WDSettingsExchange.m',
+  'WDStatsViewController.h', 'WDStatsViewController.m', 'WDTextLayout.h', 'WDTextLayout.m', 'WDVocabViewController.h', 'WDVocabViewController.m',
+  'WDWiFiTransferInbox.h', 'WDWiFiTransferInbox.m', 'WDWiFiTransferServer.h', 'WDWiFiTransferServer.m',
+  'WDZipArchive.h', 'WDZipArchive.m', 'main.m'
 ];
 const samplePath = nativeRoot + '/Resources/sample_content.sqlite';
 // Only the tracked, byte-exact artifact from prepare-native-db.mjs --sample is allowed.
@@ -153,23 +158,57 @@ function expect(ok, failure) {
   if (!ok) throw new Error(failure);
 }
 
-// Native MVP's source plist is intentionally a flat XML dict of these scalar/array types.
-// Do not search loosely across unrelated key/value pairs or expand an XML external entity.
+// Recognize the same flat metadata as before, plus a strictly scoped
+// document-type array. No general recursive XML or entity expansion.
 function readPlist(file) {
-  const xml = readText(file).replace(/<!--[\s\S]*?-->/g, '');
-  const body = /^(?:\s*<\?xml[^>]*\?>)?(?:\s*<!DOCTYPE plist PUBLIC "-\/\/Apple\/\/DTD PLIST 1\.0\/\/EN" "http:\/\/www\.apple\.com\/DTDs\/PropertyList-1\.0\.dtd">)?\s*<plist version="1\.0">\s*<dict>([\s\S]*?)<\/dict>\s*<\/plist>\s*$/.exec(xml);
+  const xml = readText(file);
+  expect(Buffer.byteLength(xml) <= 131072, 'Native Info.plist exceeds its metadata budget');
+  const body = /^(?:\s*<\?xml version="1\.0" encoding="UTF-8"\?>)?(?:\s*<!DOCTYPE plist PUBLIC "-\/\/Apple\/\/DTD PLIST 1\.0\/\/EN" "http:\/\/www\.apple\.com\/DTDs\/PropertyList-1\.0\.dtd">)?\s*<plist version="1\.0">\s*<dict>([\s\S]*?)<\/dict>\s*<\/plist>\s*$/.exec(xml.replace(/<!--[\s\S]*?-->/g, ''));
   expect(body, 'Invalid native Info.plist envelope');
+  const source = body[1];
   const fields = new Map();
-  const token = /\s*<key>([\w~]+)<\/key>\s*(<string>[^<]*<\/string>|<integer>\d+<\/integer>|<(?:true|false)\s*\/>|<array>(?:\s*(?:<integer>\d+<\/integer>|<string>[^<]*<\/string>))*\s*<\/array>)/gy;
+  const key = /\s*<key>([\w~]+)<\/key>\s*/gy;
+  const value = /(<string>[^<&]*<\/string>|<integer>\d+<\/integer>|<(?:true|false)\s*\/>|<array>(?:\s*(?:<integer>\d+<\/integer>|<string>[^<&]*<\/string>))*\s*<\/array>)/gy;
+  const document = /<array>(?:\s*<dict>(?:\s*<key>\w+<\/key>\s*(?:<string>[\w.-]+<\/string>|<array>(?:\s*<string>[\w.-]+<\/string>)+\s*<\/array>))*\s*<\/dict>){3}\s*<\/array>/gy;
   let offset = 0;
-  while (body[1].slice(offset).trim()) {
-    const match = token.exec(body[1]);
-    expect(match, 'Invalid native Info.plist entry');
-    expect(!fields.has(match[1]), 'Duplicate native Info.plist key: ' + match[1]);
-    fields.set(match[1], match[2]);
-    offset = token.lastIndex;
+  while (source.slice(offset).trim()) {
+    key.lastIndex = offset;
+    const field = key.exec(source);
+    expect(field, 'Invalid native Info.plist key');
+    const parser = field[1] === 'CFBundleDocumentTypes' ? document : value;
+    parser.lastIndex = key.lastIndex;
+    const token = parser.exec(source);
+    expect(token && !fields.has(field[1]), 'Invalid or duplicate native Info.plist field: ' + field[1]);
+    fields.set(field[1], token[0]);
+    offset = parser.lastIndex;
   }
   return fields;
+}
+
+function verifyDocumentTypes(value) {
+  const expected = new Map([
+    ['EPUB', ['org.idpf.epub-container', 'epub']],
+    ['HTML', ['public.html', 'html,htm']],
+    ['Markdown', ['net.daringfireball.markdown', 'md']]
+  ]);
+  const fields = value?.matchAll(/<dict>([\s\S]*?)<\/dict>/g);
+  expect(fields, 'Native Info.plist requires document types');
+  for (const [, item] of fields) {
+    const keys = new Map();
+    for (const [, name, content] of item.matchAll(/<key>(\w+)<\/key>\s*(<string>[\w.-]+<\/string>|<array>(?:\s*<string>[\w.-]+<\/string>)+\s*<\/array>)/g)) {
+      expect(!keys.has(name), 'Duplicate document type key: ' + name);
+      const array = name === 'LSItemContentTypes' || name === 'CFBundleTypeExtensions';
+      expect(content.startsWith(array ? '<array>' : '<string>'), 'Incorrect document association field type: ' + name);
+      keys.set(name, [...content.matchAll(/<string>([\w.-]+)<\/string>/g)].map(match => match[1]).join(','));
+    }
+    const name = keys.get('CFBundleTypeName');
+    const type = expected.get(name);
+    expect(keys.size === 5 && type && keys.get('CFBundleTypeRole') === 'Viewer' &&
+      keys.get('LSHandlerRank') === 'Alternate' && keys.get('LSItemContentTypes') === type[0] &&
+      keys.get('CFBundleTypeExtensions') === type[1], 'Unexpected document association');
+    expected.delete(name);
+  }
+  expect(expected.size === 0, 'Missing EPUB, HTML or Markdown document association');
 }
 
 function readControl(file) {
@@ -192,6 +231,7 @@ function readControl(file) {
 function verifyNativeMetadata() {
   const control = readControl(nativeRoot + '/control');
   const plist = readPlist(nativeRoot + '/Resources/Info.plist');
+  verifyDocumentTypes(plist.get('CFBundleDocumentTypes'));
   expect(control.get('architecture') === 'iphoneos-arm', 'Native control must declare Architecture: iphoneos-arm');
   expect(control.get('package') === 'com.fuchenw.worddrizzle', 'Unexpected native package identity');
   expect(plist.get('MinimumOSVersion') === '<string>9.0</string>', 'Native deployment floor must be iOS 9.0');
@@ -224,8 +264,9 @@ function verifyNativeMetadata() {
     'Native Makefile must install WordDrizzle.app under /Applications');
   expect(value('WordDrizzle_RESOURCE_DIRS') === 'Resources', 'Native Makefile must bundle Resources');
   expect(value('WordDrizzle_CFLAGS') === '-fobjc-arc', 'Native Makefile must enable ARC');
-  expect(value('WordDrizzle_LIBRARIES') === 'sqlite3', 'Native Makefile must link only system libsqlite3');
-  expect(value('WordDrizzle_FRAMEWORKS').split(/\s+/).sort().join(' ') === 'CoreGraphics Foundation UIKit',
+  expect(value('WordDrizzle_LIBRARIES').split(/\s+/).sort().join(' ') === 'sqlite3 z',
+    'Native Makefile must link only system libsqlite3 and libz');
+  expect(value('WordDrizzle_FRAMEWORKS').split(/\s+/).sort().join(' ') === 'AVFoundation CoreGraphics Foundation ImageIO QuartzCore UIKit',
     'Native Makefile must link only the expected system frameworks');
   const units = value('WordDrizzle_FILES').split(/\s+/).sort();
   const required = nativeSources.filter(name => name.endsWith('.m')).map(name => 'Sources/' + name).sort();

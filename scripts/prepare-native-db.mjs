@@ -1,12 +1,13 @@
 import { createHash } from 'node:crypto';
 import {
-  closeSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync,
+  closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync,
 } from 'node:fs';
 import { basename, dirname, extname, join, posix, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Readable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { inflateSync } from 'node:zlib';
 import JSZip from 'jszip';
 // Existing EPUB dependency in package-lock (via epubjs); no native modules.
 import { DOMParser } from '@xmldom/xmldom';
@@ -251,9 +252,8 @@ function starDictSummary(detail) {
   return { brief: chinese ?? fallback ?? first, rank };
 }
 
-// The desktop reader uses 32-bit StarDict byte ranges and UTF-8 text. Keep the
-// compact index in memory, but never load a whole multi-hundred-MB .dict.
-function importStarDict(db, index, fd, fileSize, frequencies) {
+// Both dictionary formats use the WDDI v1 key, frequency, merge and replacement contract.
+function dictionaryWriter(db, frequencies) {
   db.exec('PRAGMA application_id = ' + DICTIONARY_ID + '; PRAGMA user_version = ' + VERSION);
   db.exec('CREATE TABLE dictionary (headword TEXT PRIMARY KEY NOT NULL, lemma TEXT NOT NULL,' +
     ' freq_rank INTEGER, brief_zh TEXT NOT NULL, detail_text TEXT NOT NULL' +
@@ -261,9 +261,28 @@ function importStarDict(db, index, fd, fileSize, frequencies) {
   const insert = db.prepare('INSERT INTO dictionary VALUES (?, ?, ?, ?, ?) ON CONFLICT(headword) DO NOTHING');
   const append = db.prepare('UPDATE dictionary SET detail_text = detail_text || char(10) || ? WHERE headword = ?' +
     ' AND instr(char(10) || detail_text || char(10), char(10) || ? || char(10)) = 0');
+  let entries = 0;
+  return {
+    add(word, detail, plain = detail) {
+      const { brief, rank } = starDictSummary(plain);
+      const frequency = frequencies.get(word);
+      if (insert.run(word, frequency?.lemma ?? word, frequency?.rank ?? rank, brief, detail).changes) entries++;
+      else append.run(detail, word, detail);
+    },
+    finish() {
+      if (!entries) throw new Error('Empty dictionary');
+      db.exec('CREATE INDEX dictionary_lemma ON dictionary(lemma); CREATE INDEX dictionary_freq ON dictionary(freq_rank)');
+      return { entries };
+    },
+  };
+}
+
+// The desktop reader uses 32-bit StarDict byte ranges and UTF-8 text. Keep the
+// compact index in memory, but never load a whole multi-hundred-MB .dict.
+function importStarDict(writer, index, fd, fileSize) {
   const decode = new TextDecoder('utf-8', { fatal: true });
   let buffer = Buffer.allocUnsafe(64 * 1024);
-  let entries = 0, bytesRequested = 0;
+  let bytesRequested = 0;
   for (let start = 0; start < index.length;) {
     const end = index.indexOf(0, start);
     if (end <= start || end - start > 1024 || end + 9 > index.length) throw new Error('Invalid StarDict index');
@@ -285,20 +304,18 @@ function importStarDict(db, index, fd, fileSize, frequencies) {
     }
     const detail = decode.decode(buffer.subarray(0, size)).replace(/\0$/, '').trim();
     if (!detail || detail.includes('\0')) throw new Error('Expected a plain-text StarDict definition');
-    const { brief, rank } = starDictSummary(detail);
-    const frequency = frequencies.get(word);
-    if (insert.run(word, frequency?.lemma ?? word, frequency?.rank ?? rank, brief, detail).changes) entries++;
-    else append.run(detail, word, detail);
+    writer.add(word, detail);
   }
-  if (!entries) throw new Error('Empty StarDict index');
-  db.exec('CREATE INDEX dictionary_lemma ON dictionary(lemma); CREATE INDEX dictionary_freq ON dictionary(freq_rank)');
-  return { entries };
 }
 
 export function prepareStarDict({ idxPath, dictPath, dictionaryPath, frequencyPath } = {}) {
   if (!idxPath || !dictPath || !dictionaryPath) throw new Error('StarDict requires --idx, --dict and --dictionary');
   const idx = inputFile(idxPath, '.idx', 128 * 1024 * 1024);
   const dict = inputFile(dictPath, '.dict', MAX_DICTIONARY);
+  return prepareDictionary(dict, dictionaryPath, frequencyPath, idx);
+}
+
+function prepareDictionary(dict, dictionaryPath, frequencyPath, idx) {
   const frequency = frequencyPath ? inputFile(frequencyPath, '.json', MAX_XML) : null;
   const target = destination(dictionaryPath);
   rejectAliases([idx, dict, frequency, target].filter(Boolean));
@@ -312,13 +329,249 @@ export function prepareStarDict({ idxPath, dictPath, dictionaryPath, frequencyPa
     try {
       const fd = openSync(dict.path, 'r');
       try {
-        result = transaction(db, () => importStarDict(db, readFileSync(idx.path), fd, dict.stats.size, frequencies));
+        result = transaction(db, () => {
+          const writer = dictionaryWriter(db, frequencies);
+          if (idx) importStarDict(writer, readFileSync(idx.path), fd, dict.stats.size);
+          else importMdx(writer, fd, dict.stats.size);
+          return writer.finish();
+        });
       } finally { closeSync(fd); }
     } finally { db.close(); }
     verifyReplaceable(destination(target.path), DICTIONARY_ID);
     renameSync(staged, target.path);
     return result;
   } finally { rmSync(scratch, { recursive: true, force: true }); }
+}
+
+// Plain MDX 1.2/2.0: read the two block directories, then walk the key and
+// record streams in tandem. No whole-dictionary allocation or external resources.
+const MAX_MDX_BLOCK = 32 * 1024 * 1024;
+function mdxCheck(ok, field) {
+  if (!ok) throw new Error('Invalid or unsupported MDX ' + field);
+}
+
+function adler32(bytes) {
+  let a = 1, b = 0;
+  for (let start = 0; start < bytes.length; start += 5552) {
+    const end = Math.min(start + 5552, bytes.length);
+    for (let i = start; i < end; i++) { a += bytes[i]; b += a; }
+    a %= 65521; b %= 65521;
+  }
+  return b * 65536 + a;
+}
+
+function mdxBlock(bytes, size) {
+  mdxCheck(bytes.length > 8 && size > 0 && size <= MAX_MDX_BLOCK, 'block size');
+  const method = bytes.readUInt32LE(0), payload = bytes.subarray(8);
+  mdxCheck(method === 0 || method === 2, 'compression (expected stored or zlib)');
+  let raw = payload;
+  if (method === 2) {
+    const { buffer, engine } = inflateSync(payload, { maxOutputLength: size, info: true });
+    mdxCheck(engine.bytesWritten === payload.length, 'compressed length');
+    raw = buffer;
+  }
+  mdxCheck(raw.length === size && adler32(raw) === bytes.readUInt32BE(4), 'block checksum or length');
+  return raw;
+}
+
+function mdxFormat(header) {
+  const xml = new TextDecoder('utf-16le', { fatal: true }).decode(header).replace(/\0$/, '').trim();
+  // Parse only quoted header attributes. Neither a DOM nor entity resolution
+  // is needed to select the version, character width and charset.
+  const start = /^<Dictionary\b/i.exec(xml);
+  mdxCheck(start, 'dictionary header');
+  const attrs = Object.create(null);
+  const attr = /\s+([\w.:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/y;
+  let pos = start[0].length;
+  for (;;) {
+    attr.lastIndex = pos;
+    const match = attr.exec(xml);
+    if (!match) break;
+    const key = match[1].toLowerCase();
+    mdxCheck(!Object.hasOwn(attrs, key), 'duplicate attribute');
+    attrs[key] = (match[2] ?? match[3]).trim();
+    pos = attr.lastIndex;
+  }
+  mdxCheck(/^\s*\/?>$/.test(xml.slice(pos)) && !xml.includes('\0'), 'header attributes');
+  mdxCheck(/^(?:0|no|false)$/i.test(attrs.encrypted ?? '0'), 'encryption (unencrypted only)');
+  const version = attrs.generatedbyengineversion ?? attrs.requiredengineversion;
+  mdxCheck(version === '1.2' || version === '2.0', 'version (expected 1.2 or 2.0)');
+  const charset = (attrs.encoding || 'UTF-8').toLowerCase().replace(/[-_]/g, '');
+  const encodings = { utf8: 'utf-8', utf16: 'utf-16le', utf16le: 'utf-16le', big5: 'big5',
+    gbk: 'gb18030', gb2312: 'gb18030', gb18030: 'gb18030' };
+  mdxCheck(Object.hasOwn(encodings, charset), 'encoding');
+  const decoder = new TextDecoder(encodings[charset], { fatal: true });
+  return { v2: version === '2.0', width: version === '2.0' ? 8 : 4,
+    unit: decoder.encoding === 'utf-16le' ? 2 : 1, decoder };
+}
+
+function mdxCursor(bytes, width) {
+  let pos = 0;
+  return {
+    number(n = width) {
+      mdxCheck(pos + n <= bytes.length, 'truncated number');
+      const value = n === 8 ? Number(bytes.readBigUInt64BE(pos)) : bytes.readUIntBE(pos, n);
+      mdxCheck(value <= MAX_DICTIONARY, 'count or offset');
+      pos += n;
+      return value;
+    },
+    boundary({ v2, unit }) {
+      const size = this.number(v2 ? 2 : 1) * unit;
+      mdxCheck(size <= 1024 && pos + size <= bytes.length, 'key boundary');
+      pos += size;
+      if (v2) mdxCheck(this.number(unit) === 0, 'key boundary terminator');
+    },
+    word({ decoder, unit }) {
+      const start = pos;
+      while (this.number(unit) !== 0) mdxCheck(pos - start <= 1024, 'key size');
+      const word = keyFor(decoder.decode(bytes.subarray(start, pos - unit)));
+      mdxCheck(word && !word.includes('\0'), 'headword');
+      return word;
+    },
+    done() { mdxCheck(pos === bytes.length, 'trailing block data'); },
+  };
+}
+
+// Keep the original HTML for the inert detail renderer, but derive the short
+// interlinear gloss from visible text only. Never resolve MDX links or assets.
+function mdxPlain(detail) {
+  let skip = '', text = '';
+  const tokens = /<\/?([a-z][\w:-]*)\b[^<>]*>|[^<]+|</gi;
+  for (const match of detail.matchAll(tokens)) {
+    const tag = match[1]?.toLowerCase();
+    if (skip) {
+      if (tag === skip && match[0][1] === '/') skip = '';
+    } else if (!tag) text += match[0].slice(0, 65536 - text.length);
+    else if (SKIP.test(tag) && match[0][1] !== '/' && !match[0].endsWith('/>')) skip = tag;
+    else if (BLOCK.test(tag)) text += '\n';
+    if (text.length >= 65536) break;
+  }
+  const entities = { amp: '&', quot: '"', apos: "'", lt: '<', gt: '>', nbsp: ' ' };
+  return text.replace(/&(amp|quot|apos|lt|gt|nbsp|#(?:x[\da-f]{1,6}|\d{1,7}));/gi, (raw, name) => {
+    name = name.toLowerCase();
+    if (name[0] !== '#') return entities[name];
+    const cp = name[1] === 'x' ? parseInt(name.slice(2), 16) : Number(name.slice(1));
+    return cp > 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff) ? String.fromCodePoint(cp) : raw;
+  }).trim();
+}
+
+function importMdx(writer, fd, fileSize) {
+  function read(offset, size) {
+    mdxCheck(size > 0 && size <= MAX_MDX_BLOCK && offset + size <= fileSize, 'file range');
+    const bytes = Buffer.allocUnsafe(size);
+    for (let n = 0; n < size;) {
+      const count = readSync(fd, bytes, n, size - n, offset + n);
+      mdxCheck(count, 'truncated file');
+      n += count;
+    }
+    return bytes;
+  }
+  const size = read(0, 4).readUInt32BE();
+  mdxCheck(size <= 1024 * 1024, 'header size');
+  const header = read(4, size);
+  mdxCheck(adler32(header) === read(size + 4, 4).readUInt32LE(), 'header checksum');
+  const format = mdxFormat(header);
+  const { width, decoder, v2 } = format;
+  const preamble = read(size + 8, v2 ? 40 : 16);
+  const keys = mdxCursor(preamble, width);
+  const keyBlocks = keys.number(), entries = keys.number();
+  const inflatedInfo = v2 ? keys.number() : 0, infoSize = keys.number(), keySize = keys.number();
+  mdxCheck(entries > 0 && entries <= 10_000_000 && keyBlocks > 0 && keyBlocks <= Math.min(entries, 500_000), 'key counts');
+  let pos = size + 8 + preamble.length;
+  if (v2) {
+    mdxCheck(adler32(preamble) === read(pos, 4).readUInt32BE(), 'key preamble checksum');
+    pos += 4;
+  }
+  const info = read(pos, infoSize);
+  const keyInfo = mdxCursor(v2 ? mdxBlock(info, inflatedInfo) : info, width);
+  const keyStart = pos + infoSize;
+  const recordStart = keyStart + keySize;
+  const records = mdxCursor(read(recordStart, 4 * width), width);
+  const recordBlocks = records.number(), count = records.number();
+  const indexSize = records.number(), recordSize = records.number();
+  mdxCheck(count === entries && recordBlocks > 0 && recordBlocks <= 500_000 &&
+    indexSize === recordBlocks * 2 * width, 'record counts');
+  const index = read(recordStart + 4 * width, indexSize);
+  let recordPos = recordStart + 4 * width + indexSize;
+  mdxCheck(recordPos + recordSize === fileSize, 'record section length');
+  const recordInfo = mdxCursor(index, width);
+  let total = 0, stored = 0;
+  for (let i = 0; i < recordBlocks; i++) {
+    const packed = recordInfo.number(), raw = recordInfo.number();
+    mdxCheck(packed > 8 && packed <= MAX_MDX_BLOCK && raw > 0 && raw <= MAX_MDX_BLOCK, 'record block sizes');
+    stored += packed; total += raw;
+  }
+  mdxCheck(stored === recordSize && total <= MAX_DICTIONARY, 'record totals');
+
+  function* headwords() {
+    let cursor = keyStart, seen = 0, decoded = 0;
+    for (let i = 0; i < keyBlocks; i++) {
+      const n = keyInfo.number();
+      keyInfo.boundary(format);
+      keyInfo.boundary(format);
+      const packed = keyInfo.number(), raw = keyInfo.number();
+      seen += n; decoded += raw;
+      mdxCheck(n > 0 && seen <= entries && decoded <= MAX_ARCHIVE && cursor + packed <= recordStart, 'key block sizes');
+      const data = mdxCursor(mdxBlock(read(cursor, packed), raw), width);
+      for (let j = 0; j < n; j++) yield { offset: data.number(), word: data.word(format) };
+      data.done();
+      cursor += packed;
+    }
+    keyInfo.done();
+    mdxCheck(cursor === recordStart && seen === entries, 'key totals');
+  }
+
+  // Offsets are absolute in the decompressed stream, not local to a block.
+  // Assemble a split record before decoding (even if a Unicode scalar splits).
+  const sizes = mdxCursor(index, width);
+  let block = Buffer.alloc(0), blockPos = 0;
+  function definition(length) {
+    mdxCheck(length > 0 && length <= MAX_DEFINITION, 'definition range');
+    const bytes = Buffer.allocUnsafe(length);
+    for (let copied = 0; copied < length;) {
+      if (blockPos === block.length) {
+        const packed = sizes.number();
+        block = mdxBlock(read(recordPos, packed), sizes.number());
+        recordPos += packed;
+        blockPos = 0;
+      }
+      const n = block.copy(bytes, copied, blockPos, blockPos + length - copied);
+      blockPos += n; copied += n;
+    }
+    const detail = decoder.decode(bytes).replace(/\0$/, '').trim();
+    mdxCheck(detail && !detail.includes('\0') && Buffer.byteLength(detail) <= MAX_DEFINITION, 'definition text');
+    return detail;
+  }
+  const stream = headwords();
+  let current = stream.next().value;
+  mdxCheck(current?.offset === 0, 'first record offset');
+  while (current) {
+    const next = stream.next().value;
+    const end = next?.offset ?? total;
+    mdxCheck(end <= total && end > current.offset, 'record offset order');
+    const detail = definition(end - current.offset);
+    writer.add(current.word, detail, mdxPlain(detail) || current.word);
+    current = next;
+  }
+  sizes.done();
+}
+
+export function prepareMdx({ mdxPath, dictionaryPath, frequencyPath } = {}) {
+  if (!mdxPath) throw new Error('MDX requires --mdx <file.mdx>');
+  const input = inputFile(mdxPath, '.mdx', MAX_DICTIONARY);
+  if (dictionaryPath == null) {
+    const stem = basename(mdxPath, extname(mdxPath));
+    mdxCheck(stem && !stem.startsWith('.') && !/[\\/\p{Cc}]/u.test(stem), 'output name');
+    dictionaryPath = join('dictionaries', stem + '.sqlite');
+  }
+  const dir = dirname(resolve(dictionaryPath));
+  if (basename(dir) === 'dictionaries') {
+    assertPermitted(dir);
+    assertPermitted(realpathSync(dirname(dir)));
+    if (!lstatSync(dir, { throwIfNoEntry: false })) mkdirSync(dir);
+    mdxCheck(lstatSync(dir).isDirectory(), 'output directory');
+  }
+  return prepareDictionary(input, dictionaryPath, frequencyPath);
 }
 
 function archivePath(base, raw) {
@@ -565,13 +818,22 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     const { values } = parseArgs({ options: {
       help: { type: 'boolean' }, sample: { type: 'boolean' }, epub: { type: 'string' },
       dict: { type: 'string' }, content: { type: 'string' }, state: { type: 'string' },
-      idx: { type: 'string' }, dictionary: { type: 'string' }, frequency: { type: 'string' },
+      mdx: { type: 'string' }, idx: { type: 'string' }, dictionary: { type: 'string' }, frequency: { type: 'string' },
     } });
     if (values.help) {
       console.log('Usage: node scripts/prepare-native-db.mjs (--sample | --epub <book.epub>) ' +
         '[--dict <mini.json>] [--content content.sqlite] [--state user_state.sqlite]\n' +
         '   or: node scripts/prepare-native-db.mjs --idx <words.idx> --dict <words.dict> ' +
-        '--dictionary dictionary.sqlite [--frequency <coca.json>]');
+        '--dictionary dictionary.sqlite [--frequency <coca.json>]\n' +
+        '   or: node scripts/prepare-native-db.mjs --mdx <name.mdx> ' +
+        '[--dictionary dictionaries/<name>.sqlite] [--frequency <coca.json>]\n' +
+        '       Unencrypted MDX 1.2/2.0, stored or zlib blocks only.');
+    } else if ('mdx' in values) {
+      if (['sample', 'epub', 'content', 'state', 'idx', 'dict'].some(key => key in values)) {
+        throw new Error('MDX cannot be combined with book or StarDict conversion options');
+      }
+      console.log(JSON.stringify(prepareMdx({ mdxPath: values.mdx, dictionaryPath: values.dictionary,
+        frequencyPath: values.frequency })));
     } else if ('idx' in values || 'dictionary' in values || 'frequency' in values) {
       if (['sample', 'epub', 'content', 'state'].some(key => key in values)) {
         throw new Error('StarDict and book conversion options cannot be combined');

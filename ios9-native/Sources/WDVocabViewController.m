@@ -1,5 +1,6 @@
 #import "WDVocabViewController.h"
 #import "WDReaderViewController.h"
+#import "WDDictionaryUI.h"
 #import "WDStorage.h"
 
 static NSArray<NSString *> *WDReviewFilters(void) {
@@ -10,11 +11,13 @@ static NSString *WDReviewText(id value) {
     return [value isKindOfClass:[NSString class]] ? value : @"";
 }
 
-// Shared entries store plain text. Book-local entries may instead hold a
-// string, an array or an object in detail_json. Never render either as HTML.
+// Project shared MDX entries onto inert text only. Book-local JSON remains literal.
 static NSString *WDReviewDefinition(NSDictionary *entry) {
     NSString *detail = entry[@"detail_text"];
-    if (detail.length) return detail;
+    if (detail.length) {
+        detail = WDStyledDefinition(detail, YES, [UIColor blackColor], [UIColor blackColor]).string;
+        if (detail.length) return detail;
+    }
     NSString *brief = entry[@"brief_zh"];
     NSString *json = entry[@"detail_json"];
     if (json.length) {

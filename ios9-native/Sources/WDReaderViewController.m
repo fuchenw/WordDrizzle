@@ -1,5 +1,6 @@
 #import "WDReaderViewController.h"
 #import "WDSettingsViewController.h"
+#import "WDDictionaryUI.h"
 #import "WDStorage.h"
 #import "WDTextLayout.h"
 #import "WDBookMedia.h"
@@ -181,6 +182,10 @@ static NSString *WDDefinition(NSDictionary *entry) {
 @property (nonatomic, strong) UIButton *extendRight;
 @property (nonatomic, copy, nullable) NSDictionary<NSValue *, NSString *> *phraseHighlights;
 @property (nonatomic, strong) UITextView *lookupDefinition;
+@property (nonatomic, strong) WDDictionaryTabs *lookupTabs;
+@property (nonatomic, strong) NSLayoutConstraint *lookupTabHeight;
+@property (nonatomic, copy) NSArray<NSDictionary *> *lookupEntries;
+@property (nonatomic) NSUInteger lookupTabIndex;
 @property (nonatomic, strong) UILabel *lookupRating;
 @property (nonatomic, strong) WDGlossLayoutManager *glossLayout;
 @property (nonatomic, strong) NSTextStorage *body;
@@ -776,10 +781,12 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.view.backgroundColor = night ? [UIColor colorWithWhite:0.10 alpha:1] :
         self.theme == 1 ? [UIColor whiteColor] : [UIColor colorWithRed:0.97 green:0.96 blue:0.92 alpha:1];
     self.status.textColor = self.lookupWord.textColor = self.lookupDefinition.textColor = self.lookupRating.textColor = ink;
-    self.lookupCard.backgroundColor = night ? [UIColor colorWithWhite:0.18 alpha:1] : [UIColor colorWithWhite:0.97 alpha:1];
+    self.lookupCard.backgroundColor = night ? [UIColor colorWithWhite:0.18 alpha:1] :
+        self.theme == 1 ? [UIColor whiteColor] : [UIColor colorWithRed:0.99 green:0.98 blue:0.94 alpha:1];
     self.lookupCard.tintColor = night ? [UIColor colorWithRed:0.39 green:0.81 blue:0.90 alpha:1] :
         [UIColor colorWithRed:0.03 green:0.35 blue:0.33 alpha:1];
     [self refreshLookupColors];
+    if (!self.lookupCard.hidden) [self presentDefinitionAtIndex:self.lookupTabIndex];
     self.chapterProgress.textColor = self.chapterTitle.textColor = ink;
     self.chapterMeter.progressTintColor = self.lookupCard.tintColor;
     self.chapterMeter.trackTintColor = [ink colorWithAlphaComponent:0.14];
@@ -836,10 +843,17 @@ static NSString *WDDefinition(NSDictionary *entry) {
     [close addTarget:self action:@selector(hideLookup) forControlEvents:UIControlEventTouchUpInside];
     [card addSubview:close];
 
+    self.lookupTabs = [[WDDictionaryTabs alloc] initWithFrame:CGRectZero];
+    self.lookupTabs.translatesAutoresizingMaskIntoConstraints = NO;
+    self.lookupTabHeight = [self.lookupTabs.heightAnchor constraintEqualToConstant:0];
+    [card addSubview:self.lookupTabs];
+
     UITextView *definition = [[UITextView alloc] initWithFrame:CGRectZero];
     definition.translatesAutoresizingMaskIntoConstraints = NO;
     definition.font = [UIFont systemFontOfSize:17];
     definition.editable = NO;
+    definition.dataDetectorTypes = UIDataDetectorTypeNone;
+    definition.selectable = NO;
     definition.scrollEnabled = YES;
     definition.backgroundColor = [UIColor clearColor];
     definition.textContainerInset = UIEdgeInsetsZero;
@@ -898,7 +912,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
     [NSLayoutConstraint activateConstraints:@[
         [card.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [card.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [card.heightAnchor constraintGreaterThanOrEqualToConstant:270],
+        [card.heightAnchor constraintGreaterThanOrEqualToConstant:334],
         [card.topAnchor constraintGreaterThanOrEqualToAnchor:self.topLayoutGuide.bottomAnchor],
         [word.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:18],
         [word.trailingAnchor constraintLessThanOrEqualToAnchor:rank.leadingAnchor constant:-12],
@@ -913,7 +927,11 @@ static NSString *WDDefinition(NSDictionary *entry) {
         [excerpt.topAnchor constraintEqualToAnchor:close.bottomAnchor constant:2],
         [excerpt.leadingAnchor constraintEqualToAnchor:word.leadingAnchor],
         [excerpt.trailingAnchor constraintEqualToAnchor:definition.trailingAnchor],
-        [definition.topAnchor constraintEqualToAnchor:excerpt.bottomAnchor constant:10],
+        [self.lookupTabs.topAnchor constraintEqualToAnchor:excerpt.bottomAnchor constant:4],
+        [self.lookupTabs.leadingAnchor constraintEqualToAnchor:word.leadingAnchor],
+        [self.lookupTabs.trailingAnchor constraintEqualToAnchor:definition.trailingAnchor],
+        self.lookupTabHeight,
+        [definition.topAnchor constraintEqualToAnchor:self.lookupTabs.bottomAnchor constant:6],
         [definition.leadingAnchor constraintEqualToAnchor:word.leadingAnchor],
         [definition.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-18],
         [expand.topAnchor constraintEqualToAnchor:definition.bottomAnchor constant:2],
@@ -1391,6 +1409,8 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.lookupKey = nil;
     self.lookupWordCount = 0;
     self.lookupCard.hidden = YES;
+    self.lookupEntries = nil;
+    [self.lookupTabs displayEntries:@[] target:self action:@selector(switchDictionary:)];
     self.lookupDefinition.text = @"";
     self.lookupDefinition.accessibilityValue = nil;
     self.lookupExcerpt.attributedText = nil;
@@ -1458,10 +1478,42 @@ static NSString *WDDefinition(NSDictionary *entry) {
 
     NSArray<NSDictionary<NSString *, id> *> *definitions = WDHasASCIILetter(key) ?
         [self.storage definitionsForWord:key] : nil;
-    NSDictionary *entry = definitions.firstObject;
-    // Never substitute a lemma or a constituent's entry for a phrase.
-    if (count > 1 && ![entry[@"headword"] isEqualToString:key]) entry = nil;
-    NSString *word = count > 1 ? key : [self.chapterLayout.text substringWithRange:range];
+    // Check every hit, not only the highest priority dictionary: a phrase
+    // never falls back to the lemma or one of its constituent words.
+    NSMutableArray *matches = [NSMutableArray array];
+    for (NSDictionary *entry in definitions)
+        if (count == 1 || [entry[@"headword"] isEqualToString:key]) [matches addObject:entry];
+    self.lookupEntries = matches;
+    self.lookupTabHeight.constant = matches.count ? 44 : 0;
+    [self.lookupTabs displayEntries:matches target:self action:@selector(switchDictionary:)];
+    [self presentDefinitionAtIndex:0];
+    [self showLookupContext:range];
+    self.extendLeft.enabled = count < WDMaxPhraseWords &&
+        WDNeighbor(self.chapterLayout.text, self.lookupSentence, range, YES).length > 0;
+    self.extendRight.enabled = count < WDMaxPhraseWords &&
+        WDNeighbor(self.chapterLayout.text, self.lookupSentence, range, NO).length > 0;
+    [self updateRatingLabel:[self.storage ratingForWord:key]];
+    self.lookupCard.hidden = NO;
+    [WDBenchLogger logEvent:@"lookup" startedAt:started];
+    UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, self.lookupWord);
+}
+
+- (void)switchDictionary:(UIButton *)sender {
+    if (self.lookupCard.hidden || sender.tag < 0 || (NSUInteger)sender.tag >= self.lookupEntries.count ||
+        self.lookupTabIndex == (NSUInteger)sender.tag) return;
+    [self presentDefinitionAtIndex:(NSUInteger)sender.tag];
+    UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, self.lookupDefinition);
+}
+
+// Switching source only changes the definition, lemma and frequency. The
+// selected word, original UTF-16 range, sentence and rating always stay put.
+- (void)presentDefinitionAtIndex:(NSUInteger)index {
+    self.lookupTabIndex = index;
+    [self.lookupTabs selectTabAtIndex:index];
+    NSDictionary *entry = index < self.lookupEntries.count ? self.lookupEntries[index] : nil;
+    NSString *key = self.lookupKey;
+    NSString *word = self.lookupWordCount > 1 ? key :
+        [self.chapterLayout.text substringWithRange:self.highlightedWord];
     NSString *lemma = [entry[@"lemma"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     BOOL showLemma = lemma.length && [lemma caseInsensitiveCompare:key] != NSOrderedSame;
     self.lookupWord.text = showLemma ? [NSString stringWithFormat:@"%@ → %@", word, lemma] : word;
@@ -1472,19 +1524,15 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.lookupRank.hidden = !ranked;
     self.lookupRank.text = ranked ? [NSString stringWithFormat:@"  词频 #%@  ", rank] : @"";
     self.lookupRank.accessibilityLabel = ranked ? [NSString stringWithFormat:@"词频排名 %@", rank] : nil;
-    [self showLookupContext:range];
-    self.extendLeft.enabled = count < WDMaxPhraseWords &&
-        WDNeighbor(self.chapterLayout.text, self.lookupSentence, range, YES).length > 0;
-    self.extendRight.enabled = count < WDMaxPhraseWords &&
-        WDNeighbor(self.chapterLayout.text, self.lookupSentence, range, NO).length > 0;
-    self.lookupDefinition.text = count > 1 && !entry ? @"词典未收录此短语。可参考上方原句，直接标记。"
-                                                     : WDDefinition(entry);
+    NSString *text = self.lookupWordCount > 1 && !entry ?
+        @"词典未收录此短语。可参考上方原句，直接标记。" : WDDefinition(entry);
+    UIColor *ink = self.lookupWord.textColor, *accent = self.lookupCard.tintColor;
+    NSAttributedString *formatted = WDStyledDefinition(text, [entry[@"detail_text"] length] > 0, ink, accent);
+    NSString *brief = entry[@"brief_zh"];
+    self.lookupDefinition.attributedText = formatted ?: WDStyledDefinition(
+        brief.length ? brief : @"暂无可显示的释义，可直接标记。", NO, ink, accent);
     self.lookupDefinition.accessibilityValue = self.lookupDefinition.text;
     [self.lookupDefinition setContentOffset:CGPointZero animated:NO];
-    [self updateRatingLabel:[self.storage ratingForWord:key]];
-    self.lookupCard.hidden = NO;
-    [WDBenchLogger logEvent:@"lookup" startedAt:started];
-    UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, self.lookupWord);
 }
 
 @end

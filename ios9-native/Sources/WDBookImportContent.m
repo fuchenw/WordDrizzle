@@ -305,7 +305,7 @@ static void WDTitles(WDZipArchive *zip, NSString *path, BOOL ncx, NSMutableDicti
 
 // Plain HTML is often not XML. Tokenize as inert text, never through a web view.
 // Strings have already passed strict Unicode decoding. Ignore unknown entities.
-static NSString *WDEntities(NSString *s) {
+NSString *WDDecodeHTMLEntities(NSString *s) {
     if (![s containsString:@"&"]) return s;
     NSDictionary *known = @{@"amp":@"&", @"lt":@"<", @"gt":@">", @"apos":@"'", @"quot":@"\"", @"nbsp":@" ",
         @"ndash":@"–", @"mdash":@"—", @"lsquo":@"‘", @"rsquo":@"’", @"ldquo":@"“", @"rdquo":@"”", @"hellip":@"…"};
@@ -346,7 +346,7 @@ static WDImportChapter *WDHTML(NSString *s) {
     for (NSUInteger i = 0; i < s.length && !events.bad;) @autoreleasepool {
         NSRange tag = [s rangeOfString:@"<" options:0 range:NSMakeRange(i, s.length-i)];
         NSUInteger stop = tag.location == NSNotFound ? s.length : tag.location;
-        if (stop > i) [events text:WDEntities([s substringWithRange:NSMakeRange(i,stop-i)])];
+        if (stop > i) [events text:WDDecodeHTMLEntities([s substringWithRange:NSMakeRange(i,stop-i)])];
         if (stop == s.length) break;
         i = stop+1;
         if (i+3 <= s.length && [[s substringWithRange:NSMakeRange(i,3)] isEqual:@"!--"]) {
@@ -387,7 +387,7 @@ static WDImportChapter *WDHTML(NSString *s) {
                 if (quote && i < s.length) ++i;
             }
             if (attrs.count >= 128) return nil;
-            attrs[key] = WDEntities(value);
+            attrs[key] = WDDecodeHTMLEntities(value);
         }
         ++i;
         if (!name.length) continue;

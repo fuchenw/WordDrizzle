@@ -49,7 +49,7 @@ function limitedFile(path, max) {
 
 // Independent of the Git index: this audit must also work on a sparse source export.
 const nativeModules = [
-  'AppDelegate', 'WDBenchLogger', 'WDBookInbox', 'WDBookImporter', 'WDBookImportContent', 'WDBookMedia', 'WDBookshelfViewController', 'WDExchange',
+  'AppDelegate', 'WDBenchLogger', 'WDBookInbox', 'WDBookImporter', 'WDBookImportContent', 'WDBookMedia', 'WDBookshelfViewController', 'WDDictionaryUI', 'WDExchange',
   'WDGlossLayoutManager', 'WDImagePreviewViewController', 'WDReaderViewController', 'WDSettingsViewController', 'WDSettingsExchange', 'WDStorage', 'WDTextLayout', 'WDVocabViewController', 'WDZipArchive'
 ];
 

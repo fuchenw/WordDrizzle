@@ -1,6 +1,9 @@
 #import <Foundation/Foundation.h>
 @class WDZipArchive;
 
+// Decode one text node only, never markup or an attribute as executable content.
+NSString *WDDecodeHTMLEntities(NSString *s);
+
 // A single chapter lives only until its database rows have been written.
 // Images have independent anchors: adding a cover never changes the book ID.
 @interface WDImportChapter : NSObject

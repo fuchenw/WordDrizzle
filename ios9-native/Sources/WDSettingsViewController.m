@@ -1,5 +1,6 @@
 #import "WDSettingsViewController.h"
 #import "WDSettingsExchange.h"
+#import "WDStorage.h"
 #import <math.h>
 
 UIColor *WDSettingsColor(NSString *hex) {
@@ -72,6 +73,8 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
 
 @interface WDSettingsViewController ()
 @property (nonatomic, strong) UIButton *glossColorButton;
+@property (nonatomic, weak) UIStackView *dictionaryOptions;
+@property (nonatomic, copy) NSArray<NSDictionary *> *dictionaries;
 @property (nonatomic, weak) UIAlertAction *saveColorAction;
 @property (nonatomic, strong) NSMutableArray<UISegmentedControl *> *selectors;
 @property (nonatomic, strong) NSMutableArray<UIStackView *> *previews;
@@ -185,9 +188,117 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
     [self addPalette:YES toStack:stack];
     [self appendWordbookAndSyncToStack:stack];
     UIStackView *dictionary = [self addCard:@"词典" toStack:stack];
-    UILabel *hint = [self label:@"当前使用默认词典。行间和点按查词的独立选择暂未开放。" size:15];
-    hint.accessibilityIdentifier = @"wd.settings.dictionary";
-    [dictionary addArrangedSubview:hint];
+    UIStackView *options = [[UIStackView alloc] init];
+    options.axis = UILayoutConstraintAxisVertical;
+    options.spacing = 6;
+    options.accessibilityIdentifier = @"wd.settings.dictionary";
+    [dictionary addArrangedSubview:options];
+    self.dictionaryOptions = options;
+    [options addArrangedSubview:[self label:@"正在检查离线词典…" size:15]];
+    __weak typeof(self) weakSelf = self;
+    [self.catalogQueue addOperationWithBlock:^{
+        NSArray *catalog = [WDStorage dictionaryCatalog];
+        [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+            weakSelf.dictionaries = catalog;
+            [weakSelf showDictionariesFocusing:nil];
+        }];
+    }];
+}
+
+// Use the immutable catalog index as a button tag, never the displayed order
+// or a possibly duplicated filename. Reorder only the detail track.
+- (void)showDictionariesFocusing:(NSString *)focus {
+    UIStackView *stack = self.dictionaryOptions;
+    for (UIView *row in stack.arrangedSubviews) [row removeFromSuperview];
+    NSArray *catalog = self.dictionaries;
+    if (!catalog.count) {
+        [stack addArrangedSubview:[self label:@"未发现外部词典，使用书内词典。将转换好的 .sqlite 放入 WordDrizzle/dictionaries，重新打开设置即可选择。" size:15]];
+        return;
+    }
+    [stack addArrangedSubview:[self label:@"最多列出 16 本有效词典。未命中时尝试书内词典。" size:15]];
+    NSString *brief = [WDStorage briefDictionaryIDForCatalog:catalog];
+    NSArray *details = [WDStorage detailDictionaryIDsForCatalog:catalog];
+    NSMutableArray *ordered = [NSMutableArray array];
+    for (NSString *key in details) {
+        for (NSDictionary *item in catalog)
+            if ([item[@"dictionaryID"] isEqual:key]) [ordered addObject:item];
+    }
+    for (NSDictionary *item in catalog)
+        if (![details containsObject:item[@"dictionaryID"]]) [ordered addObject:item];
+
+    for (NSInteger track = 0; track < 2; ++track) {
+        NSString *heading = track ? @"点按详查 · 至少选一本，按下方顺序显示命中的词典" : @"行间极简 · 单选，只读取短释义和词频";
+        [stack addArrangedSubview:[self label:heading size:15]];
+        for (NSDictionary *item in (track ? ordered : catalog)) {
+            NSString *key = item[@"dictionaryID"], *title = item[@"title"];
+            NSUInteger position = [details indexOfObject:key];
+            BOOL selected = track ? position != NSNotFound : [brief isEqual:key];
+            UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+            button.tag = [catalog indexOfObjectIdenticalTo:item];
+            button.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+            button.titleLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+            NSString *mark = track ? (selected ? [NSString stringWithFormat:@"✓ %lu", (unsigned long)position+1] : @"＋") :
+                                     (selected ? @"●" : @"○");
+            [button setTitle:[NSString stringWithFormat:@"  %@  %@", mark, title] forState:UIControlStateNormal];
+            if (selected) {
+                button.accessibilityTraits |= UIAccessibilityTraitSelected;
+                button.backgroundColor = [self.view.tintColor colorWithAlphaComponent:0.09];
+            }
+            button.accessibilityIdentifier = [NSString stringWithFormat:@"wd.dictionary.%@.%ld",
+                track ? @"detail" : @"brief", (long)button.tag];
+            button.accessibilityLabel = [NSString stringWithFormat:@"%@，%@", track ? @"详查" : @"行间", title];
+            if (track && selected)
+                button.accessibilityValue = [NSString stringWithFormat:@"第 %lu 位", (unsigned long)position + 1];
+            [button addTarget:self action:track ? @selector(toggleDetail:) : @selector(chooseBrief:)
+                forControlEvents:UIControlEventTouchUpInside];
+            UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[button]];
+            row.spacing = 4;
+            [row.heightAnchor constraintEqualToConstant:44].active = YES;
+            if (track && selected && details.count > 1) {
+                for (NSInteger d = -1; d <= 1; d += 2) {
+                    UIButton *move = [UIButton buttonWithType:UIButtonTypeSystem];
+                    move.tag = button.tag;
+                    NSString *action = d < 0 ? @"上移" : @"下移";
+                    [move setTitle:action forState:UIControlStateNormal];
+                    move.accessibilityLabel = [action stringByAppendingString:title];
+                    move.enabled = d < 0 ? position > 0 : position+1 < details.count;
+                    [move addTarget:self action:d < 0 ? @selector(moveUp:) : @selector(moveDown:)
+                        forControlEvents:UIControlEventTouchUpInside];
+                    [move.widthAnchor constraintEqualToConstant:44].active = YES;
+                    [row addArrangedSubview:move];
+                }
+            }
+            [stack addArrangedSubview:row];
+            if ([button.accessibilityIdentifier isEqual:focus])
+                UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, button);
+        }
+    }
+}
+
+- (void)chooseBrief:(UIButton *)sender {
+    [WDStorage setBriefDictionaryID:self.dictionaries[sender.tag][@"dictionaryID"]];
+    [self showDictionariesFocusing:sender.accessibilityIdentifier];
+}
+
+- (void)toggleDetail:(UIButton *)sender { [self changeDetail:sender delta:0]; }
+- (void)moveUp:(UIButton *)sender { [self changeDetail:sender delta:-1]; }
+- (void)moveDown:(UIButton *)sender { [self changeDetail:sender delta:1]; }
+
+- (void)changeDetail:(UIButton *)sender delta:(NSInteger)delta {
+    NSString *key = self.dictionaries[sender.tag][@"dictionaryID"];
+    NSMutableArray *keys = [[WDStorage detailDictionaryIDsForCatalog:self.dictionaries] mutableCopy];
+    NSUInteger old = [keys indexOfObject:key];
+    if (delta) {
+        if (old == NSNotFound || (delta < 0 ? old == 0 : old+1 >= keys.count)) return;
+        [keys exchangeObjectAtIndex:old withObjectAtIndex:delta < 0 ? old-1 : old+1];
+    } else if (old == NSNotFound) [keys addObject:key];
+    else if (keys.count > 1) [keys removeObjectAtIndex:old];
+    else {
+        UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, @"请至少保留一本详查词典。");
+        return;
+    }
+    [WDStorage setDetailDictionaryIDs:keys];
+    [self showDictionariesFocusing:[NSString stringWithFormat:@"wd.dictionary.detail.%ld", (long)sender.tag]];
 }
 
 static NSArray<NSNumber *> *WDLevels(void) {

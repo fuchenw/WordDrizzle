@@ -2,6 +2,7 @@
 #import "WDReaderViewController.h"
 #import "WDDictionaryUI.h"
 #import "WDStorage.h"
+#import "WDOfflineSpeech.h"
 
 static NSArray<NSString *> *WDReviewFilters(void) {
     return @[@"全部", @"1", @"2", @"3", @"4", @"5", @"w", @"i"];
@@ -38,6 +39,7 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
 @property (nonatomic, strong) UILabel *book;
 @property (nonatomic, strong) UILabel *meaning;
 @property (nonatomic, strong) UILabel *sentence;
+@property (nonatomic, strong) WDOfflineSpeech *speech;
 @property (nonatomic, strong) UIButton *grade;
 @property (nonatomic, strong) UIStackView *answer;
 @property (nonatomic, strong) UITextView *definition;
@@ -63,6 +65,8 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     _sentence = [[UILabel alloc] init];
     _sentence.font = [UIFont fontWithName:@"Georgia" size:18] ?: [UIFont systemFontOfSize:18];
     _sentence.numberOfLines = 0;
+    _speech = [WDOfflineSpeech controlsForWord:@"" sentence:@""];
+    _speech.tintColor = _word.textColor;
     _grade = [UIButton buttonWithType:UIButtonTypeSystem];
     _grade.titleLabel.font = [UIFont boldSystemFontOfSize:16];
     _grade.tintColor = _word.textColor;
@@ -87,7 +91,7 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     _answer = [[UIStackView alloc] initWithArrangedSubviews:@[_definition, _ratings, _jump]];
     _answer.axis = UILayoutConstraintAxisVertical;
     _answer.spacing = 0;
-    UIStackView *lines = [[UIStackView alloc] initWithArrangedSubviews:@[heading, _book, _meaning, _sentence, _answer]];
+    UIStackView *lines = [[UIStackView alloc] initWithArrangedSubviews:@[heading, _book, _meaning, _sentence, _speech, _answer]];
     lines.axis = UILayoutConstraintAxisVertical;
     lines.spacing = 6;
     lines.translatesAutoresizingMaskIntoConstraints = NO;
@@ -125,6 +129,7 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
 @property (nonatomic) NSUInteger revision;
 @property (nonatomic, strong) NSOperationQueue *queue;
 @property (nonatomic, strong) UISegmentedControl *filter;
+@property (nonatomic, strong) UISegmentedControl *sortOrder;
 @property (nonatomic, copy) NSArray<NSDictionary *> *allRows;
 @property (nonatomic, copy) NSArray<NSDictionary *> *visibleRows;
 @property (nonatomic, copy) NSDictionary<NSString *, NSDictionary *> *catalog;
@@ -140,7 +145,15 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     self.title = @"生词本";
     self.tableView.accessibilityIdentifier = @"wd.vocab";
     self.tableView.accessibilityLabel = @"生词本";
-    self.tableView.estimatedRowHeight = 124;
+    self.sortOrder = [[UISegmentedControl alloc] initWithItems:@[@"按词序", @"顽固词（查词最多）"]];
+    self.sortOrder.apportionsSegmentWidthsByContent = YES;
+    self.sortOrder.selectedSegmentIndex = 0;
+    self.sortOrder.accessibilityLabel = @"生词排序";
+    self.sortOrder.accessibilityIdentifier = @"wd.vocab.sort";
+    [self.sortOrder addTarget:self action:@selector(applyFilter) forControlEvents:UIControlEventValueChanged];
+    [self.sortOrder sizeToFit];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithCustomView:self.sortOrder];
+    self.tableView.estimatedRowHeight = 174;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     [self.tableView registerClass:[WDReviewCell class] forCellReuseIdentifier:@"review"];
     self.filter = [[UISegmentedControl alloc] initWithItems:WDReviewFilters()];
@@ -209,6 +222,11 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     [self loadRowsUpdatingWord:nil rating:nil];
 }
 
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [WDOfflineSpeech stop];
+}
+
 - (void)showNotice:(NSString *)message {
     if (self.presentedViewController || self.navigationController.topViewController != self) return;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"生词本" message:message
@@ -231,7 +249,7 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
         NSArray *rows = current;
         NSMutableDictionary *catalog = [NSMutableDictionary dictionary];
         if (!key) {
-            rows = [WDStorage stateSnapshotWithError:NULL][@"vocab"];
+            rows = [WDStorage vocabularyWithError:NULL];
             for (NSDictionary *book in [WDStorage bookCatalogWithError:NULL]) catalog[book[@"bookID"]] = book;
         } else if (saved) {
             // A single grade change does not need another full SQLite snapshot.
@@ -305,7 +323,8 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     NSInteger choice = self.filter.selectedSegmentIndex;
     NSString *rating = choice > 0 ? WDReviewFilters()[choice] : nil;
     NSArray *rows = self.allRows;
-    if (!query.length && !rating) {
+    BOOL byLookup = self.sortOrder.selectedSegmentIndex == 1;
+    if (!query.length && !rating && !byLookup) {
         self.visibleRows = rows;
         [self.tableView reloadData];
         return;
@@ -319,6 +338,13 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
                 [WDReviewText(row[@"context_sentence"]) rangeOfString:query options:NSCaseInsensitiveSearch].location == NSNotFound)
                 continue;
             [group addObject:row];
+        }
+        // Input rows are ordered by word key. Preserve that order for ties,
+        // including records migrated from v1 with a zero lookup count.
+        if (byLookup) {
+            [group sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+                return [b[@"lookup_count"] compare:a[@"lookup_count"]];
+            }];
         }
         [[NSOperationQueue mainQueue] addOperationWithBlock:^{
             WDVocabViewController *review = weakSelf;
@@ -369,7 +395,9 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     cell.accessibilityIdentifier = [NSString stringWithFormat:@"wd.vocab.row.%ld", (long)path.row];
     cell.word.text = key;
     cell.word.accessibilityLabel = [@"词条：" stringByAppendingString:key];
-    cell.book.text = title.length ? title : (bookID.length ? @"原书不在书架" : @"未关联书籍");
+    NSString *source = title.length ? title : (bookID.length ? @"原书不在书架" : @"未关联书籍");
+    cell.book.text = [NSString stringWithFormat:@"查词 %@ 次 · %@", row[@"lookup_count"] ?: @0, source];
+    [cell.speech setWord:key sentence:sentence];
     cell.sentence.text = sentence.length ? sentence : @"暂无原句";
     cell.meaning.hidden = !showBrief;
     cell.meaning.isAccessibilityElement = showBrief;

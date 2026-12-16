@@ -238,7 +238,9 @@ static const char WDExtensionSchema[] =
     "duration_sec INTEGER NOT NULL, chars_read INTEGER NOT NULL);"
     "CREATE TABLE IF NOT EXISTS bookmarks ("
     "bookmark_id TEXT PRIMARY KEY NOT NULL, book_id TEXT NOT NULL, chapter_id INTEGER NOT NULL,"
-    "char_offset INTEGER NOT NULL, note TEXT, created_at INTEGER NOT NULL);";
+    "char_offset INTEGER NOT NULL, note TEXT, created_at INTEGER NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS pending_lookups (word_key TEXT PRIMARY KEY NOT NULL,"
+    "lookup_count INTEGER NOT NULL CHECK(typeof(lookup_count)='integer' AND lookup_count BETWEEN 1 AND 9007199254740991));";
 
 static BOOL WDStateShape(sqlite3 *db, BOOL hasLookup)
 {
@@ -272,7 +274,9 @@ static BOOL WDExtensionsReady(sqlite3 *db)
 static BOOL WDPrepareState(sqlite3 *db, BOOL writable)
 {
     BOOL extended = WDStateShape(db, YES);
-    if (extended && WDExtensionsReady(db)) return YES;
+    NSArray *pending = @[@"word_key:TEXT:1:1", @"lookup_count:INTEGER:1:0"];
+    if (extended && WDExtensionsReady(db) &&
+        (!writable || WDTableShape(db, "PRAGMA table_info(pending_lookups)", pending))) return YES;
     // A read-only shelf lookup or the old support-directory source must not
     // mutate a database. The first writable open upgrades it under one lock.
     if (!writable) return WDStateShape(db, NO);
@@ -282,6 +286,7 @@ static BOOL WDPrepareState(sqlite3 *db, BOOL writable)
                sqlite3_exec(db, WDLookupMigration, NULL, NULL, NULL) == SQLITE_OK)) &&
         sqlite3_exec(db, WDExtensionSchema, NULL, NULL, NULL) == SQLITE_OK &&
         WDStateShape(db, YES) && WDExtensionsReady(db) &&
+        WDTableShape(db, "PRAGMA table_info(pending_lookups)", pending) &&
         sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
     if (!ok) sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
     return ok;
@@ -619,7 +624,7 @@ static BOOL WDStateNumber(id value)
 }
 
 // All SQL identifiers come from this fixed internal schema, never a JSON key.
-// The first field is the primary key. Keep the v1 projection for the vocab UI.
+// The first field is the primary key. Keep the original v1 projection for sync.
 static NSArray *WDStateTables(BOOL v2)
 {
     return v2 ? @[@"vocab", @"reading_progress", @"folders", @"book_meta", @"vocab_events",
@@ -916,6 +921,16 @@ static NSString *WDFolderName(NSString *input, NSError **error)
     return [self snapshotV2:YES error:error];
 }
 
++ (NSArray<NSDictionary *> *)vocabularyWithError:(NSError **)error
+{
+    if (error) *error = nil;
+    sqlite3 *db = WDOpenState(WDLibrary(), YES);
+    NSArray *rows = db ? WDStateRows(db, @"vocab", WDStateFields(@"vocab", YES)) : nil;
+    sqlite3_close(db);
+    if (!rows) WDStateError(error, 3, @"暂时无法读取生词本，请刷新后重试。");
+    return rows;
+}
+
 + (BOOL)applyState:(NSDictionary *)merged ifUnchanged:(NSDictionary *)baseline error:(NSError **)error
 {
     if (error) *error = nil;
@@ -935,7 +950,13 @@ static NSString *WDFolderName(NSString *input, NSError **error)
                 ok = WDApplyRows(db, table, WDStateFields(table, v2), current[table], merged[table]);
                 if (!ok) break;
             }
-            ok = ok && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+            // Imported ratings can make local-only counters eligible for v2.
+            // Merge with MAX just like WDExchange; never add on repeated import.
+            ok = ok && sqlite3_exec(db,
+                "UPDATE vocab SET lookup_count=MAX(lookup_count,(SELECT lookup_count FROM pending_lookups "
+                "WHERE word_key=vocab.word_key)) WHERE word_key IN (SELECT word_key FROM pending_lookups);"
+                "DELETE FROM pending_lookups WHERE word_key IN (SELECT word_key FROM vocab);"
+                "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
         }
         if (!ok) sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
     }
@@ -1244,6 +1265,104 @@ static NSString *WDFolderName(NSString *input, NSError **error)
     return status == SQLITE_DONE && endOffset == total ? [rows copy] : @[];
 }
 
++ (NSArray<NSDictionary *> *)searchBookID:(NSString *)bookID bookURL:(NSURL *)bookURL query:(NSString *)query
+{
+    NSString *needle = [query stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!needle.length || needle.length > 128 || !WDBookID(bookID)) return nil;
+    sqlite3 *db = WDOpenBook(bookURL ? WDFolder(WDLibrary(), @"books") : nil, bookURL);
+    if (!db) return nil;
+    sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 8 * 1024 * 1024);
+    sqlite3_stmt *stmt = NULL;
+    // Pin the identity check and scan to the same read transaction. Do not use
+    // SQL LIKE (wildcards), instr() (code points), or a lowercased text copy
+    // (case conversion can change length). Match the actual reader string.
+    BOOL ok = sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) == SQLITE_OK &&
+        [WDMeta(db, @"book_id") isEqualToString:bookID] &&
+        sqlite3_prepare_v2(db, "SELECT chapter_index,para_index,char_offset,text FROM paragraphs "
+                          "ORDER BY chapter_index,para_index", -1, &stmt, NULL) == SQLITE_OK;
+    NSArray *chapters = ok ? WDReadChapters(db) : nil;
+    NSMutableArray *hits = [NSMutableArray array];
+    NSUInteger chapter = NSNotFound, para = 0, end = 0;
+    int status = SQLITE_ERROR;
+    while (chapters.count && hits.count < 100 && (status = sqlite3_step(stmt)) == SQLITE_ROW) {
+        @autoreleasepool {
+            NSNumber *index = WDInteger(stmt, 0), *row = WDInteger(stmt, 1), *offset = WDInteger(stmt, 2);
+            NSString *text = WDText(stmt, 3);
+            if (!index || index.unsignedLongLongValue >= chapters.count || !row || !offset || !text.length) break;
+            if (chapter != index.unsignedIntegerValue) {
+                chapter = index.unsignedIntegerValue;
+                para = end = 0;
+            }
+            NSUInteger total = [chapters[chapter][@"char_count"] unsignedIntegerValue];
+            NSUInteger start = end + (para ? 1 : 0);
+            if (start > total || row.unsignedLongLongValue != para || offset.unsignedLongLongValue != start ||
+                text.length > total - start) break;
+            end = start + text.length;
+            ++para;
+            NSUInteger from = 0;
+            while (from < text.length && hits.count < 100) {
+                NSRange hit = [text rangeOfString:needle options:NSLiteralSearch | NSCaseInsensitiveSearch
+                                           range:NSMakeRange(from, text.length - from)];
+                if (hit.location == NSNotFound || !hit.length) break;
+                from = NSMaxRange(hit);
+                NSUInteger left = hit.location > 36 ? hit.location - 36 : 0;
+                NSUInteger right = MIN(from + 36, text.length);
+                // Do not split UTF-16 pairs at either edge of the excerpt.
+                if (left && CFStringIsSurrogateLowCharacter([text characterAtIndex:left])) --left;
+                if (right < text.length && CFStringIsSurrogateLowCharacter([text characterAtIndex:right])) ++right;
+                [hits addObject:@{@"chapter_index": index, @"title": chapters[chapter][@"title"],
+                    @"char_offset": @(start + hit.location),
+                    @"context": [text substringWithRange:NSMakeRange(left, right - left)]}];
+            }
+        }
+    }
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return (status == SQLITE_DONE || hits.count == 100) ? [hits copy] : nil;
+}
+
+- (NSArray<NSDictionary *> *)bookmarks
+{
+    if (!_state) return @[];
+    NSMutableArray *rows = [NSMutableArray array];
+    sqlite3_stmt *stmt = NULL;
+    int status = SQLITE_ERROR;
+    if (sqlite3_prepare_v2(_state,
+        "SELECT bookmark_id,chapter_id,char_offset,note FROM bookmarks WHERE book_id=?1 "
+        "ORDER BY chapter_id,char_offset,created_at,bookmark_id", -1, &stmt, NULL) == SQLITE_OK &&
+        WDBindText(stmt, 1, _bookID)) {
+        while ((status = sqlite3_step(stmt)) == SQLITE_ROW) {
+            NSString *key = WDText(stmt, 0);
+            NSNumber *chapter = WDInteger(stmt, 1), *offset = WDInteger(stmt, 2);
+            // Keep unresolved imported bookmarks intact, but never jump to them.
+            if (!WDNonempty(key) || !chapter || !offset || chapter.unsignedLongLongValue >= _chapters.count ||
+                offset.unsignedLongLongValue > NSUIntegerMax ||
+                ![self validChapter:chapter.integerValue offset:offset.unsignedIntegerValue]) continue;
+            [rows addObject:@{@"bookmark_id": key, @"chapter_id": chapter, @"char_offset": offset,
+                @"title": _chapters[chapter.unsignedIntegerValue][@"title"], @"note": WDText(stmt, 3) ?: @""}];
+        }
+    }
+    sqlite3_finalize(stmt);
+    return status == SQLITE_DONE ? [rows copy] : @[];
+}
+
+- (BOOL)addBookmarkAtChapterID:(NSInteger)chapterID charOffset:(NSUInteger)offset note:(NSString *)note
+{
+    if (!_state || offset > WDMaxEpoch || ![self validChapter:chapterID offset:offset]) return NO;
+    // Repeated taps at a position are idempotent; do not replace synced notes.
+    return WDShelfWrite(_state,
+        "INSERT INTO bookmarks(bookmark_id,book_id,chapter_id,char_offset,note,created_at) "
+        "SELECT ?1,?2,?3,?4,?5,?6 WHERE NOT EXISTS "
+        "(SELECT 1 FROM bookmarks WHERE book_id=?2 AND chapter_id=?3 AND char_offset=?4)",
+        @[[NSUUID UUID].UUIDString, _bookID, @(chapterID), @(offset), note ?: [NSNull null], @(WDNowMilliseconds())], NO);
+}
+
+- (BOOL)removeBookmarkID:(NSString *)bookmarkID
+{
+    return _state && WDNonempty(bookmarkID) &&
+        WDShelfWrite(_state, "DELETE FROM bookmarks WHERE book_id=?1 AND bookmark_id=?2", @[_bookID, bookmarkID], YES);
+}
+
 + (NSArray<NSDictionary<NSString *, id> *> *)dictionaryCatalog
 {
     NSMutableArray *rows = [NSMutableArray array];
@@ -1380,22 +1499,39 @@ static NSString *WDFolderName(NSString *input, NSError **error)
     return ok ? [matches copy] : @{};
 }
 
+- (BOOL)recordLookupForWord:(NSString *)word
+{
+    NSString *key = WDWordKey(word);
+    if (!_state || !key.length || sqlite3_exec(_state, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) return NO;
+    // Looking something up must not create a rating or advance the merge
+    // clock for that rating. v1 cannot represent an unrated vocab row.
+    BOOL ok = WDShelfWrite(_state, "UPDATE vocab SET lookup_count=MIN(lookup_count+1,?2) WHERE word_key=?1",
+                           @[key, @(WDMaxEpoch)], NO);
+    if (ok && !sqlite3_changes(_state)) {
+        ok = WDShelfWrite(_state,
+            "INSERT OR REPLACE INTO pending_lookups(word_key,lookup_count) "
+            "VALUES(?1,MIN(COALESCE((SELECT lookup_count FROM pending_lookups WHERE word_key=?1),0)+1,?2))",
+            @[key, @(WDMaxEpoch)], YES);
+    }
+    ok = ok && sqlite3_exec(_state, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+    if (!ok) sqlite3_exec(_state, "ROLLBACK", NULL, NULL, NULL);
+    return ok;
+}
+
 - (BOOL)saveRating:(NSString *)rating forWord:(NSString *)word contextSentence:(NSString *)contextSentence
          chapterID:(NSInteger)chapterID charOffset:(NSUInteger)charOffset
 {
     NSString *key = WDWordKey(word);
-    if (!_state || !key.length || !WDRating(rating) || ![self validChapter:chapterID offset:charOffset]) return NO;
-    sqlite3_stmt *statement = NULL;
-    BOOL saved = sqlite3_prepare_v2(_state,
+    if (!_state || !key.length || !WDRating(rating) || ![self validChapter:chapterID offset:charOffset] ||
+        charOffset > WDMaxEpoch || sqlite3_exec(_state, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) return NO;
+    BOOL saved = WDShelfWrite(_state,
         "INSERT OR REPLACE INTO vocab (word_key,rating,context_sentence,book_id,chapter_index,char_offset,updated_at,lookup_count)"
-        "VALUES (?1,?2,?3,?4,?5,?6,?7,COALESCE((SELECT lookup_count FROM vocab WHERE word_key=?1),0))", -1, &statement, NULL) == SQLITE_OK &&
-        WDBindText(statement, 1, key) && WDBindText(statement, 2, rating) &&
-        WDBindText(statement, 3, contextSentence) && WDBindText(statement, 4, _bookID) &&
-        sqlite3_bind_int64(statement, 5, chapterID) == SQLITE_OK &&
-        sqlite3_bind_int64(statement, 6, (sqlite3_int64)charOffset) == SQLITE_OK &&
-        sqlite3_bind_int64(statement, 7, WDNowMilliseconds()) == SQLITE_OK &&
-        sqlite3_step(statement) == SQLITE_DONE;
-    sqlite3_finalize(statement);
+        "VALUES (?1,?2,?3,?4,?5,?6,?7,MAX(COALESCE((SELECT lookup_count FROM vocab WHERE word_key=?1),0),"
+        "COALESCE((SELECT lookup_count FROM pending_lookups WHERE word_key=?1),0)))",
+        @[key, rating, contextSentence ?: [NSNull null], _bookID, @(chapterID), @(charOffset), @(WDNowMilliseconds())], YES) &&
+        WDShelfWrite(_state, "DELETE FROM pending_lookups WHERE word_key=?1", @[key], NO) &&
+        sqlite3_exec(_state, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+    if (!saved) sqlite3_exec(_state, "ROLLBACK", NULL, NULL, NULL);
     return saved;
 }
 

@@ -2,6 +2,8 @@
 #import "WDSettingsViewController.h"
 #import "WDDictionaryUI.h"
 #import "WDStorage.h"
+#import "WDOfflineSpeech.h"
+#import "WDReaderNavigator.h"
 #import "WDTextLayout.h"
 #import "WDBookMedia.h"
 #import "WDImagePreviewViewController.h"
@@ -94,41 +96,6 @@ static NSString *WDDefinition(NSDictionary *entry) {
     return brief.length ? brief : @"词典未收录，可直接标记。";
 }
 
-// A scrolling table keeps chapter lists usable for long books, unlike an alert per chapter.
-@interface WDChapterList : UITableViewController
-@property (nonatomic, copy) NSArray<NSDictionary *> *rows;
-@property (nonatomic) NSUInteger current;
-@property (nonatomic, copy) void (^choose)(NSUInteger);
-@end
-
-@implementation WDChapterList
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return (NSInteger)self.rows.count;
-}
-- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"chapter"];
-    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"chapter"];
-    cell.textLabel.text = [NSString stringWithFormat:@"%ld   %@", (long)indexPath.row + 1,
-                            self.rows[indexPath.row][@"title"]];
-    cell.accessoryType = (NSUInteger)indexPath.row == self.current ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
-    cell.accessibilityIdentifier = [NSString stringWithFormat:@"wd.chapter.row.%ld", (long)indexPath.row];
-    cell.accessibilityLabel = [NSString stringWithFormat:@"第 %ld 章，%@", (long)indexPath.row + 1, self.rows[indexPath.row][@"title"]];
-    cell.accessibilityValue = (NSUInteger)indexPath.row == self.current ? @"当前章节" : nil;
-    return cell;
-}
-- (void)viewWillAppear:(BOOL)animated {
-    [super viewWillAppear:animated];
-    if (self.current < self.rows.count) {
-        [self.tableView scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:(NSInteger)self.current inSection:0]
-                              atScrollPosition:UITableViewScrollPositionMiddle animated:NO];
-    }
-}
-- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    void (^choose)(NSUInteger) = self.choose;
-    [self dismissViewControllerAnimated:YES completion:^{ if (choose) choose((NSUInteger)indexPath.row); }];
-}
-@end
-
 // An off-screen illustration owns neither a decoded bitmap nor a pending job.
 @interface WDReaderPicture : UIButton
 @property(nonatomic, strong) NSOperation *request;
@@ -175,6 +142,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
 @property (nonatomic, strong) UILabel *lookupWord;
 @property (nonatomic, strong) UILabel *lookupRank;
 @property (nonatomic, strong) UILabel *lookupExcerpt;
+@property (nonatomic, strong) WDOfflineSpeech *speech;
 @property (nonatomic, strong) UIStackView *lookupRatings;
 @property (nonatomic) NSRange lookupSentence;
 @property (nonatomic) NSUInteger lookupWordCount;
@@ -192,6 +160,8 @@ static NSString *WDDefinition(NSDictionary *entry) {
 @property (nonatomic, strong) NSCache<NSString *, NSDictionary *> *summaries;
 @property (nonatomic, strong) NSArray<UIButton *> *layers;
 @property (nonatomic, strong) UIBarButtonItem *contentsButton;
+@property (nonatomic, strong) UIBarButtonItem *searchButton;
+@property (nonatomic) BOOL openingBookmark;
 @property (nonatomic, strong) UIBarButtonItem *appearanceButton;
 @property (nonatomic) NSRange preparedRange;
 @property (nonatomic) BOOL refreshQueued;
@@ -503,9 +473,13 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.contentsButton = [[UIBarButtonItem alloc] initWithTitle:@"目录" style:UIBarButtonItemStylePlain
                                                           target:self action:@selector(showContents)];
     self.contentsButton.accessibilityIdentifier = @"wd.reader.contents";
-    self.contentsButton.accessibilityLabel = @"打开章节目录";
+    self.contentsButton.accessibilityLabel = @"打开章节目录与书签";
+    self.searchButton = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemSearch
+                                                                   target:self action:@selector(searchBook)];
+    self.searchButton.accessibilityLabel = @"搜索本书正文";
+    self.searchButton.accessibilityIdentifier = @"wd.reader.search";
     self.navigationItem.leftItemsSupplementBackButton = YES;
-    self.navigationItem.leftBarButtonItem = self.contentsButton;
+    self.navigationItem.leftBarButtonItems = @[self.contentsButton, self.searchButton];
     self.appearanceButton = [[UIBarButtonItem alloc] initWithTitle:@"Aa" style:UIBarButtonItemStylePlain
                                                             target:self action:@selector(showAppearance)];
     self.appearanceButton.accessibilityLabel = @"阅读设置，阅读方式、主题、字号、词频门槛与配色";
@@ -553,23 +527,63 @@ static NSString *WDDefinition(NSDictionary *entry) {
     return UIModalPresentationNone;
 }
 
-- (void)showContents {
-    if (self.presentedViewController || !self.chapters.count) return;
-    WDChapterList *list = [[WDChapterList alloc] initWithStyle:UITableViewStylePlain];
-    list.rows = self.chapters;
-    list.current = self.currentChapter;
+- (void)showContents { [self showNavigator:NO]; }
+- (void)searchBook { [self showNavigator:YES]; }
+
+- (void)showNavigator:(BOOL)search {
+    if (self.presentedViewController || !self.chapters.count || self.preparing || self.rotating) return;
+    [self hideLookup];
+    NSUInteger display = self.pendingRestore ? self.pendingRestore.unsignedIntegerValue : [self visibleDisplayAnchor];
+    NSUInteger offset = display < self.body.length ?
+        [self.chapterLayout sourceRangeForDisplayRange:NSMakeRange(display, 0)].location : NSNotFound;
     __weak WDReaderViewController *weakSelf = self;
-    list.choose = ^(NSUInteger index) {
-        WDReaderViewController *reader = weakSelf;
-        if (reader && index != reader.currentChapter && index < reader.chapters.count) [reader goToChapter:index];
-    };
+    WDReaderNavigator *list = [[WDReaderNavigator alloc] initWithStorage:self.storage chapters:self.chapters
+        current:self.currentChapter offset:offset search:search choose:^(NSUInteger chapter, NSUInteger at, NSString *query) {
+            [weakSelf jumpToChapter:chapter offset:at query:query];
+        }];
     list.modalPresentationStyle = UIModalPresentationPopover;
-    list.tableView.accessibilityIdentifier = @"wd.chapter.list";
-    list.tableView.accessibilityLabel = @"章节目录";
-    list.preferredContentSize = CGSizeMake(380, 480);
-    list.popoverPresentationController.barButtonItem = self.contentsButton;
+    list.popoverPresentationController.barButtonItem = search ? self.searchButton : self.contentsButton;
     list.popoverPresentationController.delegate = self;
     [self presentViewController:list animated:YES completion:nil];
+}
+
+- (void)jumpToChapter:(NSUInteger)index offset:(NSUInteger)offset query:(NSString *)query {
+    if (index >= self.chapters.count) return;
+    if (offset == NSNotFound) {
+        if (index != self.currentChapter) [self goToChapter:index];
+        return;
+    }
+    // Check the actual source again before leaving the current position: a
+    // reimport may have replaced the book while the search worker was running.
+    NSDictionary *chapter = self.chapters[index];
+    NSUInteger length = [chapter[@"char_count"] unsignedIntegerValue];
+    WDTextLayout *layout = index == self.currentChapter ? self.chapterLayout :
+        [[WDTextLayout alloc] initWithParagraphs:[self.storage paragraphsForChapterID:(NSInteger)index]
+                                 expectedLength:length];
+    BOOL valid = layout && layout.text.length == length && offset <= length;
+    if (valid && offset < length)
+        valid = [layout.text rangeOfComposedCharacterSequenceAtIndex:offset].location == offset;
+    if (valid && query.length)
+        valid = offset < length && [layout.text rangeOfString:query
+            options:NSAnchoredSearch | NSCaseInsensitiveSearch | NSLiteralSearch
+            range:NSMakeRange(offset, length - offset)].location == offset;
+    if (valid && offset == length) {
+        // Only trailing illustrations can have a visible anchor at EOF.
+        valid = NO;
+        for (NSDictionary *row in [WDBookMedia placementsInStorage:self.storage chapter:(NSInteger)index])
+            if ([row[@"char_offset"] unsignedIntegerValue] == length) { valid = YES; break; }
+    }
+    if (!valid) {
+        UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, @"该位置已失效");
+        self.navigationItem.prompt = @"该位置已失效，请重新打开本书。";
+        return;
+    }
+    self.pendingRestore = nil;
+    self.openingSourceIndex = @(offset);
+    self.openingBookmark = !query.length;
+    self.initialLayout = layout;
+    [self showChapter:index];
+    if (self.body.length) [self persistPosition:offset];
 }
 
 - (void)addSetting:(NSString *)title key:(NSString *)key choices:(NSArray<NSString *> *)choices
@@ -843,6 +857,9 @@ static NSString *WDDefinition(NSDictionary *entry) {
     [close addTarget:self action:@selector(hideLookup) forControlEvents:UIControlEventTouchUpInside];
     [card addSubview:close];
 
+    self.speech = [WDOfflineSpeech controlsForWord:@"" sentence:@""];
+    self.speech.translatesAutoresizingMaskIntoConstraints = NO;
+    [card addSubview:self.speech];
     self.lookupTabs = [[WDDictionaryTabs alloc] initWithFrame:CGRectZero];
     self.lookupTabs.translatesAutoresizingMaskIntoConstraints = NO;
     self.lookupTabHeight = [self.lookupTabs.heightAnchor constraintEqualToConstant:0];
@@ -912,7 +929,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
     [NSLayoutConstraint activateConstraints:@[
         [card.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [card.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [card.heightAnchor constraintGreaterThanOrEqualToConstant:334],
+        [card.heightAnchor constraintGreaterThanOrEqualToConstant:380],
         [card.topAnchor constraintGreaterThanOrEqualToAnchor:self.topLayoutGuide.bottomAnchor],
         [word.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:18],
         [word.trailingAnchor constraintLessThanOrEqualToAnchor:rank.leadingAnchor constant:-12],
@@ -927,7 +944,10 @@ static NSString *WDDefinition(NSDictionary *entry) {
         [excerpt.topAnchor constraintEqualToAnchor:close.bottomAnchor constant:2],
         [excerpt.leadingAnchor constraintEqualToAnchor:word.leadingAnchor],
         [excerpt.trailingAnchor constraintEqualToAnchor:definition.trailingAnchor],
-        [self.lookupTabs.topAnchor constraintEqualToAnchor:excerpt.bottomAnchor constant:4],
+        [self.speech.topAnchor constraintEqualToAnchor:excerpt.bottomAnchor constant:2],
+        [self.speech.leadingAnchor constraintEqualToAnchor:word.leadingAnchor],
+        [self.speech.trailingAnchor constraintEqualToAnchor:definition.trailingAnchor],
+        [self.lookupTabs.topAnchor constraintEqualToAnchor:self.speech.bottomAnchor constant:2],
         [self.lookupTabs.leadingAnchor constraintEqualToAnchor:word.leadingAnchor],
         [self.lookupTabs.trailingAnchor constraintEqualToAnchor:definition.trailingAnchor],
         self.lookupTabHeight,
@@ -1021,7 +1041,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
     NSTimeInterval started = [WDBenchLogger now];
     [self hideLookup];
     self.currentChapter = index;
-    self.contentsButton.enabled = self.chapters.count > 0;
+    self.searchButton.enabled = self.contentsButton.enabled = self.chapters.count > 0;
     self.previousButton.enabled = index > 0 && index < self.chapters.count;
     self.nextButton.enabled = index + 1 < self.chapters.count;
     self.restoredAnchor = nil;
@@ -1052,7 +1072,8 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.title = chapter[@"title"];
     NSNumber *chapterID = chapter[@"chapter_index"];
     NSNumber *charCount = chapter[@"char_count"];
-    BOOL wordJump = self.initialLayout != nil;
+    BOOL wordJump = self.initialLayout != nil && !self.openingBookmark;
+    self.openingBookmark = NO;
     self.chapterLayout = self.initialLayout;
     self.initialLayout = nil;
     if (!self.chapterLayout) {
@@ -1121,6 +1142,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    [WDOfflineSpeech stop];
     // Returning to the shelf may interrupt scrolling before its final callback.
     [self persistVisiblePosition];
     [self showImmersiveReader:NO];
@@ -1358,6 +1380,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
             }
         }];
     self.lookupSentence = sentence;
+    [self.speech setWord:[text substringWithRange:range] sentence:[text substringWithRange:sentence]];
     NSUInteger start = range.location - MIN((NSUInteger)48, range.location - sentence.location);
     NSUInteger end = MIN(NSMaxRange(sentence), NSMaxRange(range) + 48);
     NSRange clip = [text rangeOfComposedCharacterSequencesForRange:NSMakeRange(start, end - start)];
@@ -1405,6 +1428,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
 }
 
 - (void)hideLookup {
+    if (!self.lookupCard.hidden) [WDOfflineSpeech stop];
     [self clearWordHighlight];
     self.lookupKey = nil;
     self.lookupWordCount = 0;
@@ -1453,6 +1477,10 @@ static NSString *WDDefinition(NSDictionary *entry) {
     }
 
     [self showLookup:key range:range count:1 startedAt:started];
+    // Count just this explicit word tap, never cache fills, phrase expansion,
+    // dictionary tab switches, appearance changes, playback or ratings.
+    if (self.storage.canSaveState && WDHasASCIILetter(key) && ![self.storage recordLookupForWord:key])
+        self.lookupRating.text = @"本次查词次数未保存";
 }
 
 - (void)extendLookup:(UIButton *)button {

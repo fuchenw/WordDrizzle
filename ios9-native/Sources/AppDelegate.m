@@ -12,6 +12,10 @@
 }
 @end
 
+@interface AppDelegate ()
+@property (nonatomic, weak) WDBookshelfViewController *shelf;
+@end
+
 @implementation AppDelegate
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
@@ -20,10 +24,20 @@
     UIWindow *window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
     WDBookshelfViewController *shelf = [[WDBookshelfViewController alloc] init];
     window.rootViewController = [[WDNavigationController alloc] initWithRootViewController:shelf];
+    self.shelf = shelf;
     self.window = window;
     [window makeKeyAndVisible];
     [WDBenchLogger finishLaunch];
+    // iOS delivers launchOptions' URL to openURL:options: after launch.
     return YES;
+}
+
+- (BOOL)application:(UIApplication *)app openURL:(NSURL *)url options:(NSDictionary<NSString *, id> *)options {
+    return [self.shelf enqueueIncomingBookURL:url];
+}
+
+- (void)applicationWillEnterForeground:(UIApplication *)application {
+    [self.shelf scanBookInbox];
 }
 
 @end

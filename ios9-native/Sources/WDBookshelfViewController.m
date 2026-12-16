@@ -3,6 +3,7 @@
 #import "WDStorage.h"
 #import "WDVocabViewController.h"
 #import "WDSettingsViewController.h"
+#import "WDBookInbox.h"
 
 static UIColor *WDShelfColor(unsigned rgb) {
     return [UIColor colorWithRed:(rgb >> 16) / 255.0 green:((rgb >> 8) & 255) / 255.0
@@ -158,6 +159,8 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
 @property (nonatomic, strong) NSOperationQueue *catalogQueue;
 @property (nonatomic, strong) UIBarButtonItem *refreshButton;
 @property (nonatomic) BOOL night, busy, foldersAvailable;
+@property (nonatomic) BOOL scanningInbox, rescanRequested, needsCatalogReload;
+@property (nonatomic, copy) NSString *importNote;
 @end
 
 @implementation WDBookshelfViewController
@@ -194,7 +197,7 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
     settings.accessibilityIdentifier = @"wd.shelf.settings";
     settings.accessibilityLabel = @"设置";
     self.refreshButton = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
-        target:self action:@selector(refreshShelf)];
+        target:self action:@selector(refreshInboxAndShelf)];
     self.refreshButton.accessibilityIdentifier = @"wd.shelf.refresh";
     self.refreshButton.accessibilityLabel = @"刷新书架";
     self.navigationItem.rightBarButtonItems = @[settings, self.refreshButton];
@@ -206,6 +209,7 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
     self.note = [[UILabel alloc] init];
     self.note.font = [UIFont systemFontOfSize:14];
     self.note.numberOfLines = 2;
+    self.note.accessibilityIdentifier = @"wd.shelf.status";
     [self.view addSubview:self.note];
     self.back = [self button:@"‹ 书架" key:@"back" action:@selector(returnToShelf)];
     self.back.accessibilityLabel = @"返回书架";
@@ -230,9 +234,10 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
     self.pullRefresh = [[UIRefreshControl alloc] init];
     self.pullRefresh.accessibilityIdentifier = @"wd.shelf.pullRefresh";
     self.pullRefresh.accessibilityLabel = @"下拉刷新书架";
-    [self.pullRefresh addTarget:self action:@selector(refreshShelf) forControlEvents:UIControlEventValueChanged];
+    [self.pullRefresh addTarget:self action:@selector(refreshInboxAndShelf) forControlEvents:UIControlEventValueChanged];
     [self.grid insertSubview:self.pullRefresh atIndex:0];
     [self reloadFolder:nil];
+    [self refreshInboxAndShelf];
 }
 
 - (void)viewWillLayoutSubviews {
@@ -288,8 +293,67 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
     self.create.enabled = self.rename.enabled = self.remove.enabled = !busy && self.foldersAvailable;
 }
 
+- (void)refreshInboxAndShelf {
+    self.importNote = nil;
+    [self refreshShelf];
+    [self scanBookInbox];
+}
+
+- (BOOL)enqueueIncomingBookURL:(NSURL *)url {
+    if (![WDBookInbox acceptsDocumentURL:url]) return NO;
+    [self loadViewIfNeeded];
+    [self scheduleBookImport:url];
+    return YES;
+}
+
+- (void)scanBookInbox {
+    if (!self.isViewLoaded) return;
+    if (self.scanningInbox) {
+        self.rescanRequested = YES;
+        return;
+    }
+    self.scanningInbox = YES;
+    [self scheduleBookImport:nil];
+}
+
+- (void)scheduleBookImport:(NSURL *)url {
+    __weak WDBookshelfViewController *weakSelf = self;
+    [self.catalogQueue addOperationWithBlock:^{
+        NSUInteger imported = 0;
+        NSString *message = [WDBookInbox processURL:url progress:^(NSString *progress) {
+            [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+                weakSelf.navigationItem.prompt = progress;
+            }];
+        } imported:&imported];
+        [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+            WDBookshelfViewController *shelf = weakSelf;
+            if (!shelf) return;
+            if (!url) {
+                shelf.scanningInbox = NO;
+                if (shelf.rescanRequested) {
+                    shelf.rescanRequested = NO;
+                    [shelf scanBookInbox];
+                }
+            }
+            shelf.navigationItem.prompt = nil;
+            if (message) {
+                shelf.shelfNote = shelf.importNote = message;
+                shelf.note.text = message;
+                if (shelf.navigationController.topViewController == shelf)
+                    UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, message);
+            }
+            // A manual refresh or folder write might still be completing.
+            if (imported) {
+                if (shelf.busy) shelf.needsCatalogReload = YES;
+                else [shelf refreshShelf];
+            }
+        }];
+    }];
+}
+
 - (void)refreshShelf {
     if (self.busy) return;
+    self.needsCatalogReload = NO;
     [self setShelfBusy:YES];
     self.note.text = @"正在整理书架…";
     __weak WDBookshelfViewController *weakSelf = self;
@@ -307,10 +371,11 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
             shelf.books = rows;
             shelf.folders = folders ?: @[];
             shelf.foldersAvailable = folders != nil;
-            shelf.shelfNote = note;
+            shelf.shelfNote = error ? note : (shelf.importNote ?: note);
             [shelf reloadFolder:shelf.currentFolder[@"folderID"]];
             [shelf.pullRefresh endRefreshing];
             [shelf setShelfBusy:NO];
+            if (shelf.needsCatalogReload) [shelf refreshShelf];
         }];
     }];
 }

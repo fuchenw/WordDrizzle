@@ -26,6 +26,11 @@ NS_ASSUME_NONNULL_BEGIN
              forWord:(NSString *)key
                error:(NSError * _Nullable * _Nullable)error;
 
+// Independent immutable snapshot for a worker. Counts are in 1–5/w/i order.
+// seconds, total, mastered (5), streak, distribution and 90 local days ending
+// today (oldest first); each day includes date, seconds, chars and distribution.
++ (nullable NSDictionary *)statisticsWithError:(NSError * _Nullable * _Nullable)error;
+
 // A refresh may run on a serial worker; only immutable metadata crosses threads.
 // Rows: title, author, chapterCount, bookID, bookURL (absent for sample), and
 // chapterIndex/updatedAt when valid progress exists. Folder errors may accompany a fallback.
@@ -95,6 +100,9 @@ NS_ASSUME_NONNULL_BEGIN
    contextSentence:(nullable NSString *)contextSentence
          chapterID:(NSInteger)chapterID
         charOffset:(NSUInteger)charOffset;
+// Foreground reading deltas only. Splits local midnights in one transaction;
+// immutable slices aggregate by date, retaining the v2 sync history contract.
+- (BOOL)recordReadingAtDate:(NSDate *)start durationSeconds:(NSUInteger)seconds characterCount:(NSUInteger)characters;
 // The paragraph index is derived from the chapter-relative UTF-16 offset, not a screen page.
 - (nullable NSDictionary<NSString *, id> *)readingProgress;
 - (BOOL)saveReadingProgressForChapterID:(NSInteger)chapterID charOffset:(NSUInteger)charOffset;

@@ -111,7 +111,10 @@
 }
 
 - (void)closePreview {
-    if (!self.isBeingDismissed) [self dismissViewControllerAnimated:YES completion:nil];
+    if (self.isBeingDismissed) return;
+    void (^completion)(void) = self.onDismiss;
+    self.onDismiss = nil;
+    [self dismissViewControllerAnimated:YES completion:completion];
 }
 
 - (BOOL)accessibilityPerformEscape {

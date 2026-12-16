@@ -3,6 +3,7 @@
 #import "WDStorage.h"
 #import "WDVocabViewController.h"
 #import "WDSettingsViewController.h"
+#import "WDStatsViewController.h"
 #import "WDBookInbox.h"
 #import "WDBookMedia.h"
 
@@ -612,10 +613,9 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
 }
 
 - (void)showStatistics {
-    NSUInteger opened = 0;
-    for (NSDictionary *book in self.books) if (book[@"chapterIndex"]) ++opened;
-    [self showNotice:@"学习统计" message:[NSString stringWithFormat:
-        @"书架共 %@ 本，其中 %@ 本已有阅读进度。", @(self.books.count), @(opened)]];
+    if (self.busy || self.presentedViewController || self.navigationController.topViewController != self) return;
+    WDStatsViewController *stats = [[WDStatsViewController alloc] initWithCatalogQueue:self.catalogQueue];
+    [self.navigationController pushViewController:stats animated:YES];
 }
 
 - (void)showSettings {

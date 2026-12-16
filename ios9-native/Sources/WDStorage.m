@@ -1059,6 +1059,85 @@ static NSString *WDFolderName(NSString *input, NSError **error)
     return nil;
 }
 
+// Opt-in, bounded English-token estimate. Use the reader's tokenizer and NFC
+// keys, count repetitions, skip very long tokens and never score a clipped word.
+// Space up to 12 chapter openings across the book rather than only its preface.
+static int WDStopEstimate(void *context)
+{
+    BOOL (^stop)(void) = (__bridge BOOL (^)(void))context;
+    return stop();
+}
+
+static NSDictionary *WDSampleWords(sqlite3 *book, BOOL (^stop)(void))
+{
+    NSNumber *last = WDScalar(book, "SELECT MAX(chapter_index) FROM chapters");
+    if (!last || last.unsignedLongLongValue >= INT_MAX) return nil;
+    NSCharacterSet *english = [NSCharacterSet characterSetWithCharactersInString:
+        @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"];
+    NSUInteger windows = MIN(last.unsignedIntegerValue + 1, 12u);
+    sqlite3_stmt *rows = NULL;
+    BOOL ok = sqlite3_prepare_v2(book,
+        "SELECT substr(text,1,4097) FROM paragraphs WHERE chapter_index=?1 ORDER BY para_index LIMIT 128",
+        -1, &rows, NULL) == SQLITE_OK;
+    NSMutableDictionary *counts = [NSMutableDictionary dictionary];
+    for (NSUInteger n = 0; ok && n < windows; n++) {
+        NSInteger chapter = windows == 1 ? 0 : n * last.unsignedLongLongValue / (windows - 1);
+        ok = !stop() && sqlite3_reset(rows) == SQLITE_OK && sqlite3_bind_int64(rows, 1, chapter) == SQLITE_OK;
+        __block NSUInteger left = 3600 / windows;
+        NSUInteger budget = 196608 / windows;
+        while (ok && left && budget) {
+            @autoreleasepool {
+                int result = sqlite3_step(rows);
+                if (result == SQLITE_DONE) break;
+                NSString *text = result == SQLITE_ROW ? WDText(rows, 0) : nil;
+                if (!text || stop()) { ok = NO; break; }
+                NSUInteger length = MIN(MIN(4096u, budget), text.length);
+                if (length < text.length && length)
+                    length = [text rangeOfComposedCharacterSequenceAtIndex:length].location;
+                if (!length && text.length) break;
+                budget -= length;
+                [text enumerateSubstringsInRange:NSMakeRange(0, length) options:NSStringEnumerationByWords
+                    usingBlock:^(NSString *word, NSRange range, NSRange enclosing, BOOL *done) {
+                        if (range.length > 64 || (length < text.length && NSMaxRange(range) >= length)) return;
+                        if ([word rangeOfCharacterFromSet:english].location == NSNotFound) return;
+                        NSString *key = WDWordKey(word);
+                        counts[key] = @([counts[key] unsignedIntegerValue] + 1);
+                        *done = --left == 0;
+                    }];
+            }
+        }
+    }
+    sqlite3_finalize(rows);
+    return ok && !stop() ? [counts copy] : nil;
+}
+
+// Same exact/inflected candidate order and selected-brief-then-book route
+// as the reader. Fetch no definition text. A SQL error invalidates the sample.
+static BOOL WDRankForSample(sqlite3_stmt *external, sqlite3_stmt *local, NSString *word, NSUInteger *rank)
+{
+    NSArray *keys = WDHeadwords(word);
+    sqlite3_stmt *sources[] = {external, local};
+    for (NSUInteger i = 0; i < 2; i++) {
+        sqlite3_stmt *stmt = sources[i];
+        if (!stmt) continue;
+        for (NSString *key in keys) {
+            if (sqlite3_reset(stmt) != SQLITE_OK || !WDBindText(stmt, 1, key)) return NO;
+            int result = sqlite3_step(stmt);
+            if (result == SQLITE_DONE) continue;
+            if (result != SQLITE_ROW) return NO;
+            *rank = WDInteger(stmt, 0).unsignedIntegerValue;
+            return YES;
+        }
+    }
+    return YES;
+}
+
+static NSUInteger WDCurrentLevel(void)
+{
+    NSInteger level = [[NSUserDefaults standardUserDefaults] integerForKey:@"wd.reader.userLevel"];
+    return (level == 2000 || level == 5000 || level == 9000 || level == 15000) ? level : 0;
+}
+
 @interface WDStorage ()
 // A setter on another thread may invalidate the choice, but must not close
 // a reader's handles. Rebuild the route lazily on the reader's own thread.
@@ -1074,6 +1153,115 @@ static NSString *WDFolderName(NSString *input, NSError **error)
     sqlite3 *_briefDB;
     sqlite3_stmt *_sharedBrief, *_bookBrief;
     NSArray<NSDictionary<NSString *, id> *> *_chapters;
+}
+
++ (NSDictionary *)estimateBookID:(NSString *)bookID bookURL:(NSURL *)bookURL
+                       cancelled:(BOOL (^)(void))cancelled error:(NSError **)error
+{
+    if (error) *error = nil;
+    if (!WDBookID(bookID) || cancelled()) return nil;
+    NSUInteger level = WDCurrentLevel();
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 8;
+    BOOL (^stop)(void) = ^BOOL{ return cancelled() || NSProcessInfo.processInfo.systemUptime >= deadline; };
+    NSURL *folder = WDLibrary();
+    sqlite3 *book = WDOpenBook(bookURL ? WDFolder(folder, @"books") : nil, bookURL);
+    if (!book || ![WDMeta(book, @"book_id") isEqualToString:bookID]) {
+        sqlite3_close(book);
+        WDStateError(error, 11, @"书籍已变更，请刷新书架。");
+        return nil;
+    }
+    sqlite3_limit(book, SQLITE_LIMIT_LENGTH, 9 * 1024 * 1024);
+    sqlite3_progress_handler(book, 2000, WDStopEstimate, (__bridge void *)stop);
+    NSDictionary *counts = WDSampleWords(book, stop);
+    if (!counts.count) {
+        sqlite3_close(book);
+        WDStateError(error, 12, counts ? @"抽样段落中没有可评估的英文单词。" : @"抽样中断或书籍不可读，未更新生词率。");
+        return nil;
+    }
+
+    NSArray *files = level ? WDDictionaryFiles() : @[];
+    NSString *choice = [self briefDictionaryIDForCatalog:files];
+    sqlite3 *external = choice ? WDOpenDictionary(WDDictionaryForID(files, choice)[@"url"]) : NULL;
+    if (external) sqlite3_progress_handler(external, 2000, WDStopEstimate, (__bridge void *)stop);
+    sqlite3 *state = stop() ? NULL : WDOpenState(folder, YES);
+    sqlite3_stmt *rated = NULL, *local = NULL, *shared = NULL;
+    const char *lookup = "SELECT freq_rank FROM dictionary WHERE headword=?1";
+    BOOL ok = state && (!choice || external) &&
+        sqlite3_prepare_v2(book, lookup, -1, &local, NULL) == SQLITE_OK &&
+        (!external || sqlite3_prepare_v2(external, lookup, -1, &shared, NULL) == SQLITE_OK) &&
+        sqlite3_prepare_v2(state, "SELECT rating FROM vocab WHERE word_key=?1", -1, &rated, NULL) == SQLITE_OK &&
+        sqlite3_exec(state, "BEGIN", NULL, NULL, NULL) == SQLITE_OK;
+    NSUInteger total = 0, unfamiliar = 0;
+    for (NSString *key in counts) {
+        @autoreleasepool {
+            if (!ok || stop() || sqlite3_reset(rated) != SQLITE_OK || !WDBindText(rated, 1, key)) { ok = NO; break; }
+            int result = sqlite3_step(rated);
+            NSString *rating = result == SQLITE_ROW ? WDText(rated, 0) : nil;
+            if (result != SQLITE_DONE && !WDRating(rating)) { ok = NO; break; }
+            NSUInteger rank = 0, occurrences = [counts[key] unsignedIntegerValue];
+            if (!rating && level && !WDRankForSample(shared, local, key, &rank)) { ok = NO; break; }
+            // 1–4 need review, 5/w/i are mastered or exempt. Unrated and
+            // unranked are potential unknowns, not evidence of comprehension.
+            BOOL candidate = rating ? (rating.integerValue >= 1 && rating.integerValue <= 4) : (!rank || rank > level);
+            total += occurrences;
+            if (candidate) unfamiliar += occurrences;
+        }
+    }
+    sqlite3_finalize(rated);
+    sqlite3_finalize(shared);
+    sqlite3_finalize(local);
+    sqlite3_close(external);
+    sqlite3_close(book);
+    // Do not overwrite folder/cover, progress, ratings or lookup history.
+    // last_opened_at is also the existing v2 book_meta merge clock.
+    ok = ok && total && !stop() && WDCurrentLevel() == level &&
+        WDShelfWrite(state, "INSERT INTO book_meta(book_id) SELECT ?1 WHERE NOT EXISTS "
+            "(SELECT 1 FROM book_meta WHERE book_id=?1)", @[bookID], NO) &&
+        WDShelfWrite(state, "UPDATE book_meta SET vocab_rate=1.0*?2/?3,last_opened_at=MAX(last_opened_at+1,?4) "
+            "WHERE book_id=?1 AND last_opened_at BETWEEN 0 AND ?5",
+            @[bookID, @(unfamiliar), @(total), @(WDNowMilliseconds()), @(WDMaxEpoch - 1)], YES) &&
+        !stop() && sqlite3_exec(state, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+    if (state && !ok) sqlite3_exec(state, "ROLLBACK", NULL, NULL, NULL);
+    sqlite3_close(state);
+    if (!ok) {
+        WDStateError(error, 12, @"体检中断或无法写入书架，未更新生词率。");
+        return nil;
+    }
+    return @{@"total": @(total), @"candidates": @(unfamiliar), @"level": @(level),
+             @"vocabRate": @((double)unfamiliar / total)};
+}
+
++ (BOOL)validateWiFiDictionaryAtURL:(NSURL *)url
+{
+    NSString *temporary = NSTemporaryDirectory();
+    if (!temporary.length || !url.isFileURL ||
+        ![WDRealDirectoryPath(url.URLByDeletingLastPathComponent)
+            isEqualToString:WDRealDirectoryPath([NSURL fileURLWithPath:temporary isDirectory:YES])]) return NO;
+    // Same path, header and shape checks as WDOpenDictionary. Reject views,
+    // virtual tables and extra schema objects before consulting table_info.
+    sqlite3 *db = WDOpenExisting(url, WDDictionaryID, NO);
+    if (!db) return NO;
+    sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 9 * 1024 * 1024);
+    BOOL ok = [WDScalar(db,
+        "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE COALESCE("
+        "tbl_name='dictionary' AND rootpage>0 AND ("
+        "(type='table' AND name='dictionary' AND upper(sql) LIKE 'CREATE TABLE %') OR "
+        "(type='index' AND name IN ('sqlite_autoindex_dictionary_1','dictionary_lemma','dictionary_freq'))),0)=0)") boolValue] &&
+        WDDictionaryShape(db, YES);
+    sqlite3_stmt *check = NULL;
+    ok = ok && sqlite3_prepare_v2(db, "PRAGMA quick_check(1)", -1, &check, NULL) == SQLITE_OK &&
+        sqlite3_step(check) == SQLITE_ROW && [WDText(check, 0) isEqualToString:@"ok"] &&
+        sqlite3_step(check) == SQLITE_DONE;
+    sqlite3_finalize(check);
+    ok = ok && [WDScalar(db,
+        "SELECT EXISTS(SELECT 1 FROM dictionary WHERE typeof(headword)='text' AND "
+        "length(CAST(headword AS BLOB)) BETWEEN 1 AND 4096 AND typeof(lemma)='text' AND "
+        "length(CAST(lemma AS BLOB)) BETWEEN 1 AND 4096 AND typeof(brief_zh)='text' AND "
+        "length(CAST(brief_zh AS BLOB)) BETWEEN 1 AND 512 AND typeof(detail_text)='text' AND "
+        "length(CAST(detail_text AS BLOB)) BETWEEN 1 AND 8388608 AND "
+        "(freq_rank IS NULL OR (typeof(freq_rank)='integer' AND freq_rank>0)))") boolValue];
+    sqlite3_close(db);
+    return ok;
 }
 
 + (nullable NSDictionary *)snapshotV2:(BOOL)v2 error:(NSError **)error

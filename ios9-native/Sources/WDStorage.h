@@ -26,7 +26,22 @@ NS_ASSUME_NONNULL_BEGIN
 // A refresh may run on a serial worker; only immutable metadata crosses threads.
 // Rows: title, author, chapterCount, bookID, bookURL (absent for sample), and
 // chapterIndex/updatedAt when valid progress exists. Folder errors may accompany a fallback.
+// A catalog row can also include progressFraction and vocabRate (both 0…1),
+// coverCached, and folderID. Missing or unresolved folder IDs belong to the root.
 + (NSArray<NSDictionary<NSString *, id> *> *)bookCatalogWithError:(NSError * _Nullable * _Nullable)error;
+
+// Folder rows: folderID, name, sortOrder. Use IDs, not display names, for edits.
+// Shelf operations have their own state connection. nil folderID moves a book
+// to the root; nil bookURL must match the bundled sample's bookID.
++ (nullable NSArray<NSDictionary<NSString *, id> *> *)shelfFoldersWithError:(NSError * _Nullable * _Nullable)error;
++ (BOOL)createFolderNamed:(NSString *)name error:(NSError * _Nullable * _Nullable)error;
++ (BOOL)renameFolderID:(NSString *)folderID name:(NSString *)name error:(NSError * _Nullable * _Nullable)error;
++ (BOOL)deleteFolderID:(NSString *)folderID error:(NSError * _Nullable * _Nullable)error;
++ (BOOL)moveBookID:(NSString *)bookID
+           bookURL:(nullable NSURL *)bookURL
+        toFolderID:(nullable NSString *)folderID
+             error:(NSError * _Nullable * _Nullable)error;
+
 - (nullable instancetype)initWithBookURL:(nullable NSURL *)bookURL
                                   error:(NSError * _Nullable * _Nullable)error NS_DESIGNATED_INITIALIZER;
 - (nullable instancetype)initWithError:(NSError * _Nullable * _Nullable)error;

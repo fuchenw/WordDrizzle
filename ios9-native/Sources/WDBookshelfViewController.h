@@ -2,7 +2,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@interface WDBookshelfViewController : UITableViewController
+@interface WDBookshelfViewController : UIViewController
 @end
 
 NS_ASSUME_NONNULL_END

@@ -395,7 +395,22 @@ static sqlite3_int64 WDNowMilliseconds(void)
     return ms >= (double)WDMaxEpoch ? WDMaxEpoch : (sqlite3_int64)ms;
 }
 
-static NSDictionary *WDCatalogEntry(NSURL *books, NSURL *bookURL, sqlite3 *state)
+// Reuse a single indexed lookup per book. A book may have metadata but no
+// reading anchor (or vice versa). A read-only v1 shelf still shows progress.
+static sqlite3_stmt *WDShelfQuery(sqlite3 *state)
+{
+    if (!state) return NULL;
+    const char *query = WDStateShape(state, NO) ?
+        "SELECT chapter_index,char_offset,updated_at,NULL,NULL,NULL FROM reading_progress WHERE book_id=?1" :
+        "SELECT p.chapter_index,p.char_offset,p.updated_at,f.folder_id,m.cover_cached,m.vocab_rate "
+        "FROM (SELECT ?1 AS id) AS b LEFT JOIN reading_progress AS p ON p.book_id=b.id "
+        "LEFT JOIN book_meta AS m ON m.book_id=b.id LEFT JOIN folders AS f ON f.folder_id=m.folder_id";
+    sqlite3_stmt *statement = NULL;
+    sqlite3_prepare_v2(state, query, -1, &statement, NULL);
+    return statement;
+}
+
+static NSDictionary *WDCatalogEntry(NSURL *books, NSURL *bookURL, sqlite3_stmt *statement)
 {
     sqlite3 *db = WDOpenBook(books, bookURL);
     if (!db) return nil;
@@ -407,19 +422,32 @@ static NSDictionary *WDCatalogEntry(NSURL *books, NSURL *bookURL, sqlite3 *state
     NSMutableDictionary *row = [@{@"bookID": bookID, @"title": title, @"author": author ?: @"",
                                    @"chapterCount": @(chapters.count)} mutableCopy];
     if (bookURL) row[@"bookURL"] = bookURL;
-    sqlite3_stmt *statement = NULL;
-    if (state && sqlite3_prepare_v2(state,
-        "SELECT chapter_index,char_offset,updated_at FROM reading_progress WHERE book_id=?1",
-        -1, &statement, NULL) == SQLITE_OK && WDBindText(statement, 1, bookID) && sqlite3_step(statement) == SQLITE_ROW) {
+    if (statement && WDBindText(statement, 1, bookID) && sqlite3_step(statement) == SQLITE_ROW) {
+        NSString *folderID = WDText(statement, 3);
+        if (folderID.length) row[@"folderID"] = folderID;
+        NSNumber *cover = WDInteger(statement, 4);
+        if (cover && cover.longLongValue <= 1) row[@"coverCached"] = cover;
+        int type = sqlite3_column_type(statement, 5);
+        if (type == SQLITE_FLOAT || type == SQLITE_INTEGER) {
+            double rate = sqlite3_column_double(statement, 5);
+            if (rate >= 0 && rate <= 1) row[@"vocabRate"] = @(rate);
+        }
         NSNumber *index = WDInteger(statement, 0), *offset = WDInteger(statement, 1), *updated = WDInteger(statement, 2);
         if (index && offset && updated && updated.longLongValue <= WDMaxEpoch &&
             index.unsignedLongLongValue < chapters.count &&
             offset.unsignedLongLongValue <= [chapters[index.unsignedIntegerValue][@"char_count"] unsignedLongLongValue]) {
             row[@"chapterIndex"] = index;
             row[@"updatedAt"] = updated;
+            double total = 0, read = offset.doubleValue;
+            for (NSUInteger i = 0; i < chapters.count; ++i) {
+                double length = [chapters[i][@"char_count"] doubleValue];
+                total += length;
+                if (i < index.unsignedIntegerValue) read += length;
+            }
+            if (total > 0) row[@"progressFraction"] = @(MIN(1.0, read / total));
         }
     }
-    sqlite3_finalize(statement);
+    if (statement) sqlite3_reset(statement);
     return [row copy];
 }
 
@@ -704,6 +732,51 @@ static void WDStateError(NSError **error, NSInteger code, NSString *message)
                                         userInfo:@{NSLocalizedDescriptionKey: message}];
 }
 
+// Folder and metadata clocks are also the v2 merge keys. Update them in
+// the same write transaction as each edit, even when the device clock lags.
+static BOOL WDShelfEdit(BOOL (^edit)(sqlite3 *db), NSError **error)
+{
+    if (error) *error = nil;
+    sqlite3 *db = WDOpenState(WDLibrary(), YES);
+    BOOL ok = db && sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK;
+    if (ok) {
+        ok = edit(db) && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+        if (!ok) sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    }
+    sqlite3_close(db);
+    if (!ok) WDStateError(error, 7, @"书架更新失败，请检查名称是否重复或刷新后重试。");
+    return ok;
+}
+
+// Only internal SQL literals and text, NULL or integer parameters.
+static BOOL WDShelfWrite(sqlite3 *db, const char *sql, NSArray *parameters, BOOL requireOne)
+{
+    sqlite3_stmt *stmt = NULL;
+    BOOL ok = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK &&
+              sqlite3_bind_parameter_count(stmt) == (int)parameters.count;
+    for (int i = 0; ok && i < (int)parameters.count; ++i) {
+        id value = parameters[i];
+        if ([value isKindOfClass:[NSNumber class]])
+            ok = sqlite3_bind_int64(stmt, i + 1, [value longLongValue]) == SQLITE_OK;
+        else ok = WDBindText(stmt, i + 1, value == [NSNull null] ? nil : value);
+    }
+    ok = ok && sqlite3_step(stmt) == SQLITE_DONE && (!requireOne || sqlite3_changes(db) == 1);
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+static NSString *WDFolderName(NSString *input, NSError **error)
+{
+    if ([input isKindOfClass:[NSString class]]) {
+        NSString *name = [[input stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+                          precomposedStringWithCanonicalMapping];
+        if (WDNonempty(name) && [name rangeOfCharacterFromSet:[NSCharacterSet controlCharacterSet]].location == NSNotFound)
+            return name;
+    }
+    WDStateError(error, 8, @"请输入有效的文件夹名称。");
+    return nil;
+}
+
 @interface WDStorage ()
 - (BOOL)validChapter:(NSInteger)chapterID offset:(NSUInteger)offset;
 - (nullable NSNumber *)paragraphIndexForChapter:(NSInteger)chapterID offset:(NSUInteger)offset;
@@ -797,6 +870,111 @@ static void WDStateError(NSError **error, NSInteger code, NSString *message)
     return ok;
 }
 
++ (nullable NSArray<NSDictionary<NSString *, id> *> *)shelfFoldersWithError:(NSError **)error
+{
+    if (error) *error = nil;
+    NSURL *library = WDLibrary();
+    sqlite3 *db = WDOpenState(library, NO);
+    // Do not initialize/migrate a fresh installation or legacy DB on a read.
+    if ((!db && WDKind([library URLByAppendingPathComponent:@"user_state.sqlite"]) == WDMissing) ||
+        (db && WDStateShape(db, NO))) {
+        sqlite3_close(db);
+        return @[];
+    }
+    NSArray *folders = db ? WDStateRows(db, @"folders", WDStateFields(@"folders", YES)) : nil;
+    sqlite3_close(db);
+    if (!folders) {
+        WDStateError(error, 9, @"无法读取文件夹，暂时显示所有书籍。");
+        return nil;
+    }
+    NSMutableArray *rows = [NSMutableArray arrayWithCapacity:folders.count];
+    for (NSDictionary *folder in folders) {
+        [rows addObject:@{@"folderID": folder[@"folder_id"], @"name": folder[@"name"],
+                          @"sortOrder": folder[@"sort_order"]}];
+    }
+    return [rows sortedArrayUsingDescriptors:@[
+        [NSSortDescriptor sortDescriptorWithKey:@"sortOrder" ascending:YES],
+        [NSSortDescriptor sortDescriptorWithKey:@"folderID" ascending:YES]
+    ]];
+}
+
++ (BOOL)createFolderNamed:(NSString *)name error:(NSError **)error
+{
+    NSString *title = WDFolderName(name, error);
+    if (!title) return NO;
+    return WDShelfEdit(^BOOL(sqlite3 *db) {
+        return WDShelfWrite(db,
+            "INSERT INTO folders(folder_id,name,sort_order,created_at) "
+            "SELECT ?1,?2,last_order+1,?3 FROM (SELECT COALESCE(MAX(sort_order),-1) AS last_order FROM folders) "
+            "WHERE last_order < ?4 AND NOT EXISTS "
+            "(SELECT 1 FROM folders WHERE name=?2 COLLATE NOCASE)",
+            @[[NSUUID UUID].UUIDString, title, @(WDNowMilliseconds()), @(WDMaxEpoch)], YES);
+    }, error);
+}
+
++ (BOOL)renameFolderID:(NSString *)folderID name:(NSString *)name error:(NSError **)error
+{
+    if (!WDNonempty(folderID)) {
+        WDStateError(error, 10, @"文件夹已失效，请刷新书架。");
+        return NO;
+    }
+    NSString *title = WDFolderName(name, error);
+    if (!title) return NO;
+    return WDShelfEdit(^BOOL(sqlite3 *db) {
+        return WDShelfWrite(db,
+            "UPDATE folders SET name=?2,created_at=MAX(created_at+1,?3) "
+            "WHERE folder_id=?1 AND created_at BETWEEN 0 AND ?4 AND NOT EXISTS "
+            "(SELECT 1 FROM folders WHERE folder_id<>?1 AND name=?2 COLLATE NOCASE)",
+            @[folderID, title, @(WDNowMilliseconds()), @(WDMaxEpoch - 1)], YES);
+    }, error);
+}
+
++ (BOOL)deleteFolderID:(NSString *)folderID error:(NSError **)error
+{
+    if (!WDNonempty(folderID)) {
+        WDStateError(error, 10, @"文件夹已失效，请刷新书架。");
+        return NO;
+    }
+    return WDShelfEdit(^BOOL(sqlite3 *db) {
+        // Include offline books. If even one member could not advance its
+        // sync clock, the guarded delete fails and all changes roll back.
+        return WDShelfWrite(db,
+            "UPDATE book_meta SET folder_id=NULL,last_opened_at=MAX(last_opened_at+1,?2) "
+            "WHERE folder_id=?1 AND last_opened_at BETWEEN 0 AND ?3",
+            @[folderID, @(WDNowMilliseconds()), @(WDMaxEpoch - 1)], NO) &&
+            WDShelfWrite(db, "DELETE FROM folders WHERE folder_id=?1 AND NOT EXISTS "
+                         "(SELECT 1 FROM book_meta WHERE folder_id=?1)", @[folderID], YES);
+    }, error);
+}
+
++ (BOOL)moveBookID:(NSString *)bookID bookURL:(nullable NSURL *)bookURL
+        toFolderID:(nullable NSString *)folderID error:(NSError **)error
+{
+    if ((folderID && !WDNonempty(folderID)) || ![bookID isKindOfClass:[NSString class]] ||
+        !WDBookID(bookID) || (bookURL && ![bookURL isKindOfClass:[NSURL class]])) {
+        WDStateError(error, 11, @"书籍或文件夹已失效，请刷新书架。");
+        return NO;
+    }
+    // The catalog row may predate a replacement or removal of the file.
+    sqlite3 *content = WDOpenBook(bookURL ? WDFolder(WDLibrary(), @"books") : nil, bookURL);
+    BOOL matches = content && [WDMeta(content, @"book_id") isEqualToString:bookID];
+    sqlite3_close(content);
+    if (!matches) {
+        WDStateError(error, 11, @"书籍已变更，请刷新书架。");
+        return NO;
+    }
+    return WDShelfEdit(^BOOL(sqlite3 *db) {
+        // No UPSERT on iOS 9. Preserve an existing cover flag and vocab rate.
+        return WDShelfWrite(db, "INSERT INTO book_meta(book_id) SELECT ?1 WHERE NOT EXISTS "
+                            "(SELECT 1 FROM book_meta WHERE book_id=?1)", @[bookID], NO) &&
+            WDShelfWrite(db,
+                "UPDATE book_meta SET folder_id=?2,last_opened_at=MAX(last_opened_at+1,?3) "
+                "WHERE book_id=?1 AND last_opened_at BETWEEN 0 AND ?4 AND "
+                "(?2 IS NULL OR EXISTS(SELECT 1 FROM folders WHERE folder_id=?2))",
+                @[bookID, folderID ?: [NSNull null], @(WDNowMilliseconds()), @(WDMaxEpoch - 1)], YES);
+    }, error);
+}
+
 + (NSArray<NSDictionary<NSString *, id> *> *)bookCatalogWithError:(NSError **)error
 {
     if (error) *error = nil;
@@ -805,10 +983,11 @@ static void WDStateError(NSError **error, NSInteger code, NSString *message)
     NSArray *files = books ? [[NSFileManager defaultManager] contentsOfDirectoryAtURL:books
         includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:&failure] : nil;
     sqlite3 *state = WDOpenState(folder, NO);
+    sqlite3_stmt *query = WDShelfQuery(state);
     NSMutableDictionary *byID = [NSMutableDictionary dictionary];
     for (NSURL *file in files) {
         @autoreleasepool {
-            NSDictionary *item = WDCatalogEntry(books, file, state);
+            NSDictionary *item = WDCatalogEntry(books, file, query);
             if (item) {
                 NSString *key = item[@"bookID"];
                 NSURL *old = byID[key][@"bookURL"];
@@ -817,7 +996,8 @@ static void WDStateError(NSError **error, NSInteger code, NSString *message)
             }
         }
     }
-    NSDictionary *sample = WDCatalogEntry(nil, nil, state);
+    NSDictionary *sample = WDCatalogEntry(nil, nil, query);
+    sqlite3_finalize(query);
     sqlite3_close(state);
     NSArray *catalog = [byID.allValues sortedArrayUsingDescriptors:@[
         [NSSortDescriptor sortDescriptorWithKey:@"updatedAt" ascending:NO],

@@ -1,6 +1,6 @@
 Package: com.fuchenw.worddrizzle
 Name: WordDrizzle
-Version: 0.6.0
+Version: 0.8.0
 Architecture: iphoneos-arm
 Description: WordDrizzle native offline reader for iPad.
  源码公开，拟采用非商业许可

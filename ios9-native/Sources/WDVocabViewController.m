@@ -80,14 +80,11 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     _definition.font = [UIFont systemFontOfSize:17];
     _definition.backgroundColor = [UIColor colorWithWhite:0.96 alpha:1];
     _definition.editable = NO;
-    _definition.accessibilityIdentifier = @"wd.vocab.definition";
     _definition.accessibilityLabel = @"完整词典释义";
     _ratings = [[UISegmentedControl alloc] initWithItems:[WDReviewFilters() subarrayWithRange:NSMakeRange(1, 7)]];
-    _ratings.accessibilityIdentifier = @"wd.vocab.rate";
     _ratings.tintColor = _word.textColor;
     _jump = [UIButton buttonWithType:UIButtonTypeSystem];
     [_jump setTitle:@"返回原文" forState:UIControlStateNormal];
-    _jump.accessibilityIdentifier = @"wd.vocab.jump";
     _answer = [[UIStackView alloc] initWithArrangedSubviews:@[_definition, _ratings, _jump]];
     _answer.axis = UILayoutConstraintAxisVertical;
     _answer.spacing = 0;
@@ -397,6 +394,7 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     cell.word.accessibilityLabel = [@"词条：" stringByAppendingString:key];
     NSString *source = title.length ? title : (bookID.length ? @"原书不在书架" : @"未关联书籍");
     cell.book.text = [NSString stringWithFormat:@"查词 %@ 次 · %@", row[@"lookup_count"] ?: @0, source];
+    [cell.speech identifyVocabularyRow:path.row];
     [cell.speech setWord:key sentence:sentence];
     cell.sentence.text = sentence.length ? sentence : @"暂无原句";
     cell.meaning.hidden = !showBrief;
@@ -416,6 +414,9 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     cell.word.accessibilityHint = self.quiz.on ? (expanded ? @"点按收起答案" : @"点按揭晓答案") : @"点按返回原文";
     cell.answer.hidden = !expanded;
     cell.answer.accessibilityElementsHidden = !expanded;
+    cell.definition.accessibilityIdentifier = [NSString stringWithFormat:@"wd.vocab.definition.%ld", (long)path.row];
+    cell.ratings.accessibilityIdentifier = [NSString stringWithFormat:@"wd.vocab.rate.%ld", (long)path.row];
+    cell.jump.accessibilityIdentifier = [NSString stringWithFormat:@"wd.vocab.jump.%ld", (long)path.row];
     cell.definition.text = expanded ? self.definition : nil;
     cell.definition.accessibilityValue = expanded ? self.definition : nil;
     cell.definition.contentOffset = CGPointZero;

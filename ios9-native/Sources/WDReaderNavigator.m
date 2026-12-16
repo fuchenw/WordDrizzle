@@ -239,6 +239,7 @@ forRowAtIndexPath:(NSIndexPath *)path {
     cell.accessoryType = checked ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
     cell.accessibilityIdentifier = [NSString stringWithFormat:@"wd.%@.row.%ld", kind, (long)path.row];
     cell.accessibilityLabel = detail.length ? [NSString stringWithFormat:@"%@，%@", title, detail] : title;
+    cell.accessibilityTraits = UIAccessibilityTraitButton | (checked ? UIAccessibilityTraitSelected : 0);
     cell.accessibilityValue = checked ? (marks ? @"当前位置" : @"当前章节") : nil;
     return cell;
 }

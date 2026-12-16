@@ -187,6 +187,7 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
         self.titleLine.text = row[@"name"];
         self.author.text = [NSString stringWithFormat:@"%@ 本书", row[@"count"]];
         self.progress.text = @"打开文件夹  ›";
+        self.rate.accessibilityLabel = nil;
         [self.rate setTitle:nil forState:UIControlStateNormal];
         self.accessibilityIdentifier = [NSString stringWithFormat:@"wd.shelf.folder.%ld", (long)index];
         self.accessibilityLabel = [NSString stringWithFormat:@"文件夹 %@，%@", self.titleLine.text, self.author.text];
@@ -202,6 +203,7 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
         self.progress.text = fraction ? [progress stringByAppendingFormat:@" · %.0f%%", fraction.doubleValue * 100] : progress;
         NSString *label = rate ? [NSString stringWithFormat:@"上次预估生词率 %.1f%% · 重测", rate.doubleValue * 100] :
             @"抽样预估生词率";
+        self.rate.accessibilityLabel = label;
         [self.rate setTitle:label forState:UIControlStateNormal];
         self.accessibilityIdentifier = [NSString stringWithFormat:@"wd.shelf.book.%ld", (long)index];
         self.accessibilityLabel = [NSString stringWithFormat:@"打开《%@》，%@，%@，%@",

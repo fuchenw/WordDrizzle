@@ -50,6 +50,7 @@ static AVSpeechSynthesisVoice *WDInstalledVoice(void) {
 @interface WDOfflineSpeech ()
 @property (nonatomic, strong) UIButton *wordButton;
 @property (nonatomic, strong) UIButton *sentenceButton;
+@property (nonatomic, strong) UIButton *stopButton;
 @property (nonatomic, copy) NSString *wordText;
 @property (nonatomic, copy) NSString *sentenceText;
 @property (nonatomic) BOOL excerpt;
@@ -64,7 +65,8 @@ static __weak WDOfflineSpeech *speaker;
     WDOfflineSpeech *row = [[self alloc] initWithFrame:CGRectZero];
     row.wordButton = [row addButton:@"朗读单词" identifier:@"wd.speech.word" action:@selector(speak:)];
     row.sentenceButton = [row addButton:@"朗读原句" identifier:@"wd.speech.sentence" action:@selector(speak:)];
-    [row addButton:@"停止" identifier:@"wd.speech.stop" action:@selector(stopPlayback)];
+    row.stopButton = [row addButton:@"停止" identifier:@"wd.speech.stop" action:@selector(stopPlayback)];
+    row.stopButton.accessibilityLabel = @"停止朗读";
     row.distribution = UIStackViewDistributionFillEqually;
     row.spacing = 4;
     NSLayoutConstraint *height = [row.heightAnchor constraintEqualToConstant:44];
@@ -85,7 +87,15 @@ static __weak WDOfflineSpeech *speaker;
     return button;
 }
 
+- (void)identifyVocabularyRow:(NSInteger)row {
+    self.wordButton.accessibilityIdentifier = [NSString stringWithFormat:@"wd.vocab.speech.word.%ld", (long)row];
+    self.sentenceButton.accessibilityIdentifier = [NSString stringWithFormat:@"wd.vocab.speech.sentence.%ld", (long)row];
+    self.stopButton.accessibilityIdentifier = [NSString stringWithFormat:@"wd.vocab.speech.stop.%ld", (long)row];
+}
+
 - (void)resetTitles {
+    self.wordButton.accessibilityLabel = @"朗读单词";
+    self.sentenceButton.accessibilityLabel = self.excerpt ? @"朗读原句节选" : @"朗读原句";
     [self.wordButton setTitle:@"朗读单词" forState:UIControlStateNormal];
     [self.sentenceButton setTitle:self.excerpt ? @"朗读节选" : @"朗读原句"
                          forState:UIControlStateNormal];
@@ -109,6 +119,7 @@ static __weak WDOfflineSpeech *speaker;
     AVSpeechSynthesisVoice *voice = WDInstalledVoice();
     if (voice && !player) player = [[AVSpeechSynthesizer alloc] init];
     if (!voice || !player) {
+        button.accessibilityLabel = button == self.wordButton ? @"单词朗读不可用" : @"原句朗读不可用";
         [button setTitle:@"语音不可用" forState:UIControlStateNormal];
         UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, @"英语语音不可用，请检查系统已安装的语音。");
         return;

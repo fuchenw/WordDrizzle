@@ -7,7 +7,8 @@ APPLICATION_NAME = WordDrizzle
 WordDrizzle_FILES = Sources/main.m Sources/AppDelegate.m Sources/WDStorage.m \
     Sources/WDBookshelfViewController.m Sources/WDTextLayout.m \
     Sources/WDGlossLayoutManager.m Sources/WDReaderViewController.m Sources/WDBenchLogger.m \
-    Sources/WDVocabViewController.m Sources/WDExchange.m
+    Sources/WDVocabViewController.m Sources/WDExchange.m \
+    Sources/WDSettingsViewController.m Sources/WDSettingsExchange.m
 WordDrizzle_FRAMEWORKS = Foundation UIKit CoreGraphics
 WordDrizzle_LIBRARIES = sqlite3
 WordDrizzle_CFLAGS = -fobjc-arc

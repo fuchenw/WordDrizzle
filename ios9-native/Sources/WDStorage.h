@@ -56,8 +56,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable NSDictionary<NSString *, id> *)summaryForWord:(NSString *)word;
 
 - (nullable NSString *)ratingForWord:(NSString *)word;
-// Only 1–5 ratings for canonical phrase keys in the reader's current viewport buffer.
-- (NSDictionary<NSString *, NSString *> *)ratingsForPhraseKeys:(NSArray<NSString *> *)keys;
+// Canonical phrase keys in the reader viewport: 1–5, with w/i only on explicit opt-in.
+- (NSDictionary<NSString *, NSString *> *)ratingsForPhraseKeys:(NSArray<NSString *> *)keys includeHiddenRatings:(BOOL)includeHiddenRatings;
 - (BOOL)saveRating:(NSString *)rating
            forWord:(NSString *)word
    contextSentence:(nullable NSString *)contextSentence

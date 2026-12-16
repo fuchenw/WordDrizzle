@@ -1,4 +1,5 @@
 #import "WDReaderViewController.h"
+#import "WDSettingsViewController.h"
 #import "WDStorage.h"
 #import "WDTextLayout.h"
 #import "WDBenchLogger.h"
@@ -11,29 +12,6 @@ static NSArray<NSString *> *WDRatings(void) {
 
 static NSArray<NSNumber *> *WDWordLevels(void) {
     return @[@0, @2000, @5000, @9000, @15000];
-}
-
-// Each row is ordered like the Web palette: WordLevel 0–4 or rating 1–5.
-// The first row keeps the native blue / multicolor defaults.
-static const unsigned int WDFrequencyRGB[3][5] = {
-    {0xDBEAFE, 0xBFDBFE, 0x93C5FD, 0x60A5FA, 0x3B82F6},
-    {0xDCFCE7, 0xBBF7D0, 0x86EFAC, 0x4ADE80, 0x22C55E},
-    {0xBFDBFE, 0x93C5FD, 0xFCD34D, 0xFB923C, 0xF87171}
-};
-static const unsigned int WDVocabRGB[3][5] = {
-    {0xDB2121, 0xDB9021, 0xB6DB21, 0x46DB21, 0x21DB6B},
-    {0x34593D, 0x468C4B, 0x7DA66A, 0xC6D99C, 0xEDF2C2},
-    {0x013F99, 0x016AB3, 0x028FC7, 0x20ACD3, 0x80CBE1}
-};
-
-static NSArray<UIColor *> *WDPaletteColors(const unsigned int *row, CGFloat opacity) {
-    NSMutableArray *colors = [NSMutableArray arrayWithCapacity:5];
-    for (NSUInteger i = 0; i < 5; ++i) {
-        unsigned int rgb = row[i];
-        [colors addObject:[UIColor colorWithRed:(rgb >> 16) / 255.0
-            green:((rgb >> 8) & 255) / 255.0 blue:(rgb & 255) / 255.0 alpha:opacity]];
-    }
-    return colors;
 }
 
 static BOOL WDHasASCIILetter(NSString *word) {
@@ -197,7 +175,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
 @property (nonatomic) NSInteger frequencyPalette;
 @property (nonatomic) NSInteger vocabPalette;
 @property (nonatomic, copy) NSArray<UIColor *> *frequencyColors;
-@property (nonatomic, copy) NSArray<UIColor *> *vocabColors;
+@property (nonatomic, copy) NSDictionary<NSString *, UIColor *> *vocabColors;
 @property (nonatomic) CGFloat clearance;
 @property (nonatomic, copy, nullable) NSString *lookupKey;
 @property (nonatomic, strong, nullable) NSNumber *pendingRestore;
@@ -253,8 +231,8 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.glossSize = size >= 0 && size <= 2 ? size : 1;
     NSInteger freq = [defaults integerForKey:@"wd.reader.frequencyPalette"];
     NSInteger vocab = [defaults integerForKey:@"wd.reader.vocabPalette"];
-    self.frequencyPalette = freq >= 0 && freq <= 2 ? freq : 0;
-    self.vocabPalette = vocab >= 0 && vocab <= 2 ? vocab : 0;
+    self.frequencyPalette = (freq >= 0 && freq <= 2) || (freq == 3 && WDSettingsCustomPalette(NO)) ? freq : 0;
+    self.vocabPalette = (vocab >= 0 && vocab <= 2) || (vocab == 3 && WDSettingsCustomPalette(YES)) ? vocab : 0;
     self.summaries = [[NSCache alloc] init];
     self.summaries.countLimit = 1500;
     [self buildToolbar];
@@ -602,9 +580,13 @@ static NSString *WDDefinition(NSDictionary *entry) {
             selected:(NSInteger)[WDWordLevels() indexOfObject:@(self.userLevel)] action:@selector(changeLevel:) to:stack];
     [self addSetting:@"译文字号" key:@"wd.reader.glossSize" choices:@[@"小", @"中", @"大"]
             selected:self.glossSize action:@selector(changeGlossSize:) to:stack];
-    [self addSetting:@"词频配色" key:@"wd.reader.frequencyPalette" choices:@[@"经典蓝", @"翠绿", @"日落"]
+    NSArray *frequencyOptions = @[@"经典蓝", @"翠绿", @"日落"];
+    NSArray *vocabOptions = @[@"经典彩", @"清新绿", @"研读蓝"];
+    if (WDSettingsCustomPalette(NO)) frequencyOptions = [frequencyOptions arrayByAddingObject:@"自定义"];
+    if (WDSettingsCustomPalette(YES)) vocabOptions = [vocabOptions arrayByAddingObject:@"自定义"];
+    [self addSetting:@"词频配色" key:@"wd.reader.frequencyPalette" choices:frequencyOptions
             selected:self.frequencyPalette action:@selector(changePalette:) to:stack];
-    [self addSetting:@"生词配色" key:@"wd.reader.vocabPalette" choices:@[@"经典彩", @"清新绿", @"研读蓝"]
+    [self addSetting:@"生词配色" key:@"wd.reader.vocabPalette" choices:vocabOptions
             selected:self.vocabPalette action:@selector(changePalette:) to:stack];
     panel.preferredContentSize = CGSizeMake(500, 20 + 56 * stack.arrangedSubviews.count);
     [NSLayoutConstraint activateConstraints:@[
@@ -633,16 +615,29 @@ static NSString *WDDefinition(NSDictionary *entry) {
 }
 
 - (void)refreshPalettes {
-    // Cache ten composed colors, not a UIColor allocation per word on every scroll.
+    // Resolve the shared settings once, not once per word on every scroll.
     CGFloat freqAlpha = self.theme == 2 ? 0.25 : self.theme == 1 ? 0.56 : 0.52;
     CGFloat vocabAlpha = self.theme == 2 ? 0.25 : self.theme == 1 ? 0.35 : 0.33;
-    self.frequencyColors = WDPaletteColors(WDFrequencyRGB[self.frequencyPalette], freqAlpha);
-    self.vocabColors = WDPaletteColors(WDVocabRGB[self.vocabPalette], vocabAlpha);
+    NSMutableArray *frequency = [NSMutableArray arrayWithCapacity:5];
+    for (NSString *hex in WDSettingsPalette(NO, self.frequencyPalette))
+        [frequency addObject:[WDSettingsColor(hex) colorWithAlphaComponent:freqAlpha]];
+    self.frequencyColors = frequency;
+
+    NSArray *grades = WDRatings();
+    NSArray *palette = WDSettingsPalette(YES, self.vocabPalette);
+    NSMutableDictionary *colors = [NSMutableDictionary dictionaryWithCapacity:palette.count];
+    for (NSUInteger i = 0; i < palette.count; ++i) {
+        // Presets omit w/i. A custom "transparent" entry is also absent, so it
+        // cannot displace a visible shorter phrase during overlap resolution.
+        UIColor *color = WDSettingsColor(palette[i]);
+        if (color) colors[grades[i]] = [color colorWithAlphaComponent:vocabAlpha];
+    }
+    self.vocabColors = colors;
 }
 
 - (void)changePalette:(UISegmentedControl *)sender {
     NSInteger index = sender.selectedSegmentIndex;
-    if (index < 0 || index > 2) return;
+    if (index < 0 || index > 3 || (NSUInteger)index >= sender.numberOfSegments) return;
     NSString *key = sender.accessibilityIdentifier;
     if ([key isEqualToString:@"wd.reader.frequencyPalette"]) self.frequencyPalette = index;
     else if ([key isEqualToString:@"wd.reader.vocabPalette"]) self.vocabPalette = index;
@@ -766,8 +761,9 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.chapterEndButton.backgroundColor = [self.lookupCard.tintColor colorWithAlphaComponent:0.10];
     self.reader.contentInset = UIEdgeInsetsZero;
     [self updateGlossMetrics];
-    self.glossLayout.glossColor = night ? [UIColor colorWithRed:0.59 green:0.82 blue:0.78 alpha:1] :
-        [UIColor colorWithRed:0.09 green:0.30 blue:0.25 alpha:1];
+    UIColor *gloss = WDSettingsColor([[NSUserDefaults standardUserDefaults] stringForKey:@"wd.reader.glossColor"]);
+    self.glossLayout.glossColor = gloss ?: (night ? [UIColor colorWithRed:0.59 green:0.82 blue:0.78 alpha:1] :
+        [UIColor colorWithRed:0.09 green:0.30 blue:0.25 alpha:1]);
     UIFont *font = [UIFont fontWithName:@"Georgia" size:self.pointSize] ?: [UIFont systemFontOfSize:self.pointSize];
     if (self.body.length) {
         [self.body addAttributes:@{NSFontAttributeName:font, NSForegroundColorAttributeName:ink} range:NSMakeRange(0, self.body.length)];
@@ -1065,10 +1061,10 @@ static NSString *WDDefinition(NSDictionary *entry) {
     if (!hidden && gloss.length) [self.body addAttribute:WDGlossAttributeName value:gloss range:range];
     else [self.body removeAttribute:WDGlossAttributeName range:range];
 
-    UIColor *color = nil;
-    if (rated && self.layers[2].selected && !hidden) {
-        color = self.vocabColors[rating.integerValue - 1];
-    } else if (!rated && !hidden && self.layers[1].selected && rank > 0) {
+    // Custom w/i backgrounds are opt-in only. Neither rank nor translation
+    // becomes visible for those words, even if the vocabulary layer is off.
+    UIColor *color = rating.length && self.layers[2].selected ? self.vocabColors[rating] : nil;
+    if (!rated && !hidden && self.layers[1].selected && rank > 0) {
         // A saved rating owns its layer even when the user turns that layer off.
         NSUInteger band = rank <= 2000 ? 0 : rank <= 5000 ? 1 : rank <= 9000 ? 2 : rank <= 15000 ? 3 : 4;
         color = self.frequencyColors[band];
@@ -1096,14 +1092,15 @@ static NSString *WDDefinition(NSDictionary *entry) {
             [buckets[j - i - 1] addObject:@[phrase, [NSValue valueWithRange:span]]];
         }
     }
-    NSDictionary *ratings = [self.storage ratingsForPhraseKeys:candidates.array];
+    BOOL includeHidden = self.vocabColors[@"w"] || self.vocabColors[@"i"];
+    NSDictionary *ratings = [self.storage ratingsForPhraseKeys:candidates.array includeHiddenRatings:includeHidden];
     if (!ratings.count) return @{};
     NSMutableDictionary *matches = [NSMutableDictionary dictionary];
     NSMutableIndexSet *used = [NSMutableIndexSet indexSet];
     for (NSArray *bucket in buckets.reverseObjectEnumerator) {
         for (NSArray *pair in bucket) {
             NSString *rating = ratings[pair[0]];
-            if (!rating) continue;
+            if (!rating || !self.vocabColors[rating]) continue;
             NSRange span = [pair[1] rangeValue];
             if ([used intersectsIndexesInRange:span]) continue;
             [used addIndexesInRange:span];
@@ -1179,10 +1176,8 @@ static NSString *WDDefinition(NSDictionary *entry) {
     if (collect) self.phraseHighlights = [self phraseMatches:keys ranges:ranges];
     if (self.layers[2].selected) {
         for (NSValue *span in self.phraseHighlights) {
-            NSInteger grade = self.phraseHighlights[span].integerValue;
-            if (grade >= 1 && grade <= 5)
-                [self.body addAttribute:NSBackgroundColorAttributeName value:self.vocabColors[grade - 1]
-                    range:span.rangeValue];
+            UIColor *color = self.vocabColors[self.phraseHighlights[span]];
+            if (color) [self.body addAttribute:NSBackgroundColorAttributeName value:color range:span.rangeValue];
         }
     }
     [self.body endEditing];

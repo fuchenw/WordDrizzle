@@ -1131,7 +1131,7 @@ static NSString *WDFolderName(NSString *input, NSError **error)
     return result;
 }
 
-- (NSDictionary<NSString *, NSString *> *)ratingsForPhraseKeys:(NSArray<NSString *> *)keys
+- (NSDictionary<NSString *, NSString *> *)ratingsForPhraseKeys:(NSArray<NSString *> *)keys includeHiddenRatings:(BOOL)includeHiddenRatings
 {
     if (!_state || !keys.count) return @{};
     // Reuse one bounded primary-key query. Clear bindings so an incomplete last
@@ -1139,7 +1139,8 @@ static NSString *WDFolderName(NSString *input, NSError **error)
     NSUInteger width = MIN(keys.count, 128u);
     NSMutableString *sql = [NSMutableString stringWithString:@"SELECT word_key,rating FROM vocab WHERE word_key IN (?"];
     for (NSUInteger i = 1; i < width; ++i) [sql appendString:@",?"];
-    [sql appendString:@") AND rating IN ('1','2','3','4','5')"];
+    [sql appendString:includeHiddenRatings ? @") AND rating IN ('1','2','3','4','5','w','i')"
+                                           : @") AND rating IN ('1','2','3','4','5')"];
 
     sqlite3_stmt *statement = NULL;
     BOOL ok = sqlite3_prepare_v2(_state, sql.UTF8String, -1, &statement, NULL) == SQLITE_OK;

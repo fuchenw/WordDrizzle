@@ -4,6 +4,7 @@
 #import "WDVocabViewController.h"
 #import "WDSettingsViewController.h"
 #import "WDBookInbox.h"
+#import "WDBookMedia.h"
 
 static UIColor *WDShelfColor(unsigned rgb) {
     return [UIColor colorWithRed:(rgb >> 16) / 255.0 green:((rgb >> 8) & 255) / 255.0
@@ -18,6 +19,7 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
 @interface WDShelfCard : UIView
 @property (nonatomic) BOOL night;
 @property (nonatomic) BOOL folder;
+@property (nonatomic, strong) UIImage *thumbnail;
 @end
 
 @implementation WDShelfCard
@@ -32,14 +34,22 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
     [card stroke];
     CGRect cover = CGRectMake(1, 1, self.bounds.size.width - 2, 126);
     [WDShelfColor(self.night ? 0x334155 : 0xEEF2F7) setFill];
-    [[UIBezierPath bezierPathWithRoundedRect:cover
-        byRoundingCorners:UIRectCornerTopLeft | UIRectCornerTopRight cornerRadii:CGSizeMake(11, 11)] fill];
+    UIBezierPath *clip = [UIBezierPath bezierPathWithRoundedRect:cover
+        byRoundingCorners:UIRectCornerTopLeft | UIRectCornerTopRight cornerRadii:CGSizeMake(11, 11)];
+    [clip fill];
 
     CGFloat x = floor(CGRectGetMidX(cover));
     if (self.folder) {
         [WDAccent(self.night) setFill];
         [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(x - 27, 44, 23, 16) cornerRadius:4] fill];
         [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(x - 27, 50, 54, 34) cornerRadius:4] fill];
+    } else if (self.thumbnail) {
+        CGSize size = self.thumbnail.size;
+        CGFloat scale = MIN(cover.size.width / size.width, cover.size.height / size.height);
+        CGFloat w = size.width * scale, h = size.height * scale;
+        [clip addClip];
+        [self.thumbnail drawInRect:CGRectMake(CGRectGetMidX(cover) - w / 2,
+            CGRectGetMidY(cover) - h / 2, w, h)];
     } else {
         [WDShelfColor(0x94A3B8) setStroke];
         UIBezierPath *book = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(x - 17, 41, 34, 46)
@@ -57,6 +67,8 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
 @interface WDShelfCell : UICollectionViewCell
 @property (nonatomic, strong) UILabel *titleLine, *author, *progress, *rate;
 @property (nonatomic, strong) UIButton *move;
+@property (nonatomic, strong) NSOperation *coverRequest;
+@property (nonatomic) NSUInteger coverGeneration;
 @end
 
 @implementation WDShelfCell
@@ -108,12 +120,43 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
     return YES;
 }
 
+- (void)clearCover {
+    ++_coverGeneration;
+    [self.coverRequest cancel];
+    self.coverRequest = nil;
+    WDShelfCard *card = (WDShelfCard *)self.backgroundView;
+    card.thumbnail = nil;
+    self.move.backgroundColor = UIColor.clearColor;
+    [card setNeedsDisplay];
+}
+
+- (void)prepareForReuse {
+    [super prepareForReuse];
+    [self clearCover];
+}
+
 - (void)display:(NSDictionary *)row index:(NSInteger)index night:(BOOL)night movable:(BOOL)movable {
     BOOL folder = !row[@"bookID"];
     WDShelfCard *card = (WDShelfCard *)self.backgroundView;
     card.night = night;
     card.folder = folder;
-    [card setNeedsDisplay];
+    [self clearCover];
+    if (!folder && row[@"coverAssetID"]) {
+        // A catalog reload can rebind the same cell and book ID to a different file.
+        NSUInteger generation = self.coverGeneration;
+        NSUInteger pixels = (NSUInteger)ceil(MAX(126, self.bounds.size.width) * self.contentScaleFactor);
+        __weak WDShelfCell *weakCell = self;
+        self.coverRequest = [WDBookMedia loadCoverForBook:row maxPixelSize:pixels completion:^(UIImage *image) {
+            WDShelfCell *cell = weakCell;
+            if (!cell || cell.coverGeneration != generation) return;
+            cell.coverRequest = nil;
+            if (!image || image.size.width <= 0 || image.size.height <= 0) return;
+            WDShelfCard *target = (WDShelfCard *)cell.backgroundView;
+            target.thumbnail = image;
+            cell.move.backgroundColor = WDShelfColor(target.night ? 0x1F2937 : 0xFFFFFF);
+            [target setNeedsDisplay];
+        }];
+    }
     self.titleLine.textColor = WDInk(night);
     self.author.textColor = self.rate.textColor = WDSecondary(night);
     self.progress.textColor = self.move.tintColor = WDAccent(night);

@@ -2,6 +2,8 @@
 #import "WDSettingsViewController.h"
 #import "WDStorage.h"
 #import "WDTextLayout.h"
+#import "WDBookMedia.h"
+#import "WDImagePreviewViewController.h"
 #import "WDBenchLogger.h"
 #import "WDGlossLayoutManager.h"
 #import <math.h>
@@ -126,7 +128,28 @@ static NSString *WDDefinition(NSDictionary *entry) {
 }
 @end
 
-@interface WDReaderViewController () <UITextViewDelegate, UIPopoverPresentationControllerDelegate, NSLayoutManagerDelegate>
+// An off-screen illustration owns neither a decoded bitmap nor a pending job.
+@interface WDReaderPicture : UIButton
+@property(nonatomic, strong) NSOperation *request;
+@property(nonatomic, copy) NSString *assetID;
+@property(nonatomic) NSUInteger pixels;
+@end
+@implementation WDReaderPicture
+- (void)dealloc { [_request cancel]; }
+@end
+
+// A swipe that starts on an image should scroll the chapter, not pin a button.
+@interface WDChapterView : UITextView
+@end
+@implementation WDChapterView
+- (BOOL)touchesShouldCancelInContentView:(UIView *)view {
+    return [view isKindOfClass:[WDReaderPicture class]] || [super touchesShouldCancelInContentView:view];
+}
+@end
+
+@interface WDReaderViewController () <UITextViewDelegate, UIPopoverPresentationControllerDelegate, NSLayoutManagerDelegate, UIGestureRecognizerDelegate>
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, WDReaderPicture *> *pictureViews;
+@property (nonatomic, strong, nullable) NSNumber *openingSourceIndex;
 @property (nonatomic, strong) WDStorage *storage;
 @property (nonatomic, copy) NSArray<NSDictionary<NSString *, id> *> *chapters;
 @property (nonatomic) NSUInteger currentChapter;
@@ -211,7 +234,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
                                                expectedLength:length];
     if (!_initialLayout || [_initialLayout.text rangeOfComposedCharacterSequenceAtIndex:offset].location != offset) return nil;
     _currentChapter = chapterIndex;
-    _pendingRestore = @(offset);
+    _openingSourceIndex = @(offset);
     return self;
 }
 
@@ -244,7 +267,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
     NSTextContainer *container = [[NSTextContainer alloc] initWithSize:CGSizeMake(0, CGFLOAT_MAX)];
     container.widthTracksTextView = YES;
     [self.glossLayout addTextContainer:container];
-    UITextView *reader = [[UITextView alloc] initWithFrame:CGRectZero textContainer:container];
+    UITextView *reader = [[WDChapterView alloc] initWithFrame:CGRectZero textContainer:container];
     reader.translatesAutoresizingMaskIntoConstraints = NO;
     reader.editable = NO;
     reader.delegate = self;
@@ -252,8 +275,10 @@ static NSString *WDDefinition(NSDictionary *entry) {
     reader.backgroundColor = [UIColor clearColor];
     reader.accessibilityLabel = @"章节正文";
     reader.accessibilityIdentifier = @"wd.reader";
-    [reader addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self
-                                                                          action:@selector(didTapReader:)]];
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(didTapReader:)];
+    tap.delegate = self;
+    [reader addGestureRecognizer:tap];
+    self.pictureViews = [NSMutableDictionary dictionary];
     [self.view addSubview:reader];
     self.reader = reader;
     [self applyTapPaging:[defaults boolForKey:@"wd.reader.tapPaging"]];
@@ -296,7 +321,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
         for (NSUInteger i = 0; i < self.chapters.count; ++i) {
             if ([self.chapters[i][@"chapter_index"] isEqual:savedID]) {
                 openIndex = i;
-                self.pendingRestore = savedOffset;
+                self.openingSourceIndex = savedOffset;
                 self.savedChapterID = savedID;
                 self.savedOffset = savedOffset.unsignedIntegerValue;
                 break;
@@ -306,6 +331,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
     // A vocabulary jump or saved chapter (even chapter zero) takes priority.
     if (!self.initialLayout && !self.savedChapterID) {
         while (openIndex < self.chapters.count && ![self.chapters[openIndex][@"char_count"] unsignedIntegerValue]) {
+            if ([WDBookMedia placementsInStorage:self.storage chapter:(NSInteger)openIndex].count) break;
             ++openIndex;
         }
     }
@@ -319,15 +345,15 @@ static NSString *WDDefinition(NSDictionary *entry) {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
-- (NSUInteger)visibleAnchor {
+- (NSUInteger)visibleDisplayAnchor {
     if (self.restoredAnchor && fabs(self.reader.contentOffset.y - self.restoredY) < 0.5)
         return self.restoredAnchor.unsignedIntegerValue;
-    return [self.chapterLayout firstVisibleUTF16IndexInTextView:self.reader];
+    return [self.chapterLayout firstVisibleDisplayIndexInTextView:self.reader];
 }
 
 - (void)rememberAnchor {
     if (!self.pendingRestore && self.body.length && !CGRectIsEmpty(self.reader.bounds)) {
-        NSUInteger anchor = [self visibleAnchor];
+        NSUInteger anchor = [self visibleDisplayAnchor];
         if (anchor != NSNotFound) self.pendingRestore = @(anchor);
     }
 }
@@ -341,7 +367,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
         self.restoredAnchor = nil;
         if (anchor < self.body.length) {
             [self.reader layoutIfNeeded];
-            [self.chapterLayout revealUTF16Index:anchor inTextView:self.reader];
+            [self.chapterLayout revealDisplayIndex:anchor inTextView:self.reader];
             CGRect line = [self lineAtAnchor:anchor];
             if (!CGRectIsEmpty(line)) {
                 CGFloat y = CGRectGetMinY(line);
@@ -696,7 +722,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
 
 - (CGRect)lineAtAnchor:(NSUInteger)anchor {
     if (anchor >= self.body.length) return CGRectZero;
-    NSRange chars = [self.chapterLayout.text rangeOfComposedCharacterSequenceAtIndex:anchor];
+    NSRange chars = [self.body.string rangeOfComposedCharacterSequenceAtIndex:anchor];
     NSRange glyphs = [self.glossLayout glyphRangeForCharacterRange:chars actualCharacterRange:NULL];
     if (!glyphs.length || glyphs.location == NSNotFound) return CGRectZero;
     return [self.glossLayout lineFragmentRectForGlyphAtIndex:glyphs.location effectiveRange:NULL];
@@ -715,7 +741,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
 - (void)changeGlossSize:(UISegmentedControl *)sender {
     NSInteger size = sender.selectedSegmentIndex;
     if (size < 0 || size > 2 || size == self.glossSize) return;
-    NSUInteger anchor = self.pendingRestore || !self.body.length ? NSNotFound : [self visibleAnchor];
+    NSUInteger anchor = self.pendingRestore || !self.body.length ? NSNotFound : [self visibleDisplayAnchor];
     CGRect oldLine = [self lineAtAnchor:anchor];
     CGFloat within = self.reader.contentOffset.y - self.reader.textContainerInset.top - CGRectGetMinY(oldLine);
     self.glossSize = size;
@@ -733,7 +759,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
         CGFloat top = CGRectGetMinY(line) + self.reader.textContainerInset.top;
         [self placeGlossAnchorAtY:top + MIN(within, CGRectGetHeight(line) - 1)];
         if (self.restoredAnchor) self.restoredY = self.reader.contentOffset.y;
-        else if ([self.chapterLayout firstVisibleUTF16IndexInTextView:self.reader] != anchor)
+        else if ([self.chapterLayout firstVisibleDisplayIndexInTextView:self.reader] != anchor)
             [self placeGlossAnchorAtY:top + 1];
     }
     self.preparing = NO;
@@ -905,6 +931,74 @@ static NSString *WDDefinition(NSDictionary *entry) {
     ]];
 }
 
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture shouldReceiveTouch:(UITouch *)touch {
+    for (UIView *view = touch.view; view && view != self.reader; view = view.superview)
+        if ([view isKindOfClass:[WDReaderPicture class]]) return NO;
+    return YES;
+}
+
+- (void)previewPicture:(WDReaderPicture *)button {
+    UIImage *image = button.currentImage;
+    if (!image || self.presentedViewController || self.rotating) return;
+    [self hideLookup];
+    [self presentViewController:[[WDImagePreviewViewController alloc] initWithImage:image
+                           assetID:button.assetID storage:self.storage]
+                       animated:YES completion:nil];
+}
+
+- (void)removePicture:(NSNumber *)key {
+    WDReaderPicture *button = self.pictureViews[key];
+    [button.request cancel];
+    [button removeFromSuperview];
+    [self.pictureViews removeObjectForKey:key];
+}
+
+- (void)layoutPictures {
+    NSMutableArray *unused = [self.pictureViews.allKeys mutableCopy];
+    [self.chapterLayout enumeratePicturesInTextView:self.reader
+        usingBlock:^(NSUInteger index, NSString *asset, CGRect frame) {
+        NSNumber *key = @(index);
+        [unused removeObject:key];
+        NSUInteger pixels = MIN(2048, ceil(MAX(frame.size.width, frame.size.height) * [UIScreen mainScreen].scale));
+        WDReaderPicture *button = self.pictureViews[key];
+        if (button && button.pixels != pixels) {
+            [self removePicture:key];
+            button = nil;
+        }
+        if (!button) {
+            button = [[WDReaderPicture alloc] initWithFrame:frame];
+            button.pixels = pixels;
+            button.assetID = asset;
+            button.contentHorizontalAlignment = UIControlContentHorizontalAlignmentFill;
+            button.contentVerticalAlignment = UIControlContentVerticalAlignmentFill;
+            button.backgroundColor = [UIColor colorWithWhite:0.5 alpha:0.10];
+            button.accessibilityLabel = @"正在载入正文插图";
+            button.accessibilityIdentifier = [NSString stringWithFormat:@"wd.reader.image.%@", key];
+            [button setTitle:@"插图载入中…" forState:UIControlStateNormal];
+            [button addTarget:self action:@selector(previewPicture:) forControlEvents:UIControlEventTouchUpInside];
+            self.pictureViews[key] = button;
+            [self.reader addSubview:button];
+            // No button reuse across chapters or size changes. A delayed callback
+            // must match the actual visible button, not just a repeated asset ID.
+            __weak WDReaderPicture *weakButton = button;
+            __weak WDReaderViewController *weakSelf = self;
+            button.request = [WDBookMedia loadAsset:asset storage:self.storage maxPixelSize:pixels
+                completion:^(UIImage *image) {
+                    WDReaderPicture *target = weakButton;
+                    if (!target || weakSelf.pictureViews[key] != target) return;
+                    target.request = nil;
+                    target.accessibilityLabel = image ? @"正文插图，轻点放大" : @"无法载入插图";
+                    [target setTitle:image ? nil : @"无法载入插图" forState:UIControlStateNormal];
+                    [target setImage:image forState:UIControlStateNormal];
+                    target.imageView.contentMode = UIViewContentModeScaleAspectFit;
+                }];
+        }
+        [button setTitleColor:self.chapterTitle.textColor forState:UIControlStateNormal];
+        button.frame = frame;
+    }];
+    for (NSNumber *key in unused) [self removePicture:key];
+}
+
 - (void)showChapter:(NSUInteger)index {
     NSTimeInterval started = [WDBenchLogger now];
     [self hideLookup];
@@ -921,6 +1015,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.chapterEndButton.hidden = YES;
     self.preparedRange = NSMakeRange(0, 0);
     self.status.hidden = YES;
+    for (NSNumber *key in self.pictureViews.allKeys) [self removePicture:key];
     self.chapterLayout = nil;
     self.phraseHighlights = nil;
     [self.body replaceCharactersInRange:NSMakeRange(0, self.body.length) withString:@""];
@@ -939,6 +1034,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.title = chapter[@"title"];
     NSNumber *chapterID = chapter[@"chapter_index"];
     NSNumber *charCount = chapter[@"char_count"];
+    BOOL wordJump = self.initialLayout != nil;
     self.chapterLayout = self.initialLayout;
     self.initialLayout = nil;
     if (!self.chapterLayout) {
@@ -946,13 +1042,20 @@ static NSString *WDDefinition(NSDictionary *entry) {
         self.chapterLayout = [[WDTextLayout alloc] initWithParagraphs:paragraphs
                                                      expectedLength:charCount.unsignedIntegerValue];
     }
-    if (self.chapterLayout.text.length == 0) {
+    NSArray *placements = self.chapterLayout ? [WDBookMedia placementsInStorage:self.storage chapter:chapterID.integerValue] : nil;
+    NSAttributedString *display = [self.chapterLayout displayTextWithPlacements:placements];
+    // Pending/restored anchors are display indices only for the life of this
+    // chapter. Selection, word context and persistence remain source UTF-16.
+    NSUInteger opening = [self.chapterLayout displayIndexForSourceIndex:self.openingSourceIndex.unsignedIntegerValue
+                                                      includingPictures:!wordJump];
+    self.openingSourceIndex = nil;
+    if (!display.length) {
         self.status.text = self.chapterLayout ? @"本章没有正文。" : @"无法读取本章，可以切换到其他章节。";
         self.status.hidden = NO;
         return;
     }
-    [self.body replaceCharactersInRange:NSMakeRange(0, 0) withString:self.chapterLayout.text];
-    if (!self.pendingRestore) self.pendingRestore = @0;
+    self.pendingRestore = @(opening < display.length ? opening : 0);
+    [self.body setAttributedString:display];
     [self applyAppearance];
     [WDBenchLogger logEvent:@"chapter" startedAt:started];
 }
@@ -960,12 +1063,12 @@ static NSString *WDDefinition(NSDictionary *entry) {
 - (void)goToChapter:(NSUInteger)index {
     self.pendingRestore = nil;
     [self showChapter:index];
-    if (self.chapterLayout.text.length) [self persistPosition:0];
+    if (self.body.length) [self persistPosition:0];
 }
 
 - (void)persistPosition:(NSUInteger)offset {
     if (!self.storage.canSaveState || self.currentChapter >= self.chapters.count ||
-        offset >= self.chapterLayout.text.length) return;
+        offset > self.chapterLayout.text.length) return;
     NSNumber *chapterID = self.chapters[self.currentChapter][@"chapter_index"];
     if ([chapterID isEqual:self.savedChapterID] && offset == self.savedOffset) return;
     if ([self.storage saveReadingProgressForChapterID:chapterID.integerValue charOffset:offset]) {
@@ -979,8 +1082,9 @@ static NSString *WDDefinition(NSDictionary *entry) {
 
 - (void)persistVisiblePosition {
     if (self.pendingRestore || self.rotating || self.preparing || !self.chapterLayout) return;
-    NSUInteger offset = [self visibleAnchor];
-    if (offset != NSNotFound) [self persistPosition:offset];
+    NSUInteger display = [self visibleDisplayAnchor];
+    if (display != NSNotFound)
+        [self persistPosition:[self.chapterLayout sourceRangeForDisplayRange:NSMakeRange(display, 0)].location];
 }
 
 - (void)willResignActive:(NSNotification *)notification {
@@ -1051,6 +1155,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
 }
 
 - (void)decorateWord:(NSString *)key range:(NSRange)range {
+    range = [self.chapterLayout displayRangeForSourceRange:range];
     NSDictionary *item = [self summary:key];
     NSString *rating = item[@"rating"];
     NSString *gloss = item[@"gloss"];
@@ -1113,6 +1218,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
 - (void)decorateViewport:(BOOL)force matchingKey:(NSString *)key {
     if (!self.body.length || self.pendingRestore || self.preparing || CGRectIsEmpty(self.reader.bounds)) return;
     self.preparing = YES;
+    [self layoutPictures];
     UIEdgeInsets inset = self.reader.textContainerInset;
     CGRect box = CGRectOffset(self.reader.bounds, -inset.left, -inset.top);
     NSTextContainer *container = self.reader.textContainer;
@@ -1121,7 +1227,8 @@ static NSString *WDDefinition(NSDictionary *entry) {
         self.preparing = NO;
         return;
     }
-    NSRange visible = [self.glossLayout characterRangeForGlyphRange:glyphs actualGlyphRange:NULL];
+    NSRange visible = [self.chapterLayout sourceRangeForDisplayRange:
+        [self.glossLayout characterRangeForGlyphRange:glyphs actualGlyphRange:NULL]];
     BOOL prepared = visible.length && NSIntersectionRange(visible, self.preparedRange).length == visible.length;
     if ((!force && prepared) || !visible.length) {
         self.preparing = NO;
@@ -1132,7 +1239,8 @@ static NSString *WDDefinition(NSDictionary *entry) {
         CGRect expanded = CGRectInset(box, 0, -CGRectGetHeight(box) / 2);
         NSRange more = [self.glossLayout glyphRangeForBoundingRect:expanded inTextContainer:container];
         self.preparedRange = more.length && more.location != NSNotFound ?
-            [self.glossLayout characterRangeForGlyphRange:more actualGlyphRange:NULL] : visible;
+            [self.chapterLayout sourceRangeForDisplayRange:
+                [self.glossLayout characterRangeForGlyphRange:more actualGlyphRange:NULL]] : visible;
         key = nil; // A fresh viewport needs all layers, even if a rating just changed.
     }
     CGPoint offset = self.reader.contentOffset;
@@ -1157,7 +1265,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
     NSMutableArray *ranges = collect ? [NSMutableArray array] : nil;
     [self.body beginEditing];
     // Also clear spaces previously covered by a rated phrase.
-    if (!key) [self.body removeAttribute:NSBackgroundColorAttributeName range:words];
+    if (!key) [self.body removeAttribute:NSBackgroundColorAttributeName range:[self.chapterLayout displayRangeForSourceRange:words]];
     [text enumerateSubstringsInRange:words
         options:NSStringEnumerationByWords | NSStringEnumerationSubstringNotRequired
         usingBlock:^(NSString *substring, NSRange range, NSRange enclosing, BOOL *stop) {
@@ -1177,14 +1285,14 @@ static NSString *WDDefinition(NSDictionary *entry) {
     if (self.layers[2].selected) {
         for (NSValue *span in self.phraseHighlights) {
             UIColor *color = self.vocabColors[self.phraseHighlights[span]];
-            if (color) [self.body addAttribute:NSBackgroundColorAttributeName value:color range:span.rangeValue];
+            if (color) [self.body addAttribute:NSBackgroundColorAttributeName value:color range:[self.chapterLayout displayRangeForSourceRange:span.rangeValue]];
         }
     }
     [self.body endEditing];
     // Decoration never changes typography. Preserve even a partially visible
     // first line instead of snapping to a page or rebuilding the text view.
     if (!CGPointEqualToPoint(offset, self.reader.contentOffset)) [self.reader setContentOffset:offset animated:NO];
-    [self.glossLayout invalidateDisplayForCharacterRange:self.preparedRange];
+    [self.glossLayout invalidateDisplayForCharacterRange:[self.chapterLayout displayRangeForSourceRange:self.preparedRange]];
     self.preparing = NO;
 }
 
@@ -1270,7 +1378,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
 }
 
 - (void)clearWordHighlight {
-    NSRange range = self.highlightedWord;
+    NSRange range = [self.chapterLayout displayRangeForSourceRange:self.highlightedWord];
     NSUInteger count = self.reader.textStorage.length;
     if (range.location != NSNotFound && range.location < count && range.length <= count - range.location) {
         [self.body removeAttribute:NSUnderlineStyleAttributeName range:range];
@@ -1343,7 +1451,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
 
 - (void)showLookup:(NSString *)key range:(NSRange)range count:(NSUInteger)count startedAt:(NSTimeInterval)started {
     [self clearWordHighlight];
-    [self.body addAttribute:NSUnderlineStyleAttributeName value:@(NSUnderlineStyleSingle) range:range];
+    [self.body addAttribute:NSUnderlineStyleAttributeName value:@(NSUnderlineStyleSingle) range:[self.chapterLayout displayRangeForSourceRange:range]];
     self.lookupWordCount = count;
     self.highlightedWord = range;
     self.lookupKey = key;

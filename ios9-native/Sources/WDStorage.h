@@ -7,6 +7,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property(nonatomic, readonly, copy) NSString *title;
 @property(nonatomic, readonly, copy) NSString *bookID;
+@property(nonatomic, readonly, copy, nullable) NSURL *bookURL;
 @property(nonatomic, readonly) BOOL canSaveState;
 
 // Detached v1 or v2 rows for the whole library, not just the current book. Each call
@@ -27,7 +28,7 @@ NS_ASSUME_NONNULL_BEGIN
 // Rows: title, author, chapterCount, bookID, bookURL (absent for sample), and
 // chapterIndex/updatedAt when valid progress exists. Folder errors may accompany a fallback.
 // A catalog row can also include progressFraction and vocabRate (both 0…1),
-// coverCached, and folderID. Missing or unresolved folder IDs belong to the root.
+// coverCached, coverAssetID (imported V4 books), and folderID. Missing or unresolved folder IDs belong to the root.
 + (NSArray<NSDictionary<NSString *, id> *> *)bookCatalogWithError:(NSError * _Nullable * _Nullable)error;
 
 // Folder rows: folderID, name, sortOrder. Use IDs, not display names, for edits.
@@ -54,6 +55,11 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSArray<NSDictionary<NSString *, id> *> *)definitionsForWord:(NSString *)word;
 // For visible-word decoration only; does not read the detailed definition column.
 - (nullable NSDictionary<NSString *, id> *)summaryForWord:(NSString *)word;
+
+// Optional illustrations: read just placement metadata on the reader's thread.
+// The media worker reopens the verified content file read-only on its own thread.
+- (NSArray<NSDictionary *> *)assetPlacementsForChapterID:(NSInteger)chapterID;
++ (nullable NSData *)assetDataWithID:(NSString *)assetID bookID:(NSString *)bookID bookURL:(NSURL *)bookURL;
 
 - (nullable NSString *)ratingForWord:(NSString *)word;
 // Canonical phrase keys in the reader viewport: 1–5, with w/i only on explicit opt-in.

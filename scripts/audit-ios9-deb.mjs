@@ -49,8 +49,8 @@ function limitedFile(path, max) {
 
 // Independent of the Git index: this audit must also work on a sparse source export.
 const nativeModules = [
-  'AppDelegate', 'WDBenchLogger', 'WDBookInbox', 'WDBookImporter', 'WDBookImportContent', 'WDBookshelfViewController', 'WDExchange',
-  'WDGlossLayoutManager', 'WDReaderViewController', 'WDSettingsViewController', 'WDSettingsExchange', 'WDStorage', 'WDTextLayout', 'WDVocabViewController', 'WDZipArchive'
+  'AppDelegate', 'WDBenchLogger', 'WDBookInbox', 'WDBookImporter', 'WDBookImportContent', 'WDBookMedia', 'WDBookshelfViewController', 'WDExchange',
+  'WDGlossLayoutManager', 'WDImagePreviewViewController', 'WDReaderViewController', 'WDSettingsViewController', 'WDSettingsExchange', 'WDStorage', 'WDTextLayout', 'WDVocabViewController', 'WDZipArchive'
 ];
 
 function verifyNativeSources() {
@@ -75,6 +75,10 @@ function verifyNativeSources() {
   const libraries = [...lines.matchAll(/^[ \t]*WordDrizzle_LIBRARIES[ \t]*=[ \t]*([^#\r\n]*)/gm)];
   check(libraries.length === 1 && libraries[0][1].trim().split(/\s+/).sort().join(' ') === 'sqlite3 z',
     'Only libsqlite3 and libz are permitted here');
+  const frameworks = [...lines.matchAll(/^[ \t]*WordDrizzle_FRAMEWORKS[ \t]*=[ \t]*([^#\r\n]*)/gm)];
+  check(frameworks.length === 1 && frameworks[0][1].trim().split(/\s+/).sort().join(' ') ===
+    'CoreGraphics Foundation ImageIO UIKit', 'Unexpected native framework list');
+
 
 }
 
@@ -319,7 +323,7 @@ function macho(bytes) {
   const commands = bytes.readUInt32LE(16), end = 32 + bytes.readUInt32LE(20);
   check(commands > 0 && commands <= 4096 && end <= bytes.length && commands * 8 <= end - 32,
     'Invalid Mach-O load-command table');
-  let cursor = 32, min = 0, zlib = 0, symtab, signature, entry;
+  let cursor = 32, min = 0, zlib = 0, imageIO = 0, symtab, signature, entry;
   const strings = [], code = [];
   for (let i = 0; i < commands; i++) {
     check(cursor <= end - 8, 'Truncated Mach-O command');
@@ -335,7 +339,9 @@ function macho(bytes) {
       check(size >= 24, 'Invalid dylib command');
       const pathOffset = data.readUInt32LE(8);
       check(pathOffset >= 24 && pathOffset < size, 'Invalid dylib path offset');
-      if (cString(data, pathOffset, size) === '/usr/lib/libz.1.dylib') zlib++;
+      const path = cString(data, pathOffset, size);
+      if (path === '/usr/lib/libz.1.dylib') zlib++;
+      if (path === '/System/Library/Frameworks/ImageIO.framework/ImageIO') imageIO++;
     } else if (type === 0x2) { // LC_SYMTAB
       check(!symtab && size === 24, 'Invalid Mach-O symbol-table command');
       symtab = [8, 12, 16, 20].map(offset => data.readUInt32LE(offset));
@@ -366,7 +372,7 @@ function macho(bytes) {
     }
     cursor += size;
   }
-  check(cursor === end && min === 1 && zlib === 1 && symtab && signature &&
+  check(cursor === end && min === 1 && zlib === 1 && imageIO === 1 && symtab && signature &&
     code.some(([a, b]) => entry >= a && entry < b) && strings.some(row => row.section === '__objc_methname' && row.end > row.start),
   'Missing iOS version, entrypoint, symbols, ObjC selectors or signature');
   const [sigStart, sigSize] = signature;

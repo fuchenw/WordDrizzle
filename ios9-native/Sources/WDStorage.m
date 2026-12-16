@@ -416,12 +416,14 @@ static NSDictionary *WDCatalogEntry(NSURL *books, NSURL *bookURL, sqlite3_stmt *
     if (!db) return nil;
     NSString *bookID = WDMeta(db, @"book_id"), *title = WDMeta(db, @"title");
     NSString *author = WDMeta(db, @"author");
+    NSString *coverID = WDMeta(db, @"cover_asset_id");
     NSArray *chapters = WDReadChapters(db);
     sqlite3_close(db);
     if (!WDBookID(bookID) || !title.length || !chapters.count) return nil;
     NSMutableDictionary *row = [@{@"bookID": bookID, @"title": title, @"author": author ?: @"",
                                    @"chapterCount": @(chapters.count)} mutableCopy];
     if (bookURL) row[@"bookURL"] = bookURL;
+    if (bookURL && WDBookID(coverID)) row[@"coverAssetID"] = coverID;
     if (statement && WDBindText(statement, 1, bookID) && sqlite3_step(statement) == SQLITE_ROW) {
         NSString *folderID = WDText(statement, 3);
         if (folderID.length) row[@"folderID"] = folderID;
@@ -1027,6 +1029,7 @@ static NSString *WDFolderName(NSString *input, NSError **error)
     NSURL *folder = WDLibrary();
     _content = WDOpenBook(bookURL ? WDFolder(folder, @"books") : nil, bookURL);
     if (_content) {
+        _bookURL = [bookURL copy];
         _bookID = [WDMeta(_content, @"book_id") copy];
         _title = [WDMeta(_content, @"title") copy];
         _chapters = WDReadChapters(_content);
@@ -1058,6 +1061,62 @@ static NSString *WDFolderName(NSString *input, NSError **error)
 {
     return chapterID >= 0 && (NSUInteger)chapterID < _chapters.count &&
         offset <= [_chapters[(NSUInteger)chapterID][@"char_count"] unsignedLongLongValue];
+}
+
+- (NSArray<NSDictionary *> *)assetPlacementsForChapterID:(NSInteger)chapterID
+{
+    if (!_bookURL || ![self validChapter:chapterID offset:0]) return @[];
+    // Match the importer's limits. The join does not materialize the data BLOB.
+    const char *sql =
+        "SELECT p.asset_id,p.char_offset,p.ordinal,a.width,a.height "
+        "FROM asset_placements p JOIN assets a ON a.asset_id=p.asset_id "
+        "WHERE p.chapter_index=?1 AND length(p.asset_id)=64 "
+        "AND p.char_offset BETWEEN 0 AND ?2 AND p.ordinal BETWEEN 1 AND 12000 "
+        "AND a.width BETWEEN 1 AND 32768 AND a.height BETWEEN 1 AND 32768 "
+        "AND a.width*a.height<=80000000 AND a.mime_type IN ('image/jpeg','image/png','image/gif') "
+        "ORDER BY p.char_offset,p.ordinal LIMIT 12000";
+    sqlite3_stmt *stmt = NULL;
+    int status = SQLITE_ERROR;
+    NSMutableArray *rows = [NSMutableArray array];
+    if (sqlite3_prepare_v2(_content, sql, -1, &stmt, NULL) == SQLITE_OK &&
+        sqlite3_bind_int64(stmt, 1, chapterID) == SQLITE_OK &&
+        sqlite3_bind_int64(stmt, 2, [_chapters[chapterID][@"char_count"] longLongValue]) == SQLITE_OK) {
+        while ((status = sqlite3_step(stmt)) == SQLITE_ROW) {
+            NSString *key = WDText(stmt, 0);
+            NSNumber *offset = WDInteger(stmt, 1), *ordinal = WDInteger(stmt, 2);
+            NSNumber *width = WDInteger(stmt, 3), *height = WDInteger(stmt, 4);
+            if (WDBookID(key) && offset && ordinal && width && height) {
+                [rows addObject:@{@"asset_id":key, @"char_offset":offset, @"ordinal":ordinal,
+                                  @"width":width, @"height":height}];
+            }
+        }
+    }
+    sqlite3_finalize(stmt);
+    return status == SQLITE_DONE ? [rows copy] : @[];
+}
+
++ (NSData *)assetDataWithID:(NSString *)assetID bookID:(NSString *)bookID bookURL:(NSURL *)bookURL
+{
+    if (!bookURL || !WDBookID(assetID) || !WDBookID(bookID)) return nil;
+    sqlite3 *db = WDOpenBook(WDFolder(WDLibrary(), @"books"), bookURL);
+    if (!db) return nil;
+    // Limit this independent handle, never the reader's chapter/paragraph queries.
+    const int limit = 12 * 1024 * 1024;
+    sqlite3_limit(db, SQLITE_LIMIT_LENGTH, limit + 4096);
+    const char *sql = "SELECT data FROM assets WHERE asset_id=?1 AND typeof(data)='blob' "
+                      "AND length(data) BETWEEN 1 AND ?2 AND (SELECT value FROM meta WHERE key='book_id')=?3";
+    sqlite3_stmt *stmt = NULL;
+    NSData *result = nil;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK &&
+        WDBindText(stmt, 1, assetID) && sqlite3_bind_int(stmt, 2, limit) == SQLITE_OK &&
+        WDBindText(stmt, 3, bookID) && sqlite3_step(stmt) == SQLITE_ROW) {
+        const void *bytes = sqlite3_column_blob(stmt, 0);
+        int count = sqlite3_column_bytes(stmt, 0);
+        if (bytes && count > 0 && count <= limit) result = [NSData dataWithBytes:bytes length:(NSUInteger)count];
+    }
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return result;
 }
 
 - (NSArray<NSDictionary<NSString *, id> *> *)paragraphsForChapterID:(NSInteger)chapterID

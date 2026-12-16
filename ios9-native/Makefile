@@ -9,8 +9,9 @@ WordDrizzle_FILES = Sources/main.m Sources/AppDelegate.m Sources/WDStorage.m \
     Sources/WDGlossLayoutManager.m Sources/WDReaderViewController.m Sources/WDBenchLogger.m \
     Sources/WDVocabViewController.m Sources/WDExchange.m \
     Sources/WDSettingsViewController.m Sources/WDSettingsExchange.m \
-    Sources/WDBookInbox.m Sources/WDBookImporter.m Sources/WDBookImportContent.m Sources/WDZipArchive.m
-WordDrizzle_FRAMEWORKS = Foundation UIKit CoreGraphics
+    Sources/WDBookInbox.m Sources/WDBookImporter.m Sources/WDBookImportContent.m Sources/WDZipArchive.m \
+    Sources/WDBookMedia.m Sources/WDImagePreviewViewController.m
+WordDrizzle_FRAMEWORKS = Foundation UIKit CoreGraphics ImageIO
 WordDrizzle_LIBRARIES = sqlite3 z
 WordDrizzle_CFLAGS = -fobjc-arc
 WordDrizzle_RESOURCE_DIRS = Resources

@@ -652,21 +652,21 @@ static void WDStateError(NSError **error, NSInteger code, NSString *message)
             }
         }
     }
-    if (!byID.count) {
-        NSDictionary *sample = WDCatalogEntry(nil, nil, state);
-        if (sample) byID[sample[@"bookID"]] = sample;
-    }
+    NSDictionary *sample = WDCatalogEntry(nil, nil, state);
     sqlite3_close(state);
-    if (error && (!files || !byID.count)) {
-        *error = failure ?: [NSError errorWithDomain:@"com.fuchenw.worddrizzle.storage" code:2 userInfo:@{
-            NSLocalizedDescriptionKey: byID.count ? @"无法访问书架目录，暂时展示示例书。" : @"无法读取书架或示例书。"
-        }];
-    }
-    return [byID.allValues sortedArrayUsingDescriptors:@[
+    NSArray *catalog = [byID.allValues sortedArrayUsingDescriptors:@[
         [NSSortDescriptor sortDescriptorWithKey:@"updatedAt" ascending:NO],
         [NSSortDescriptor sortDescriptorWithKey:@"title" ascending:YES],
         [NSSortDescriptor sortDescriptorWithKey:@"bookID" ascending:YES]
     ]];
+    // A recent sample must not outrank external books or replace a matching import.
+    if (sample && !byID[sample[@"bookID"]]) catalog = [catalog arrayByAddingObject:sample];
+    if (error && (!files || !catalog.count)) {
+        *error = failure ?: [NSError errorWithDomain:@"com.fuchenw.worddrizzle.storage" code:2 userInfo:@{
+            NSLocalizedDescriptionKey: catalog.count ? @"无法访问书架目录，暂时展示示例书。" : @"无法读取书架或示例书。"
+        }];
+    }
+    return catalog;
 }
 
 - (instancetype)initWithError:(NSError **)error
@@ -784,6 +784,39 @@ static void WDStateError(NSError **error, NSInteger code, NSString *message)
     }
     sqlite3_finalize(statement);
     return result;
+}
+
+- (NSDictionary<NSString *, NSString *> *)ratingsForPhraseKeys:(NSArray<NSString *> *)keys
+{
+    if (!_state || !keys.count) return @{};
+    // Reuse one bounded primary-key query. Clear bindings so an incomplete last
+    // batch cannot inherit earlier keys. No context or full vocabulary scan.
+    NSUInteger width = MIN(keys.count, 128u);
+    NSMutableString *sql = [NSMutableString stringWithString:@"SELECT word_key,rating FROM vocab WHERE word_key IN (?"];
+    for (NSUInteger i = 1; i < width; ++i) [sql appendString:@",?"];
+    [sql appendString:@") AND rating IN ('1','2','3','4','5')"];
+
+    sqlite3_stmt *statement = NULL;
+    BOOL ok = sqlite3_prepare_v2(_state, sql.UTF8String, -1, &statement, NULL) == SQLITE_OK;
+    NSMutableDictionary *matches = [NSMutableDictionary dictionary];
+    for (NSUInteger base = 0; ok && base < keys.count; base += width) {
+        @autoreleasepool {
+            ok = sqlite3_reset(statement) == SQLITE_OK && sqlite3_clear_bindings(statement) == SQLITE_OK;
+            NSUInteger count = MIN(width, keys.count - base);
+            for (NSUInteger i = 0; ok && i < count; ++i) {
+                NSString *key = keys[base + i];
+                if ([key containsString:@" "]) ok = WDBindText(statement, (int)i + 1, key);
+            }
+            int status;
+            while (ok && (status = sqlite3_step(statement)) == SQLITE_ROW) {
+                NSString *key = WDText(statement, 0), *rating = WDText(statement, 1);
+                if (key.length && rating.length) matches[key] = rating;
+            }
+            ok = ok && status == SQLITE_DONE;
+        }
+    }
+    sqlite3_finalize(statement);
+    return ok ? [matches copy] : @{};
 }
 
 - (BOOL)saveRating:(NSString *)rating forWord:(NSString *)word contextSentence:(NSString *)contextSentence

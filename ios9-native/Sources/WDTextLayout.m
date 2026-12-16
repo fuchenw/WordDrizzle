@@ -18,6 +18,27 @@ static BOOL WDValidRange(NSString *text, NSRange range) {
     return !WDSplitsSurrogate(text, range.location) && !WDSplitsSurrogate(text, NSMaxRange(range));
 }
 
+// Query just one viewport. Fragment geometry includes variable line spacing;
+// the text container inset is a content origin, not a per-page margin.
+static CGRect WDPageLine(UITextView *view, CGFloat y, BOOL last) {
+    CGRect box = view.bounds;
+    UIEdgeInsets inset = view.textContainerInset;
+    box.origin = CGPointMake(box.origin.x - inset.left, y - inset.top);
+    NSLayoutManager *layout = view.layoutManager;
+    NSRange glyphs = [layout glyphRangeForBoundingRect:box inTextContainer:view.textContainer];
+    if (!glyphs.length || glyphs.location == NSNotFound) return CGRectNull;
+
+    __block CGRect match = CGRectNull;
+    [layout enumerateLineFragmentsForGlyphRange:glyphs usingBlock:
+        ^(CGRect line, CGRect used, NSTextContainer *container, NSRange range, BOOL *stop) {
+            if (CGRectIsEmpty(line) || CGRectGetMinY(line) < CGRectGetMinY(box) ||
+                CGRectGetMaxY(line) > CGRectGetMaxY(box)) return;
+            match = CGRectOffset(line, 0, inset.top);
+            if (!last) *stop = YES;
+        }];
+    return match;
+}
+
 @implementation WDTextLayout
 
 - (nullable instancetype)initWithParagraphs:(NSArray<NSDictionary<NSString *, id> *> *)paragraphs
@@ -106,6 +127,32 @@ static BOOL WDValidRange(NSString *text, NSRange range) {
         NSString *key = [self wordKeyForRange:range];
         if (key) block(key, range);
     }];
+}
+
+- (CGFloat)pageOffsetInTextView:(UITextView *)textView forward:(BOOL)forward {
+    CGFloat y = textView.contentOffset.y;
+    CGFloat height = CGRectGetHeight(textView.bounds);
+    if (!self.text.length || textView.textStorage.length != self.text.length ||
+        CGRectIsEmpty(textView.bounds)) return y;
+
+    // A restored anchor may have temporary bottom padding. Never page into
+    // that padding, or snap backwards on a forward tap from an existing pad.
+    CGFloat end = MAX(0, textView.contentSize.height - height);
+    if (forward ? y >= end : y <= 0) return y;
+
+    // Next: repeat the last whole line. Previous: the earliest line that
+    // still leaves room for the current first whole line at the bottom.
+    CGRect line = WDPageLine(textView, y, forward);
+    if (!forward && !CGRectIsNull(line)) {
+        CGFloat start = CGRectGetMaxY(line) - height;
+        if (start <= 0) return 0;
+        line = WDPageLine(textView, start, NO);
+    }
+    CGFloat target = CGRectIsNull(line) ? y : CGRectGetMinY(line);
+    // An oversized line or a very short viewport must still make progress.
+    if ((forward ? target - y : y - target) < 1)
+        target = y + (forward ? height : -height) * 0.5;
+    return MAX(0, MIN(target, end));
 }
 
 - (NSUInteger)firstVisibleUTF16IndexInTextView:(UITextView *)textView {

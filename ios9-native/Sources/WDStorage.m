@@ -1,6 +1,7 @@
 #import "WDStorage.h"
 #import <sqlite3.h>
 #import <errno.h>
+#import <math.h>
 #import <sys/stat.h>
 #import <limits.h>
 #import <stddef.h>
@@ -860,6 +861,192 @@ static BOOL WDShelfWrite(sqlite3 *db, const char *sql, NSArray *parameters, BOOL
     return ok;
 }
 
+// Both local edit paths share one transaction. Read the old rating under the
+// same write lock; sync/import and lookup-only changes never enter this path.
+// A review has no new anchor, so retain its sentence even for an offline book.
+static BOOL WDEditRating(sqlite3 *db, NSString *key, NSString *rating, NSString *book,
+                         NSString *sentence, NSInteger chapter, NSUInteger offset)
+{
+    if (!db || !key.length || !WDRating(rating) || ![WDWordKey(key) isEqual:key] ||
+        sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) return NO;
+    sqlite3_stmt *stmt = NULL;
+    int status = sqlite3_prepare_v2(db, "SELECT rating,book_id,updated_at FROM vocab WHERE word_key=?1",
+                                    -1, &stmt, NULL);
+    if (status == SQLITE_OK && WDBindText(stmt, 1, key)) status = sqlite3_step(stmt);
+    NSString *old = nil, *source = book;
+    sqlite3_int64 stamp = WDNowMilliseconds();
+    BOOL ok = status == SQLITE_DONE && book;
+    if (status == SQLITE_ROW) {
+        old = WDText(stmt, 0);
+        if (!book && sqlite3_column_type(stmt, 1) != SQLITE_NULL) source = WDText(stmt, 1);
+        NSNumber *updated = WDInteger(stmt, 2);
+        ok = WDRating(old) && updated && updated.longLongValue <= WDMaxEpoch &&
+             (book || sqlite3_column_type(stmt, 1) == SQLITE_NULL || WDBookID(source));
+        if (ok) stamp = MAX(stamp, updated.longLongValue + 1);
+    }
+    sqlite3_finalize(stmt);
+    BOOL change = ![old isEqual:rating];
+    if (ok && (book || change)) {
+        ok = stamp <= WDMaxEpoch;
+        if (ok && book) {
+            ok = WDShelfWrite(db,
+                "INSERT OR REPLACE INTO vocab (word_key,rating,context_sentence,book_id,chapter_index,char_offset,updated_at,lookup_count)"
+                "VALUES (?1,?2,?3,?4,?5,?6,?7,MAX(COALESCE((SELECT lookup_count FROM vocab WHERE word_key=?1),0),"
+                "COALESCE((SELECT lookup_count FROM pending_lookups WHERE word_key=?1),0)))",
+                @[key, rating, sentence ?: NSNull.null, book, @(chapter), @(offset), @(stamp)], YES) &&
+                WDShelfWrite(db, "DELETE FROM pending_lookups WHERE word_key=?1", @[key], NO);
+        } else if (ok) {
+            ok = WDShelfWrite(db, "UPDATE vocab SET rating=?1,updated_at=?2 WHERE word_key=?3",
+                              @[rating, @(stamp), key], YES);
+        }
+        if (ok && change) {
+            ok = WDShelfWrite(db,
+                "INSERT INTO vocab_events(word_key,old_rating,new_rating,book_id,created_at) VALUES(?1,?2,?3,?4,?5)",
+                @[key, old ?: NSNull.null, rating, source ?: NSNull.null, @(stamp)], YES) &&
+                sqlite3_last_insert_rowid(db) <= WDMaxEpoch;
+        }
+    }
+    ok = ok && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+    if (!ok) sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    return ok;
+}
+
+// Session keys are local Gregorian days, not UTC instants. Use actual day
+// boundaries rather than assuming the previous/next midnight is 24 h away.
+static NSString *WDLocalDay(NSCalendar *calendar, NSDate *date)
+{
+    NSDateComponents *c = [calendar components:NSCalendarUnitYear|NSCalendarUnitMonth|NSCalendarUnitDay fromDate:date];
+    return [NSString stringWithFormat:@"%04ld-%02ld-%02ld", (long)c.year, (long)c.month, (long)c.day];
+}
+
+enum { WDHistoryDays = 90, WDGradeCount = 7 };
+typedef struct {
+    sqlite3_int64 midnightMS, seconds, chars, change[WDGradeCount];
+} WDStudyDay;
+
+// Stream a single word's evidence at a time. A v1 import has no event log:
+// only its dated snapshot is known. Never project an undated old_rating into
+// earlier days. At equal clocks the current vocab row wins (as in v2 merge).
+static BOOL WDGradeChanges(sqlite3 *db, WDStudyDay *days)
+{
+    sqlite3_stmt *stmt = NULL;
+    int status = sqlite3_prepare_v2(db,
+        "SELECT word_key,rating,updated_at,0 FROM vocab UNION ALL "
+        "SELECT e.word_key,e.new_rating,e.created_at,e.id FROM vocab_events e "
+        "JOIN vocab v ON v.word_key=e.word_key WHERE e.created_at<v.updated_at "
+        "ORDER BY 1,3,4", -1, &stmt, NULL);
+    NSString *previous = nil;
+    NSUInteger old = NSNotFound;
+    if (status == SQLITE_OK) {
+        while ((status = sqlite3_step(stmt)) == SQLITE_ROW) {
+            @autoreleasepool {
+                NSString *key = WDText(stmt, 0), *rating = WDText(stmt, 1);
+                NSNumber *stamp = WDInteger(stmt, 2);
+                if (!key.length || !WDRating(rating) || !stamp || stamp.longLongValue > WDMaxEpoch) break;
+                NSUInteger grade = [@"12345wi" rangeOfString:rating options:NSLiteralSearch].location;
+                // Clip older history into the opening balance. A skewed sync
+                // clock cannot hide the current rating from today's chart.
+                NSInteger day = 0, stop = WDHistoryDays;
+                while (day + 1 < stop) {
+                    NSInteger mid = (day + stop) / 2;
+                    if (days[mid].midnightMS <= stamp.longLongValue) day = mid;
+                    else stop = mid;
+                }
+                if ([key isEqual:previous]) --days[day].change[old];
+                ++days[day].change[grade];
+                previous = key;
+                old = grade;
+            }
+        }
+    }
+    sqlite3_finalize(stmt);
+    return status == SQLITE_DONE;
+}
+
+// Keep only 90 daily buckets but count the whole streak. Only immutable
+// increments are summed: updating one row per day would double-count on sync.
+static NSDictionary *WDStudyStats(sqlite3 *db)
+{
+    NSCalendar *calendar = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
+    calendar.timeZone = [NSTimeZone localTimeZone];
+    NSDate *today = [calendar startOfDayForDate:[NSDate date]];
+    NSDate *yesterday = [calendar startOfDayForDate:[today dateByAddingTimeInterval:-1]];
+    NSString *todayKey = WDLocalDay(calendar, today);
+    if (!WDDateKey(todayKey)) return nil;
+    WDStudyDay days[WDHistoryDays];
+    // The pinned iOS 9 SDK cannot link the _bzero emitted for a large aggregate
+    // initializer at -Os. Only the initial stores need to be volatile.
+    volatile WDStudyDay *initial = days;
+    NSMutableArray *dates = [NSMutableArray arrayWithCapacity:WDHistoryDays];
+    NSDate *date = today;
+    for (NSInteger i = WDHistoryDays - 1; i >= 0; --i) {
+        days[i].midnightMS = (sqlite3_int64)(date.timeIntervalSince1970 * 1000);
+        initial[i].seconds = 0;
+        initial[i].chars = 0;
+        for (NSUInteger grade = 0; grade < WDGradeCount; ++grade) initial[i].change[grade] = 0;
+        [dates insertObject:WDLocalDay(calendar, date) atIndex:0];
+        date = [calendar startOfDayForDate:[date dateByAddingTimeInterval:-1]];
+    }
+    if (!WDGradeChanges(db, days)) return nil;
+
+    sqlite3_stmt *stmt = NULL;
+    int status = sqlite3_prepare_v2(db,
+        "SELECT date_key,duration_sec,chars_read FROM reading_sessions "
+        "WHERE date_key<=?1 AND (duration_sec>0 OR chars_read>0) ORDER BY date_key DESC",
+        -1, &stmt, NULL);
+    sqlite3_int64 seconds = 0;
+    NSUInteger streak = 0;
+    NSInteger day = WDHistoryDays - 1;
+    NSString *prior = nil, *expected = nil;
+    if (status == SQLITE_OK && WDBindText(stmt, 1, todayKey)) {
+        while ((status = sqlite3_step(stmt)) == SQLITE_ROW) {
+            @autoreleasepool {
+                NSString *key = WDText(stmt, 0);
+                NSNumber *s = WDInteger(stmt, 1), *c = WDInteger(stmt, 2);
+                if (!WDDateKey(key) || !s || !c || s.longLongValue > WDMaxEpoch || c.longLongValue > WDMaxEpoch) break;
+                seconds = MIN(WDMaxEpoch, seconds + s.longLongValue);
+                if (![key isEqual:prior]) {
+                    if (!prior) {
+                        date = [key isEqual:todayKey] ? today : yesterday;
+                        expected = WDLocalDay(calendar, date);
+                    }
+                    if ([key isEqual:expected]) {
+                        ++streak;
+                        date = [calendar startOfDayForDate:[date dateByAddingTimeInterval:-1]];
+                        expected = WDLocalDay(calendar, date);
+                    } else expected = nil;
+                    prior = key;
+                    while (day >= 0 && [dates[day] compare:key] == NSOrderedDescending) --day;
+                }
+                if (day >= 0 && [dates[day] isEqual:key]) {
+                    days[day].seconds = MIN(WDMaxEpoch, days[day].seconds + s.longLongValue);
+                    days[day].chars = MIN(WDMaxEpoch, days[day].chars + c.longLongValue);
+                }
+            }
+        }
+    }
+    sqlite3_finalize(stmt);
+    if (status != SQLITE_DONE) return nil;
+
+    NSMutableArray *rows = [NSMutableArray arrayWithCapacity:WDHistoryDays];
+    sqlite3_int64 counts[WDGradeCount], total = 0;
+    volatile sqlite3_int64 *initialCounts = counts;
+    for (NSUInteger grade = 0; grade < WDGradeCount; ++grade) initialCounts[grade] = 0;
+    for (NSInteger i = 0; i < WDHistoryDays; ++i) {
+        NSMutableArray *distribution = [NSMutableArray arrayWithCapacity:WDGradeCount];
+        for (NSInteger k = 0; k < WDGradeCount; ++k) {
+            counts[k] += days[i].change[k];
+            if (counts[k] < 0) return nil;
+            total += days[i].change[k];
+            [distribution addObject:@(counts[k])];
+        }
+        [rows addObject:@{@"date": dates[i], @"seconds": @(days[i].seconds), @"chars": @(days[i].chars),
+                          @"distribution": [distribution copy]}];
+    }
+    return @{@"seconds": @(seconds), @"total": @(total), @"mastered": @(counts[4]), @"streak": @(streak),
+             @"distribution": rows.lastObject[@"distribution"], @"days": [rows copy]};
+}
+
 static NSString *WDFolderName(NSString *input, NSError **error)
 {
     if ([input isKindOfClass:[NSString class]]) {
@@ -931,6 +1118,23 @@ static NSString *WDFolderName(NSString *input, NSError **error)
     return rows;
 }
 
++ (NSDictionary *)statisticsWithError:(NSError **)error
+{
+    if (error) *error = nil;
+    sqlite3 *db = WDOpenState(WDLibrary(), YES);
+    NSDictionary *snapshot = nil;
+    if (db && sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) == SQLITE_OK) {
+        snapshot = WDStudyStats(db);
+        if (!snapshot || sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            snapshot = nil;
+        }
+    }
+    sqlite3_close(db);
+    if (!snapshot) WDStateError(error, 12, @"暂时无法读取学习统计，请稍后重试。");
+    return snapshot;
+}
+
 + (BOOL)applyState:(NSDictionary *)merged ifUnchanged:(NSDictionary *)baseline error:(NSError **)error
 {
     if (error) *error = nil;
@@ -969,17 +1173,7 @@ static NSString *WDFolderName(NSString *input, NSError **error)
 {
     if (error) *error = nil;
     sqlite3 *db = WDOpenState(WDLibrary(), YES);
-    sqlite3_stmt *statement = NULL;
-    // Update only these two columns. Never fabricate an anchor from the review
-    // screen or lose an existing one, even when its original book is offline.
-    BOOL ok = db && WDRating(rating) && key.length &&
-        sqlite3_prepare_v2(db, "UPDATE vocab SET rating=?1,updated_at=MAX(updated_at+1,?2) "
-                               "WHERE word_key=?3 AND typeof(updated_at)='integer' AND updated_at BETWEEN 0 AND ?4",
-                           -1, &statement, NULL) == SQLITE_OK &&
-        WDBindText(statement, 1, rating) && sqlite3_bind_int64(statement, 2, WDNowMilliseconds()) == SQLITE_OK &&
-        WDBindText(statement, 3, key) && sqlite3_bind_int64(statement, 4, WDMaxEpoch - 1) == SQLITE_OK &&
-        sqlite3_step(statement) == SQLITE_DONE && sqlite3_changes(db) == 1;
-    sqlite3_finalize(statement);
+    BOOL ok = WDEditRating(db, key, rating, nil, nil, 0, 0);
     sqlite3_close(db);
     if (!ok) WDStateError(error, 6, @"未能更新评级，请刷新生词本后重试。");
     return ok;
@@ -1521,18 +1715,8 @@ static NSString *WDFolderName(NSString *input, NSError **error)
 - (BOOL)saveRating:(NSString *)rating forWord:(NSString *)word contextSentence:(NSString *)contextSentence
          chapterID:(NSInteger)chapterID charOffset:(NSUInteger)charOffset
 {
-    NSString *key = WDWordKey(word);
-    if (!_state || !key.length || !WDRating(rating) || ![self validChapter:chapterID offset:charOffset] ||
-        charOffset > WDMaxEpoch || sqlite3_exec(_state, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) return NO;
-    BOOL saved = WDShelfWrite(_state,
-        "INSERT OR REPLACE INTO vocab (word_key,rating,context_sentence,book_id,chapter_index,char_offset,updated_at,lookup_count)"
-        "VALUES (?1,?2,?3,?4,?5,?6,?7,MAX(COALESCE((SELECT lookup_count FROM vocab WHERE word_key=?1),0),"
-        "COALESCE((SELECT lookup_count FROM pending_lookups WHERE word_key=?1),0)))",
-        @[key, rating, contextSentence ?: [NSNull null], _bookID, @(chapterID), @(charOffset), @(WDNowMilliseconds())], YES) &&
-        WDShelfWrite(_state, "DELETE FROM pending_lookups WHERE word_key=?1", @[key], NO) &&
-        sqlite3_exec(_state, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
-    if (!saved) sqlite3_exec(_state, "ROLLBACK", NULL, NULL, NULL);
-    return saved;
+    return charOffset <= WDMaxEpoch && [self validChapter:chapterID offset:charOffset] &&
+        WDEditRating(_state, WDWordKey(word), rating, _bookID, contextSentence, chapterID, charOffset);
 }
 
 - (NSNumber *)paragraphIndexForChapter:(NSInteger)chapterID offset:(NSUInteger)offset
@@ -1574,6 +1758,41 @@ static NSString *WDFolderName(NSString *input, NSError **error)
     }
     sqlite3_finalize(statement);
     return result;
+}
+
+- (BOOL)recordReadingAtDate:(NSDate *)start durationSeconds:(NSUInteger)seconds characterCount:(NSUInteger)characters
+{
+    if (!_state || !start || !(start.timeIntervalSince1970 >= 0 && start.timeIntervalSince1970 < 253402300800.0) ||
+        seconds > 86400 || characters > WDMaxEpoch || !(seconds || characters)) return NO;
+    NSCalendar *calendar = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
+    calendar.timeZone = [NSTimeZone localTimeZone];
+    if (sqlite3_exec(_state, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) return NO;
+    BOOL ok = YES;
+    NSUInteger consumed = 0, assigned = 0;
+    do {
+        // Attribute each whole second to its midpoint. Remainders go to
+        // the last day; total time and characters are conserved exactly.
+        NSDate *point = [start dateByAddingTimeInterval:consumed + (seconds ? 0.5 : 0)];
+        NSDate *midnight = nil;
+        NSTimeInterval length = 0;
+        NSString *key = WDLocalDay(calendar, point);
+        if (!WDDateKey(key) || ![calendar rangeOfUnit:NSCalendarUnitDay startDate:&midnight
+                                             interval:&length forDate:point]) { ok = NO; break; }
+        NSTimeInterval until = [[midnight dateByAddingTimeInterval:length] timeIntervalSinceDate:point];
+        if (!(until > 0 && until <= 172800)) { ok = NO; break; }
+        NSUInteger end = MIN(seconds, consumed + (NSUInteger)ceil(until));
+        NSUInteger chars = end == seconds ? characters :
+            (characters / seconds) * end + (characters % seconds) * end / seconds;
+        ok = WDShelfWrite(_state,
+            "INSERT INTO reading_sessions(book_id,date_key,duration_sec,chars_read) VALUES(?1,?2,?3,?4)",
+            @[_bookID, key, @(end - consumed), @(chars - assigned)], YES) &&
+            sqlite3_last_insert_rowid(_state) <= WDMaxEpoch;
+        consumed = end;
+        assigned = chars;
+    } while (ok && consumed < seconds);
+    ok = ok && sqlite3_exec(_state, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+    if (!ok) sqlite3_exec(_state, "ROLLBACK", NULL, NULL, NULL);
+    return ok;
 }
 
 - (BOOL)saveReadingProgressForChapterID:(NSInteger)chapterID charOffset:(NSUInteger)charOffset

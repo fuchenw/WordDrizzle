@@ -121,7 +121,7 @@ const nativeSources = [
   'WDImagePreviewViewController.h', 'WDImagePreviewViewController.m',
   'WDOfflineSpeech.h', 'WDOfflineSpeech.m', 'WDReaderNavigator.h', 'WDReaderNavigator.m', 'WDReaderViewController.h', 'WDReaderViewController.m', 'WDStorage.h', 'WDStorage.m',
   'WDSettingsViewController.h', 'WDSettingsViewController.m', 'WDSettingsExchange.h', 'WDSettingsExchange.m',
-  'WDTextLayout.h', 'WDTextLayout.m', 'WDVocabViewController.h', 'WDVocabViewController.m',
+  'WDStatsViewController.h', 'WDStatsViewController.m', 'WDTextLayout.h', 'WDTextLayout.m', 'WDVocabViewController.h', 'WDVocabViewController.m',
   'WDZipArchive.h', 'WDZipArchive.m', 'main.m'
 ];
 const samplePath = nativeRoot + '/Resources/sample_content.sqlite';
@@ -265,7 +265,7 @@ function verifyNativeMetadata() {
   expect(value('WordDrizzle_CFLAGS') === '-fobjc-arc', 'Native Makefile must enable ARC');
   expect(value('WordDrizzle_LIBRARIES').split(/\s+/).sort().join(' ') === 'sqlite3 z',
     'Native Makefile must link only system libsqlite3 and libz');
-  expect(value('WordDrizzle_FRAMEWORKS').split(/\s+/).sort().join(' ') === 'AVFoundation CoreGraphics Foundation ImageIO UIKit',
+  expect(value('WordDrizzle_FRAMEWORKS').split(/\s+/).sort().join(' ') === 'AVFoundation CoreGraphics Foundation ImageIO QuartzCore UIKit',
     'Native Makefile must link only the expected system frameworks');
   const units = value('WordDrizzle_FILES').split(/\s+/).sort();
   const required = nativeSources.filter(name => name.endsWith('.m')).map(name => 'Sources/' + name).sort();

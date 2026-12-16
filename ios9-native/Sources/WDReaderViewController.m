@@ -180,6 +180,15 @@ static NSString *WDDefinition(NSDictionary *entry) {
 @property (nonatomic, strong, nullable) NSNumber *savedChapterID;
 @property (nonatomic) NSUInteger savedOffset;
 @property (nonatomic) NSRange highlightedWord;
+@property (nonatomic) BOOL readerVisible;
+@property (nonatomic) BOOL startAfterRestore;
+@property (nonatomic, strong) NSDate *readingStart;
+@property (nonatomic) NSTimeInterval readingUptime;
+@property (nonatomic) NSTimeInterval readingDeadline;
+@property (nonatomic) NSTimeInterval readingFraction;
+@property (nonatomic) NSUInteger pendingCharacters;
+@property (nonatomic) NSRange dragSource;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSMutableIndexSet *> *readSpans;
 @end
 
 @implementation WDReaderViewController
@@ -189,6 +198,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
     if (!self) return nil;
     _storage = storage;
     _highlightedWord = NSMakeRange(NSNotFound, 0);
+    _readSpans = [NSMutableDictionary dictionary];
     return self;
 }
 
@@ -314,6 +324,8 @@ static NSString *WDDefinition(NSDictionary *entry) {
     [self showChapter:openIndex];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(willResignActive:)
                                                  name:UIApplicationWillResignActiveNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(didBecomeActive:)
+                                                 name:UIApplicationDidBecomeActiveNotification object:nil];
 }
 
 - (void)dealloc {
@@ -355,6 +367,10 @@ static NSString *WDDefinition(NSDictionary *entry) {
         }
         self.pendingRestore = nil;
         self.preparing = NO;
+        if (self.startAfterRestore) {
+            self.startAfterRestore = NO;
+            [self noteReadingActivity];
+        }
     }
     [self layoutChapterEnd];
     [self queueDecoration];
@@ -362,6 +378,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
 
 - (void)viewWillTransitionToSize:(CGSize)size
        withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    self.dragSource = NSMakeRange(0, 0);
     [self rememberAnchor];
     self.rotating = YES;
     [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
@@ -466,7 +483,11 @@ static NSString *WDDefinition(NSDictionary *entry) {
 }
 
 - (void)nextChapter {
-    if (self.currentChapter + 1 < self.chapters.count) [self goToChapter:self.currentChapter + 1];
+    if (self.currentChapter + 1 >= self.chapters.count) return;
+    // Only an explicit next at the end credits the last (possibly sole) page.
+    if (CGRectGetMaxY(self.reader.bounds) >= self.reader.contentSize.height - 1)
+        [self creditReadingFrom:[self visibleSourcePage] to:self.chapterLayout.text.length];
+    [self goToChapter:self.currentChapter + 1];
 }
 
 - (void)buildToolbar {
@@ -532,6 +553,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
 
 - (void)showNavigator:(BOOL)search {
     if (self.presentedViewController || !self.chapters.count || self.preparing || self.rotating) return;
+    [self stopReading];
     [self hideLookup];
     NSUInteger display = self.pendingRestore ? self.pendingRestore.unsignedIntegerValue : [self visibleDisplayAnchor];
     NSUInteger offset = display < self.body.length ?
@@ -540,6 +562,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
     WDReaderNavigator *list = [[WDReaderNavigator alloc] initWithStorage:self.storage chapters:self.chapters
         current:self.currentChapter offset:offset search:search choose:^(NSUInteger chapter, NSUInteger at, NSString *query) {
             [weakSelf jumpToChapter:chapter offset:at query:query];
+            [weakSelf noteReadingActivity];
         }];
     list.modalPresentationStyle = UIModalPresentationPopover;
     list.popoverPresentationController.barButtonItem = search ? self.searchButton : self.contentsButton;
@@ -603,6 +626,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
 
 - (void)showAppearance {
     if (self.presentedViewController) return;
+    [self stopReading];
     UIViewController *panel = [[UIViewController alloc] init];
     panel.modalPresentationStyle = UIModalPresentationPopover;
     panel.popoverPresentationController.barButtonItem = self.appearanceButton;
@@ -978,10 +1002,13 @@ static NSString *WDDefinition(NSDictionary *entry) {
 - (void)previewPicture:(WDReaderPicture *)button {
     UIImage *image = button.currentImage;
     if (!image || self.presentedViewController || self.rotating) return;
+    [self stopReading];
     [self hideLookup];
-    [self presentViewController:[[WDImagePreviewViewController alloc] initWithImage:image
-                           assetID:button.assetID storage:self.storage]
-                       animated:YES completion:nil];
+    WDImagePreviewViewController *preview = [[WDImagePreviewViewController alloc]
+        initWithImage:image assetID:button.assetID storage:self.storage];
+    __weak WDReaderViewController *weakSelf = self;
+    preview.onDismiss = ^{ [weakSelf noteReadingActivity]; };
+    [self presentViewController:preview animated:YES completion:nil];
 }
 
 - (void)removePicture:(NSNumber *)key {
@@ -1038,6 +1065,8 @@ static NSString *WDDefinition(NSDictionary *entry) {
 }
 
 - (void)showChapter:(NSUInteger)index {
+    [self stopReading];
+    self.startAfterRestore = NO;
     NSTimeInterval started = [WDBenchLogger now];
     [self hideLookup];
     self.currentChapter = index;
@@ -1093,6 +1122,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
         self.status.hidden = NO;
         return;
     }
+    self.startAfterRestore = YES;
     self.pendingRestore = @(opening < display.length ? opening : 0);
     [self.body setAttributedString:display];
     [self applyAppearance];
@@ -1126,8 +1156,104 @@ static NSString *WDDefinition(NSDictionary *entry) {
         [self persistPosition:[self.chapterLayout sourceRangeForDisplayRange:NSMakeRange(display, 0)].location];
 }
 
+// Only foreground time in a loaded, uncovered reader counts. Uptime measures
+// intervals; wall time is only the local-day anchor for storage. Keep fractions
+// across chapter changes and limit an unattended page to two minutes.
+- (void)flushReading {
+    if (!self.readingStart) return;
+    NSTimeInterval now = [NSProcessInfo processInfo].systemUptime;
+    NSTimeInterval elapsed = self.readingFraction + MAX(0, MIN(now, self.readingDeadline) - self.readingUptime);
+    NSUInteger seconds = (NSUInteger)floor(elapsed);
+    if ((seconds || self.pendingCharacters) &&
+        ![self.storage recordReadingAtDate:self.readingStart durationSeconds:seconds characterCount:self.pendingCharacters])
+        self.navigationItem.prompt = @"本次阅读统计未保存";
+    self.pendingCharacters = 0;
+    self.readingFraction = elapsed - seconds;
+    self.readingUptime = now;
+    self.readingStart = [NSDate date];
+}
+
+- (void)stopReading {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(checkpointReading) object:nil];
+    [self flushReading];
+    self.readingStart = nil;
+    self.dragSource = NSMakeRange(0, 0);
+}
+
+- (void)checkpointReading {
+    if (!self.readingStart) return;
+    if (!self.readerVisible || self.presentedViewController ||
+        [UIApplication sharedApplication].applicationState != UIApplicationStateActive ||
+        [NSProcessInfo processInfo].systemUptime >= self.readingDeadline) {
+        [self stopReading];
+        return;
+    }
+    [self flushReading];
+    [self performSelector:@selector(checkpointReading) withObject:nil afterDelay:60];
+}
+
+- (void)noteReadingActivity {
+    if (!self.readerVisible || !self.storage.canSaveState || self.presentedViewController ||
+        [UIApplication sharedApplication].applicationState != UIApplicationStateActive ||
+        self.pendingRestore || !self.body.length || !self.chapterLayout) return;
+    NSTimeInterval now = [NSProcessInfo processInfo].systemUptime;
+    if (self.readingStart && now >= self.readingDeadline) [self stopReading];
+    if (!self.readingStart) {
+        self.readingStart = [NSDate date];
+        self.readingUptime = now;
+        [self performSelector:@selector(checkpointReading) withObject:nil afterDelay:60];
+    }
+    self.readingDeadline = now + 120;
+}
+
+// Start only on a real page turn or drag. Cap a long fling at the source
+// text that was actually on screen, excluding all attachment placeholders.
+- (NSRange)visibleSourcePage {
+    if (!self.readingStart || self.preparing || self.rotating || self.pendingRestore ||
+        !self.body.length || CGRectIsEmpty(self.reader.bounds)) return NSMakeRange(0, 0);
+    UIEdgeInsets inset = self.reader.textContainerInset;
+    CGRect box = CGRectOffset(self.reader.bounds, -inset.left, -inset.top);
+    NSRange glyphs = [self.glossLayout glyphRangeForBoundingRect:box inTextContainer:self.reader.textContainer];
+    if (!glyphs.length || glyphs.location == NSNotFound) return NSMakeRange(0, 0);
+    NSRange page = [self.chapterLayout sourceRangeForDisplayRange:
+        [self.glossLayout characterRangeForGlyphRange:glyphs actualGlyphRange:NULL]];
+    // A restored source position may be part-way into the first visible line.
+    NSUInteger anchor = [self visibleDisplayAnchor];
+    if (anchor >= self.body.length) return NSMakeRange(0, 0);
+    NSUInteger start = [self.chapterLayout sourceRangeForDisplayRange:NSMakeRange(anchor, 0)].location;
+    start = MAX(start, page.location);
+    return start < NSMaxRange(page) ? NSMakeRange(start, NSMaxRange(page) - start) : NSMakeRange(0, 0);
+}
+
+- (void)creditReadingFrom:(NSRange)page to:(NSUInteger)end {
+    if (!self.readingStart || !page.length || end == NSNotFound || end <= page.location ||
+        self.preparing || self.rotating || self.pendingRestore || NSMaxRange(page) > self.chapterLayout.text.length) return;
+    NSRange advanced = NSMakeRange(page.location, MIN(page.length, end - page.location));
+    NSNumber *key = @(self.currentChapter);
+    NSMutableIndexSet *seen = self.readSpans[key];
+    if (!seen) self.readSpans[key] = seen = [NSMutableIndexSet indexSet];
+    self.pendingCharacters += advanced.length - [seen countOfIndexesInRange:advanced];
+    [seen addIndexesInRange:advanced];
+}
+
+- (void)finishReadingTurn:(NSRange)page {
+    if (!page.length || !self.readingStart || self.rotating || self.pendingRestore || self.preparing) return;
+    NSUInteger anchor = [self visibleDisplayAnchor];
+    if (anchor < self.body.length)
+        [self creditReadingFrom:page to:[self.chapterLayout sourceRangeForDisplayRange:NSMakeRange(anchor, 0)].location];
+}
+
+- (void)popoverPresentationControllerDidDismissPopover:(UIPopoverPresentationController *)controller {
+    [self noteReadingActivity];
+}
+
+- (void)didBecomeActive:(NSNotification *)notification {
+    [self noteReadingActivity];
+}
+
 - (void)willResignActive:(NSNotification *)notification {
     (void)notification;
+    [self stopReading];
     [self persistVisiblePosition];
 }
 
@@ -1140,20 +1266,40 @@ static NSString *WDDefinition(NSDictionary *entry) {
     [self queueDecoration];
 }
 
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    self.readerVisible = YES;
+    [self noteReadingActivity];
+}
+
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    self.readerVisible = NO;
+    [self stopReading];
     [WDOfflineSpeech stop];
     // Returning to the shelf may interrupt scrolling before its final callback.
     [self persistVisiblePosition];
     [self showImmersiveReader:NO];
 }
 
+- (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
+    if (scrollView != self.reader) return;
+    [self noteReadingActivity];
+    self.dragSource = [self visibleSourcePage];
+}
+
 - (void)scrollViewDidEndDragging:(UIScrollView *)scrollView willDecelerate:(BOOL)decelerate {
-    if (scrollView == self.reader && !decelerate) [self persistVisiblePosition];
+    if (scrollView == self.reader && !decelerate) [self finishReadingDrag];
 }
 
 - (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView {
-    if (scrollView == self.reader) [self persistVisiblePosition];
+    if (scrollView == self.reader) [self finishReadingDrag];
+}
+
+- (void)finishReadingDrag {
+    [self finishReadingTurn:self.dragSource];
+    self.dragSource = NSMakeRange(0, 0);
+    [self persistVisiblePosition];
 }
 
 // Decorate two viewports at a time, off the draw path. Each cache entry has
@@ -1445,10 +1591,12 @@ static NSString *WDDefinition(NSDictionary *entry) {
 - (void)turnPageForward:(BOOL)forward {
     CGFloat y = [self.chapterLayout pageOffsetInTextView:self.reader forward:forward];
     if (fabs(y - self.reader.contentOffset.y) < 0.5) return;
+    NSRange page = [self visibleSourcePage];
     self.restoredAnchor = nil;
     [self.reader setContentOffset:CGPointMake(0, y) animated:NO];
     [self layoutChapterEnd];
     [self decorateViewport:NO matchingKey:nil];
+    [self finishReadingTurn:page];
     [self persistVisiblePosition];
 }
 
@@ -1458,6 +1606,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
         [self showImmersiveReader:NO];
         return;
     }
+    [self noteReadingActivity];
     NSTimeInterval started = [WDBenchLogger now];
     CGPoint point = [gesture locationInView:self.reader];
     NSRange range = [self.chapterLayout wordRangeAtPoint:point inTextView:self.reader];

@@ -8,7 +8,34 @@
 | --- | --- |
 | [main](https://github.com/fuchenw/WordDrizzle/tree/main) | 现代浏览器，完整的 EPUB 阅读、进度、注音和词书管理（PC Web 主干） |
 | [ipad-ios9](https://github.com/fuchenw/WordDrizzle/tree/ipad-ios9) | 面向 iOS 9.0 Safari / 离线查看器的轻量文字版，生成单文件 HTML |
-| [ios9-native](https://github.com/fuchenw/WordDrizzle/tree/ios9-native) | 面向越狱 iPad iOS 9.0 的 Objective-C / UIKit / TextKit / SQLite 原生 App，支持离线多书书架、大词典与跨端同步 |
+| [ios9-native](https://github.com/fuchenw/WordDrizzle/tree/ios9-native) | 面向越狱 iPad iOS 9.0 的 Objective-C / UIKit / TextKit / SQLite 原生 App（当前 **v0.8.0**），支持多格式直导图文、多词典双轨、矢量学习统计与局域网传书 |
+
+## iOS 9.0 原生 App（`ios9-native` · v0.8.0）
+
+面向越狱 iPad（iOS 9.0+ / arm64）的零第三方依赖原生 Objective-C 应用（UIKit / TextKit / CoreGraphics / ImageIO / AVFoundation / SQLite / libz），离线运行，数据完全本地化。
+
+### 核心功能（v0.8.0）
+
+- **Web 风格网格书架与文件夹**：响应式 `UICollectionView` 卡片网格（横屏 4 列 / 竖屏 3 列，纸色/纯白/夜间自适应），支持封面缩略图、阅读进度与预估生词率徽标、文件夹新建/重命名/删除与长按归类。
+- **独立完整设置页**：对齐 PC Web 版设置体系，支持词频门槛（`全部 / 2k+ / 5k+ / 9k+ / 15k+`）、译/频/词三开关、译文字号与颜色、词频与生词 `1–5/w/i` 双调色板（含自定义 Hex 编辑）、点击翻页/连续滚动双模式与沉浸全屏。
+- **原生直导 EPUB（含图文）/ HTML / MD**：支持系统「用 WordDrizzle 打开」、收件箱自动扫描与后台分章流式入库；正文插图采用 `ImageIO` 降采样 + LRU 缓存防 OOM，支持点击大图缩放预览。
+- **MDX 转库与多词典双轨切换**：电脑端 `scripts/prepare-native-db.mjs`（Node 24 内置 `node:sqlite`，零原生编译依赖）可将 EPUB、StarDict 或 MDX 转为标准 `.sqlite`；iPad 端支持「行间极简词典（单选保 60fps）」与「点击详查词典（多选排序切换）」双轨分离。
+- **阅读与复习全链路增强**：短语扩选查词与多词高亮、离线单词/原句朗读（`AVSpeechSynthesizer`）、查词频次与顽固词排序、书内全文检索与书签、生词本搜索与抽认卡自测、单书预估生词率体检。
+- **学习进度可视化**：纯 `CoreGraphics` + `CAShapeLayer` 矢量自绘统计页（KPI 概览、7/30/90 天词汇掌握变化堆叠面积图、评级分布环形图、12 周阅读活跃热力图）。
+- **局域网 Wi-Fi 传书与跨端同步**：设置页一键开启局域网 HTTP 传书服务，浏览器拖拽上传 `.epub` / `.html` / `.md` / `.sqlite` / `wordbook.yaml` / `import.json` 自动归类入库；支持跨端同步协议 JSON v2（100% 向下兼容 v1）、PC `wordbook.yaml` 导入与 CSV 导出（导入前自动备份）。
+
+### 电脑端预处理与打包
+
+```sh
+# 预处理 EPUB / 词典 / MDX 为原生 SQLite（需 Node.js 24+）
+node scripts/prepare-native-db.mjs --help
+
+# 源码与元信息静态审计
+node scripts/smoke-guard.mjs
+node scripts/audit-ios9-deb.mjs --source-only --report build-audit.md
+```
+
+云端 `.github/workflows/ios9-native.yml` 使用固定版本 Theos + iPhoneOS 9.3 SDK 自动交叉编译 arm64 `.deb` 并执行五项二进制静态审计。
 
 ## iOS 9.0 轻量版
 

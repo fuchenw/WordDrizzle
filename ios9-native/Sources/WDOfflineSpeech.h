@@ -5,5 +5,6 @@
 @interface WDOfflineSpeech : UIStackView
 + (instancetype)controlsForWord:(NSString *)word sentence:(NSString *)sentence;
 - (void)setWord:(NSString *)word sentence:(NSString *)sentence;
+- (void)identifyVocabularyRow:(NSInteger)row;
 + (void)stop;
 @end

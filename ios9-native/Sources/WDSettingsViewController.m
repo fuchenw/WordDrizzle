@@ -447,6 +447,8 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
                     move.tag = button.tag;
                     NSString *action = d < 0 ? @"上移" : @"下移";
                     [move setTitle:action forState:UIControlStateNormal];
+                    move.accessibilityIdentifier = [button.accessibilityIdentifier
+                        stringByAppendingString:d < 0 ? @".up" : @".down"];
                     move.accessibilityLabel = [action stringByAppendingString:title];
                     move.enabled = d < 0 ? position > 0 : position+1 < details.count;
                     [move addTarget:self action:d < 0 ? @selector(moveUp:) : @selector(moveDown:)
@@ -617,6 +619,8 @@ static CGFloat WDLinear(CGFloat component) {
 - (void)refreshGlossButton {
     NSString *hex = [[NSUserDefaults standardUserDefaults] stringForKey:@"wd.reader.glossColor"];
     NSString *value = WDSettingsColor(hex) ? hex : @"跟随主题";
+    self.glossColorButton.accessibilityLabel = @"编辑译文颜色";
+    self.glossColorButton.accessibilityValue = value;
     [self.glossColorButton setTitle:[@"译文颜色 · " stringByAppendingString:value] forState:UIControlStateNormal];
 }
 
@@ -659,6 +663,7 @@ static CGFloat WDLinear(CGFloat component) {
         field.keyboardType = UIKeyboardTypeASCIICapable;
         field.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
         field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.accessibilityIdentifier = @"wd.settings.color.hex";
         field.accessibilityLabel = @"十六进制颜色值";
         [field addTarget:self action:@selector(checkHex:) forControlEvents:UIControlEventEditingChanged];
     }];

@@ -118,6 +118,7 @@ const nativeSources = [
   'WDExchange.h', 'WDExchange.m',
   'WDGlossLayoutManager.h', 'WDGlossLayoutManager.m',
   'WDReaderViewController.h', 'WDReaderViewController.m', 'WDStorage.h', 'WDStorage.m',
+  'WDSettingsViewController.h', 'WDSettingsViewController.m', 'WDSettingsExchange.h', 'WDSettingsExchange.m',
   'WDTextLayout.h', 'WDTextLayout.m', 'WDVocabViewController.h', 'WDVocabViewController.m', 'main.m'
 ];
 const samplePath = nativeRoot + '/Resources/sample_content.sqlite';

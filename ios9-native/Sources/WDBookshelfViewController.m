@@ -2,7 +2,7 @@
 #import "WDReaderViewController.h"
 #import "WDStorage.h"
 #import "WDVocabViewController.h"
-#import "WDExchange.h"
+#import "WDSettingsViewController.h"
 
 static UIColor *WDShelfColor(unsigned rgb) {
     return [UIColor colorWithRed:(rgb >> 16) / 255.0 green:((rgb >> 8) & 255) / 255.0
@@ -511,78 +511,11 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
 }
 
 - (void)showSettings {
-    [self showImport];
-}
-
-- (void)runExchangeForFile:(NSString *)name {
-    BOOL importing = name != nil;
-    if (!self.refreshButton.enabled) return;
-    [self setShelfBusy:YES];
-    self.navigationItem.prompt = importing ? @"正在备份并合并学习记录…" : @"正在导出学习记录…";
+    if (self.busy || self.presentedViewController || self.navigationController.topViewController != self) return;
     __weak WDBookshelfViewController *weakSelf = self;
-    [self.catalogQueue addOperationWithBlock:^{
-        NSError *error = nil;
-        NSDictionary *result = nil;
-        if ([name isEqualToString:@"wordbook.yaml"]) result = [WDExchange importWordbookWithError:&error];
-        else if ([name isEqualToString:@"import.json"]) result = [WDExchange importWithError:&error];
-        NSURL *file = importing ? nil : [WDExchange exportWithError:&error];
-        NSString *title, *message;
-        if (result) {
-            title = @"导入完成";
-            message = [NSString stringWithFormat:
-                @"冲突 %@ 条：采用导入 %@ 条，保留本地 %@ 条。\n\n导入前备份：exports/%@",
-                result[@"conflicts"], result[@"incomingWins"], result[@"localWins"], result[@"backup"]];
-        } else if (file) {
-            title = @"导出完成";
-            message = [@"Documents/WordDrizzle/exports/" stringByAppendingString:file.lastPathComponent];
-        } else {
-            title = importing ? @"导入未完成" : @"导出未完成";
-            message = error.localizedDescription ?: @"请检查学习库与文件后重试。";
-        }
-        [[NSOperationQueue mainQueue] addOperationWithBlock:^{
-            WDBookshelfViewController *shelf = weakSelf;
-            shelf.navigationItem.prompt = nil;
-            [shelf setShelfBusy:NO];
-            if (result) [shelf refreshShelf];
-            [shelf showNotice:title message:message];
-        }];
-    }];
-}
-
-- (void)showImport {
-    if (self.presentedViewController || !self.refreshButton.enabled) return;
-    [self setShelfBusy:YES];
-    __weak WDBookshelfViewController *weakSelf = self;
-    [self.catalogQueue addOperationWithBlock:^{
-        NSArray *files = [WDExchange availableImportFiles];
-        [[NSOperationQueue mainQueue] addOperationWithBlock:^{
-            WDBookshelfViewController *shelf = weakSelf;
-            [shelf setShelfBusy:NO];
-            if (shelf && shelf.navigationController.topViewController == shelf && !shelf.presentedViewController)
-                [shelf presentExchangeFiles:files];
-        }];
-    }];
-}
-
-- (void)presentExchangeFiles:(NSArray<NSString *> *)files {
-    NSString *found = files.count ? [@"已检测到：" stringByAppendingString:[files componentsJoinedByString:@"、"]]
-        : @"没有可导入的文件。请放入 import.json 或 wordbook.yaml。";
-    NSString *message = [NSString stringWithFormat:
-        @"Documents/WordDrizzle/\n%@\n\n导入前自动备份。JSON 采用较新的记录；YAML 只补入新词，保留已有评级和原句。导出文件含原句，请妥善保管。", found];
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"同步学习记录"
-        message:message preferredStyle:UIAlertControllerStyleActionSheet];
-    __weak WDBookshelfViewController *weakSelf = self;
-    for (NSString *name in files) {
-        [sheet addAction:[UIAlertAction actionWithTitle:[@"备份并导入 " stringByAppendingString:name]
-            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-                [weakSelf runExchangeForFile:name];
-            }]];
-    }
-    [sheet addAction:[UIAlertAction actionWithTitle:@"导出 JSON" style:UIAlertActionStyleDefault
-        handler:^(UIAlertAction *action) { [weakSelf runExchangeForFile:nil]; }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItems.firstObject;
-    [self presentViewController:sheet animated:YES completion:nil];
+    WDSettingsViewController *settings = [[WDSettingsViewController alloc]
+        initWithCatalogQueue:self.catalogQueue onLibraryChanged:^{ [weakSelf refreshShelf]; }];
+    [self.navigationController pushViewController:settings animated:YES];
 }
 
 @end

@@ -68,7 +68,9 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
 
 @interface WDShelfCell : UICollectionViewCell
 @property (nonatomic, strong) UILabel *titleLine, *author, *progress;
-@property (nonatomic, strong) UIButton *move, *rate;
+@property (nonatomic, strong) UIButton *rate;
+@property (nonatomic) BOOL manageable;
+@property (nonatomic, copy) void (^onManage)(WDShelfCell *cell);
 @property (nonatomic, strong) NSOperation *coverRequest;
 @property (nonatomic) NSUInteger coverGeneration;
 @end
@@ -95,9 +97,6 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
             label.isAccessibilityElement = NO;
             [self.contentView addSubview:label];
         }
-        _move = [UIButton buttonWithType:UIButtonTypeSystem];
-        [_move setTitle:@"移动" forState:UIControlStateNormal];
-        [self.contentView addSubview:_move];
         self.isAccessibilityElement = YES;
         self.accessibilityTraits = UIAccessibilityTraitButton;
     }
@@ -111,7 +110,6 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
     self.author.frame = CGRectMake(14, 183, width - 28, 19);
     self.progress.frame = CGRectMake(14, 202, width - 28, 21);
     self.rate.frame = CGRectMake(10, 223, width - 20, 44);
-    self.move.frame = CGRectMake(width - 58, 4, 54, 44);
 }
 
 - (void)setHighlighted:(BOOL)highlighted {
@@ -120,8 +118,8 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
 }
 
 - (BOOL)moveFromVoiceOver:(UIAccessibilityCustomAction *)action {
-    if (self.move.hidden || !self.move.enabled) return NO;
-    [self.move sendActionsForControlEvents:UIControlEventTouchUpInside];
+    if (!self.manageable || !self.onManage) return NO;
+    self.onManage(self);
     return YES;
 }
 
@@ -137,12 +135,12 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
     self.coverRequest = nil;
     WDShelfCard *card = (WDShelfCard *)self.backgroundView;
     card.thumbnail = nil;
-    self.move.backgroundColor = UIColor.clearColor;
     [card setNeedsDisplay];
 }
 
 - (void)prepareForReuse {
     [super prepareForReuse];
+    self.onManage = nil;
     [self clearCover];
 }
 
@@ -164,7 +162,6 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
             if (!image || image.size.width <= 0 || image.size.height <= 0) return;
             WDShelfCard *target = (WDShelfCard *)cell.backgroundView;
             target.thumbnail = image;
-            cell.move.backgroundColor = WDShelfColor(target.night ? 0x1F2937 : 0xFFFFFF);
             [target setNeedsDisplay];
         }];
     }
@@ -174,14 +171,12 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
     self.rate.tintColor = WDAccent(night);
     self.rate.backgroundColor = [WDAccent(night) colorWithAlphaComponent:0.08];
     self.rate.accessibilityIdentifier = [NSString stringWithFormat:@"wd.shelf.estimate.%ld", (long)index];
-    self.progress.textColor = self.move.tintColor = WDAccent(night);
-    self.move.hidden = folder || (!movable && !row[@"bookURL"]);
-    self.move.accessibilityIdentifier = [NSString stringWithFormat:@"wd.shelf.move.%ld", (long)index];
-    self.move.accessibilityLabel = [NSString stringWithFormat:@"移动或删除《%@》", row[@"title"] ?: @""];
+    self.progress.textColor = WDAccent(night);
+    self.manageable = !folder && (movable || row[@"bookURL"] != nil);
     NSMutableArray *actions = [NSMutableArray array];
     if (!folder) [actions addObject:[[UIAccessibilityCustomAction alloc] initWithName:@"抽样预估生词率"
         target:self selector:@selector(estimateFromVoiceOver:)]];
-    if (!self.move.hidden) [actions addObject:[[UIAccessibilityCustomAction alloc] initWithName:@"移动或删除书籍"
+    if (self.manageable) [actions addObject:[[UIAccessibilityCustomAction alloc] initWithName:@"移动或删除书籍"
         target:self selector:@selector(moveFromVoiceOver:)]];
     self.accessibilityCustomActions = actions;
     if (folder) {
@@ -209,7 +204,7 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
         self.accessibilityIdentifier = [NSString stringWithFormat:@"wd.shelf.book.%ld", (long)index];
         self.accessibilityLabel = [NSString stringWithFormat:@"打开《%@》，%@，%@，%@",
             self.titleLine.text, self.author.text, self.progress.text, label];
-        self.accessibilityHint = !self.move.hidden ? @"双击阅读，长按可移动或删除" : @"双击阅读";
+        self.accessibilityHint = self.manageable ? @"双击阅读，长按可移动或删除" : @"双击阅读";
     }
 }
 @end
@@ -519,7 +514,15 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
     WDShelfCell *cell = [grid dequeueReusableCellWithReuseIdentifier:@"card" forIndexPath:indexPath];
     [cell display:self.rows[indexPath.item] index:indexPath.item night:self.night movable:self.foldersAvailable];
     [cell.rate addTarget:self action:@selector(estimateButton:) forControlEvents:UIControlEventTouchUpInside];
-    [cell.move addTarget:self action:@selector(moveButton:) forControlEvents:UIControlEventTouchUpInside];
+    __weak WDBookshelfViewController *weakSelf = self;
+    cell.onManage = ^(WDShelfCell *targetCell) {
+        WDBookshelfViewController *shelf = weakSelf;
+        if (!shelf) return;
+        NSIndexPath *path = [shelf.grid indexPathForCell:targetCell];
+        if (!path) return;
+        CGPoint center = [targetCell convertPoint:CGPointMake(CGRectGetMidX(targetCell.bounds), CGRectGetMidY(targetCell.bounds)) toView:shelf.grid];
+        [shelf offerMoveAtPoint:center];
+    };
     return cell;
 }
 
@@ -672,10 +675,6 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
     }];
     self.estimate = job;
     [self.importQueue addOperation:job];
-}
-
-- (void)moveButton:(UIButton *)sender {
-    [self offerMoveAtPoint:[sender convertPoint:CGPointMake(27, 22) toView:self.grid]];
 }
 
 - (void)confirmDeleteBook:(NSDictionary *)book {

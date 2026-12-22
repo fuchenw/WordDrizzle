@@ -584,15 +584,15 @@ static NSData *WDReadExchange(NSString *path, BOOL requireReadOnly)
     return ok ? data : nil;
 }
 
-static NSURL *WDWriteExchange(NSString *folder, NSData *bytes, BOOL backup, BOOL csv, NSError **error)
+static NSURL *WDWriteExchange(NSString *folder, NSData *bytes, BOOL backup, NSString *prefix, NSString *extension, NSError **error)
 {
     NSString *exports = [folder stringByAppendingPathComponent:@"exports"];
     if (!WDPlainDirectory(folder, NO) || !WDPlainDirectory(exports, YES))
         return WDFail(error, @"请检查 WordDrizzle/exports 目录。");
     if (!bytes.length || bytes.length > WDExchangeLimit)
         return WDFail(error, @"无法生成完整的同步文件，单份文件上限为 32 MiB。");
-    NSString *file = [NSString stringWithFormat:@"%@-%@.%@", csv ? @"vocab" : (backup ? @"backup" : @"export"),
-                      [NSUUID UUID].UUIDString, csv ? @"csv" : @"json"];
+    NSString *file = [NSString stringWithFormat:@"%@-%@.%@", prefix,
+                      [NSUUID UUID].UUIDString, extension];
     NSString *path = [exports stringByAppendingPathComponent:file];
     const char *name = path.fileSystemRepresentation;
     int fd = name ? open(name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600) : -1;
@@ -626,7 +626,33 @@ static NSURL *WDWriteExchange(NSString *folder, NSData *bytes, BOOL backup, BOOL
 static NSURL *WDWriteJSON(NSString *folder, NSDictionary *document, BOOL backup, NSError **error)
 {
     NSData *bytes = [NSJSONSerialization dataWithJSONObject:document options:0 error:NULL];
-    return WDWriteExchange(folder, bytes, backup, NO, error);
+    return WDWriteExchange(folder, bytes, backup, backup ? @"backup" : @"export", @"json", error);
+}
+
+static NSString *WDYAMLKey(NSString *key)
+{
+    if (!key.length) return @"\"\"";
+    BOOL needsQuotes = [key isEqualToString:@"<<"];
+    unichar first = [key characterAtIndex:0];
+    if (!needsQuotes && (first == '!' || first == '*' || first == '&' || first == '[' || first == ']' ||
+        first == '{' || first == '}' || first == '|' || first == '>' || first == '"' ||
+        first == '\'' || first == '%')) {
+        needsQuotes = YES;
+    } else if (!needsQuotes) {
+        NSCharacterSet *special = [NSCharacterSet characterSetWithCharactersInString:@":#\r\n\t\\"];
+        if ([key rangeOfCharacterFromSet:special].location != NSNotFound) {
+            needsQuotes = YES;
+        }
+    }
+    if (!needsQuotes) return key;
+    NSData *json = [NSJSONSerialization dataWithJSONObject:@[key] options:0 error:NULL];
+    if (json.length >= 2) {
+        NSString *array = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+        if (array.length >= 2 && [array hasPrefix:@"["] && [array hasSuffix:@"]"]) {
+            return [array substringWithRange:NSMakeRange(1, array.length - 2)];
+        }
+    }
+    return key;
 }
 
 // CSV quoting alone does not prevent a spreadsheet evaluating a formula.
@@ -783,13 +809,47 @@ static BOOL WDIsLearningRating(id rating)
         }
     }
     if (!complete) return WDFail(error, @"无法生成完整 CSV，单份文件上限为 32 MiB。");
-    NSURL *exported = WDWriteExchange(folder, csv, NO, YES, error);
+    NSURL *exported = WDWriteExchange(folder, csv, NO, @"vocab", @"csv", error);
     if (exported) {
         long long nowMs = (long long)([[NSDate date] timeIntervalSince1970] * 1000.0);
         long long stamp = MAX(nowMs, maxUpdatedAt);
         if (stamp > 0) [defaults setObject:@(stamp) forKey:WDLastCSVExportKey];
     }
     return exported;
+}
+
++ (NSURL *)exportWordbookYAMLWithError:(NSError **)error
+{
+    if (error) *error = nil;
+    NSString *folder = WDFolderForSync();
+    if (!folder) return WDFail(error, @"请检查 WordDrizzle 目录。");
+    NSDictionary *raw = [WDStorage stateSnapshotWithError:error];
+    if (!raw) return nil;
+    NSDictionary *local = WDDocument(raw);
+    if (!local) return WDFail(error, @"学习记录格式异常，未导出。");
+    NSArray<NSDictionary *> *vocab = local[@"vocab"];
+    if (!vocab.count) return WDFail(error, @"生词本暂无可导出的词条。");
+
+    NSString *header = @"# WordDrizzle Vocabulary\n# Format: word: status (1-5, w, i)\nwords:\n";
+    NSMutableData *yaml = [[header dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
+    BOOL complete = YES;
+    for (NSDictionary *row in vocab) {
+        @autoreleasepool {
+            NSString *wordKey = row[@"word_key"];
+            NSString *rating = row[@"rating"];
+            if (![wordKey isKindOfClass:[NSString class]] || !wordKey.length ||
+                ![rating isKindOfClass:[NSString class]] || !rating.length) continue;
+            NSString *record = [NSString stringWithFormat:@"  %@: %@\n", WDYAMLKey(wordKey), rating];
+            NSData *line = [record dataUsingEncoding:NSUTF8StringEncoding];
+            if (!line.length || line.length > WDExchangeLimit - yaml.length) {
+                complete = NO;
+                break;
+            }
+            [yaml appendData:line];
+        }
+    }
+    if (!complete) return WDFail(error, @"无法生成完整 YAML，单份文件上限为 32 MiB。");
+    return WDWriteExchange(folder, yaml, NO, @"wordbook", @"yaml", error);
 }
 
 + (NSDictionary *)importWordbook:(BOOL)wordbook error:(NSError **)error
@@ -804,7 +864,7 @@ static BOOL WDIsLearningRating(id rating)
     NSDictionary *incoming = wordbook ? WDParseWordbook(data) : WDParse(data, &rejectedV1);
     if (!incoming) {
         if (wordbook) {
-            return WDFail(error, @"词书为空、词条重复或格式错误。请使用 Web 导出的 words: 词书，最多 10 万条、每行 4096 字节。");
+            return WDFail(error, @"词汇评级文件为空、词条重复或格式错误。请使用包含 words: 的 YAML 文件，最多 10 万条、每行 4096 字节。");
         }
         return WDFail(error, rejectedV1 ?
             @"仅支持 WordDrizzle JSON v2 格式，不再兼容旧版 v1。" :

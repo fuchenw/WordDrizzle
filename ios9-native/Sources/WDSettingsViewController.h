@@ -14,6 +14,7 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index);
 @property (nonatomic, copy, readonly) void (^onLibraryChanged)(void);
 @property (nonatomic) BOOL exchangeBusy;
 @property (nonatomic, weak) UILabel *exchangeStatus;
+@property (nonatomic, weak) UILabel *vocabExchangeStatus;
 @property (nonatomic, readonly) BOOL night;
 @property (nonatomic, readonly) UIColor *ink;
 @property (nonatomic, readonly) UIColor *secondary;

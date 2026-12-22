@@ -76,10 +76,11 @@ static void WDRemoveUpload(NSURL *url, const struct stat *original) {
         [name rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/\\:"]].location != NSNotFound ||
         ![ext isEqual:name.pathExtension.lowercaseString]) return nil;
     _name = [name copy];
-    _requiresConfirmation = [name isEqual:@"wordbook.yaml"] || [name isEqual:@"import.json"];
+    BOOL isFrequency = [name isEqual:@"frequency.json"] || [name isEqual:@"coca20000.json"];
+    _requiresConfirmation = [name isEqual:@"wordbook.yaml"] || [name isEqual:@"import.json"] || isFrequency;
     _dictionary = [ext isEqual:@"sqlite"];
     if (!_requiresConfirmation && !_dictionary && ![WDBookInbox acceptsDocumentURL:file]) return nil;
-    off_t limit = _requiresConfirmation ? 16 : (_dictionary || [ext isEqual:@"epub"]) ? 256 : 8;
+    off_t limit = isFrequency ? 32 : _requiresConfirmation ? 16 : (_dictionary || [ext isEqual:@"epub"]) ? 256 : 8;
     if (_identity.st_size <= 0 || _identity.st_size > limit * 1024 * 1024 ||
         (_identity.st_mode & 0777) != 0400) return nil;
     return self;
@@ -93,6 +94,19 @@ static void WDRemoveUpload(NSURL *url, const struct stat *original) {
     *changed = NO;
     if (self.cancelled || !WDSameUpload(_file, &_identity, YES)) return @"未导入，文件已失效。";
     if (_requiresConfirmation && !confirmed) return @"未确认，未合并。";
+    BOOL isFrequency = [_name isEqual:@"frequency.json"] || [_name isEqual:@"coca20000.json"];
+    if (isFrequency) {
+        if (self.cancelled || !WDSameUpload(_file, &_identity, YES)) return @"已取消。";
+        NSError *error = nil;
+        BOOL ok = [WDStorage installFrequencyJSONFromURL:_file error:&error];
+        WDRemoveUpload(_file, &_identity);
+        _file = nil;
+        if (!ok) return error.localizedDescription ?: @"词频表格式无效，未更新。";
+        *changed = YES;
+        NSDictionary *status = [WDStorage frequencyTableStatus];
+        NSNumber *count = status[@"count"];
+        return [NSString stringWithFormat:@"已更新独立词频表（%@ 词）。", count ?: @0];
+    }
     NSArray *before = nil;
     if (_dictionary) {
         if (![WDStorage validateWiFiDictionaryAtURL:_file])

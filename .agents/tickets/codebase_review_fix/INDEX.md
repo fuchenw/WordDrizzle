@@ -10,9 +10,9 @@
 | --- | --- | --- | --- | --- | --- |
 | [T01](./T01-P0-wifi-server-stability-and-fd-race.md) | **P0** | Wi-Fi 传书 Socket fd 竞态与大文件上传稳定性修复 | iOS 9 原生 (`WDWiFiTransferServer.m`) | 历史 Review 验证 | `DONE` |
 | [T02](./T02-P0-epub-import-svg-and-entities.md) | **P0** | EPUB/HTML/MD 导入解析缺陷修复（SVG 封面、HTML4 实体等） | iOS 9 原生 (`WDBookImportContent.m`, `WDBookImporter.m`) | 历史 Review 验证 | `DONE` |
-| [T03](./T03-P0-lemmatization-and-cross-platform-wordkey.md) | **P0** | 词形还原补齐与双端词键匹配统一（解决同词多形态重复标记） | iOS 9 原生 (`WDStorage.m`, `WDReaderViewController.m`) | 本次独立 Review 新增 | `OPEN` |
+| [T03](./T03-P0-lemmatization-and-cross-platform-wordkey.md) | **P0** | 词形还原补齐与双端词键匹配统一（解决同词多形态重复标记） | iOS 9 原生 (`WDStorage.m`, `WDReaderViewController.m`) | 本次独立 Review 新增 | `DONE` |
 | [T04](./T04-P1-web-vocab-export-and-native-sync-ui.md) | **P1** | PC Web 生词导出修复、词书/StarDict 边界加固与 JSON v2 同步 UI 接入 | PC Web (`Reader.tsx`, `Settings.tsx`, `wordbook.ts`, `stardict.ts`) | 融合（历史+新增） | `DONE` |
-| [T05](./T05-P1-storage-perf-and-queue-isolation.md) | **P1** | SQLite 查询热路径缓存优化、词典缓存刷新与后台队列解耦 | iOS 9 原生 (`WDStorage.m`, `WDBookshelfViewController.m`, `WDSettingsViewController.m`) | 历史 Review 验证 | `OPEN` |
+| [T05](./T05-P1-storage-perf-and-queue-isolation.md) | **P1** | SQLite 查询热路径缓存优化、词典缓存刷新与后台队列解耦 | iOS 9 原生 (`WDStorage.m`, `WDBookshelfViewController.m`, `WDSettingsViewController.m`) | 历史 Review 验证 | `DONE` |
 | [T06](./T06-P1-reader-shelf-vocab-ux-polish.md) | **P1** | 阅读/书架/生词本高频体验与健壮性打磨（含书架删书与防误翻页） | iOS 9 原生 (Reader / Shelf / Gloss / DictUI / Vocab / Inbox / Media) | 融合（历史+新增） | `OPEN` |
 | [T07](./T07-P2-srs-review-and-speech-enhancement.md) | **P2** | 离线间隔重复（SRS）复习调度与语音朗读增强 | iOS 9 原生 (`WDStorage.m`, `WDVocabViewController.m`, `WDOfflineSpeech.m`) | 本次独立 Review 新增 | `OPEN` |
 | [T08](./T08-P2-ci-supply-chain-pinning.md) | **P2** | CI Workflow 第三方 Action 版本 SHA 固定对齐 | CI (`.github/workflows/ci.yml`, `nightly_smoke.yml`) | 历史 Review 验证 | `DONE` |

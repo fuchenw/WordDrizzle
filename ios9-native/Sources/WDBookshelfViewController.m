@@ -221,7 +221,8 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
 @property (nonatomic, copy) NSArray<NSDictionary *> *books, *folders, *rows;
 @property (nonatomic, copy) NSDictionary *currentFolder;
 @property (nonatomic, copy) NSString *shelfNote;
-@property (nonatomic, strong) NSOperationQueue *catalogQueue;
+@property (nonatomic, strong) NSOperationQueue *uiQueryQueue;
+@property (nonatomic, strong) NSOperationQueue *importQueue;
 @property (nonatomic, strong) NSOperation *estimate;
 @property (nonatomic, strong) UIBarButtonItem *refreshButton;
 @property (nonatomic) BOOL night, busy, foldersAvailable;
@@ -245,8 +246,12 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
     [super viewDidLoad];
     self.title = @"书架";
     self.automaticallyAdjustsScrollViewInsets = NO;
-    self.catalogQueue = [[NSOperationQueue alloc] init];
-    self.catalogQueue.maxConcurrentOperationCount = 1;
+    self.uiQueryQueue = [[NSOperationQueue alloc] init];
+    self.uiQueryQueue.maxConcurrentOperationCount = 1;
+    self.uiQueryQueue.qualityOfService = NSQualityOfServiceUserInitiated;
+    self.importQueue = [[NSOperationQueue alloc] init];
+    self.importQueue.maxConcurrentOperationCount = 1;
+    self.importQueue.qualityOfService = NSQualityOfServiceUtility;
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(cancelEstimateOnBackground:)
         name:UIApplicationDidEnterBackgroundNotification object:nil];
 
@@ -395,7 +400,7 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
 
 - (void)scheduleBookImport:(NSURL *)url {
     __weak WDBookshelfViewController *weakSelf = self;
-    [self.catalogQueue addOperationWithBlock:^{
+    [self.importQueue addOperationWithBlock:^{
         NSUInteger imported = 0;
         NSString *message = [WDBookInbox processURL:url progress:^(NSString *progress) {
             [[NSOperationQueue mainQueue] addOperationWithBlock:^{
@@ -434,7 +439,7 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
     [self setShelfBusy:YES];
     self.note.text = @"正在整理书架…";
     __weak WDBookshelfViewController *weakSelf = self;
-    [self.catalogQueue addOperationWithBlock:^{
+    [self.uiQueryQueue addOperationWithBlock:^{
         NSError *error = nil;
         NSArray *folders = [WDStorage shelfFoldersWithError:NULL];
         NSArray *rows = [WDStorage bookCatalogWithError:&error] ?: @[];
@@ -553,7 +558,7 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
     if (self.busy || !self.foldersAvailable) return;
     [self setShelfBusy:YES];
     __weak WDBookshelfViewController *weakSelf = self;
-    [self.catalogQueue addOperationWithBlock:^{
+    [self.uiQueryQueue addOperationWithBlock:^{
         NSError *error = nil;
         BOOL success = change(&error);
         NSString *message = error.localizedDescription ?: @"请刷新书架后重试。";
@@ -660,7 +665,7 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
         }];
     }];
     self.estimate = job;
-    [self.catalogQueue addOperation:job];
+    [self.importQueue addOperation:job];
 }
 
 - (void)moveButton:(UIButton *)sender {
@@ -701,7 +706,7 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
 
 - (void)showStatistics {
     if (self.busy || self.presentedViewController || self.navigationController.topViewController != self) return;
-    WDStatsViewController *stats = [[WDStatsViewController alloc] initWithCatalogQueue:self.catalogQueue];
+    WDStatsViewController *stats = [[WDStatsViewController alloc] initWithCatalogQueue:self.uiQueryQueue];
     [self.navigationController pushViewController:stats animated:YES];
 }
 
@@ -709,7 +714,7 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
     if (self.busy || self.presentedViewController || self.navigationController.topViewController != self) return;
     __weak WDBookshelfViewController *weakSelf = self;
     WDSettingsViewController *settings = [[WDSettingsViewController alloc]
-        initWithCatalogQueue:self.catalogQueue onLibraryChanged:^{ [weakSelf refreshShelf]; }];
+        initWithCatalogQueue:self.uiQueryQueue onLibraryChanged:^{ [weakSelf refreshShelf]; }];
     [self.navigationController pushViewController:settings animated:YES];
 }
 

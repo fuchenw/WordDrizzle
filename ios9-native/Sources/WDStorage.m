@@ -1,12 +1,110 @@
 #import "WDStorage.h"
+#import <UIKit/UIKit.h>
 #import <sqlite3.h>
 #import <errno.h>
+#import <fcntl.h>
 #import <math.h>
+#import <pthread.h>
 #import <sys/stat.h>
+#import <unistd.h>
 #import <limits.h>
 #import <stddef.h>
 #import <stdlib.h>
 #import <string.h>
+
+NSString * const WDDictionaryCatalogChangedNotification = @"WD.dictionary.catalogChanged";
+
+static pthread_mutex_t WDGenerationLock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t WDCatalogGeneration = 1;
+static uint64_t WDMemoryWarningGeneration = 1;
+
+static uint64_t WDBumpCatalogGeneration(void)
+{
+    pthread_mutex_lock(&WDGenerationLock);
+    uint64_t next = ++WDCatalogGeneration;
+    pthread_mutex_unlock(&WDGenerationLock);
+    return next;
+}
+
+static uint64_t WDCurrentCatalogGeneration(void)
+{
+    pthread_mutex_lock(&WDGenerationLock);
+    uint64_t current = WDCatalogGeneration;
+    pthread_mutex_unlock(&WDGenerationLock);
+    return current;
+}
+
+static uint64_t WDBumpMemoryWarningGeneration(void)
+{
+    pthread_mutex_lock(&WDGenerationLock);
+    uint64_t next = ++WDMemoryWarningGeneration;
+    pthread_mutex_unlock(&WDGenerationLock);
+    return next;
+}
+
+static uint64_t WDCurrentMemoryWarningGeneration(void)
+{
+    pthread_mutex_lock(&WDGenerationLock);
+    uint64_t current = WDMemoryWarningGeneration;
+    pthread_mutex_unlock(&WDGenerationLock);
+    return current;
+}
+
+static const NSUInteger WDMaxDetailPoolSize = 3;
+
+typedef struct {
+    dev_t dev;
+    ino_t ino;
+    off_t size;
+    time_t mtimeSec;
+    long mtimeNsec;
+} WDFileStamp;
+
+static BOOL WDReadFileStamp(NSURL *url, WDFileStamp *stampOut)
+{
+    NSString *path = url.path;
+    // A trailing slash makes lstat follow a directory symlink on POSIX.
+    while (path.length > 1 && [path hasSuffix:@"/"]) path = [path substringToIndex:path.length - 1];
+    if (!url.isFileURL || !path.length || !path.fileSystemRepresentation) return NO;
+    struct stat st;
+    if (lstat(path.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1) return NO;
+    if (stampOut) {
+        stampOut->dev = st.st_dev;
+        stampOut->ino = st.st_ino;
+        stampOut->size = st.st_size;
+        stampOut->mtimeSec = st.st_mtimespec.tv_sec;
+        stampOut->mtimeNsec = st.st_mtimespec.tv_nsec;
+    }
+    return YES;
+}
+
+static BOOL WDFileStampEqual(WDFileStamp a, WDFileStamp b)
+{
+    return a.dev == b.dev && a.ino == b.ino && a.size == b.size &&
+           a.mtimeSec == b.mtimeSec && a.mtimeNsec == b.mtimeNsec;
+}
+
+@interface WDDetailConnection : NSObject
+@property (nonatomic, copy) NSString *dictionaryID;
+@property (nonatomic, copy) NSString *path;
+@property (nonatomic) WDFileStamp stamp;
+@property (nonatomic) sqlite3 *db;
+- (void)close;
+@end
+
+@implementation WDDetailConnection
+- (void)close
+{
+    if (_db) {
+        sqlite3_close(_db);
+        _db = NULL;
+    }
+}
+- (void)dealloc
+{
+    [self close];
+}
+@end
 
 static const int WDContentID = 1464091476; // WDCT
 static const int WDDictionaryID = 0x57444449; // WDDI
@@ -531,36 +629,307 @@ static NSDictionary *WDCatalogEntry(NSURL *books, NSURL *bookURL, sqlite3_stmt *
     return [row copy];
 }
 
-// Exact spelling always wins within each source. Derive a handful of English
-// alternatives only; keep the original normalized word as the user's rating key.
+static BOOL WDIsWordKey(NSString *key)
+{
+    return key.length > 0 &&
+        [key rangeOfCharacterFromSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].location == NSNotFound;
+}
+
+static BOOL WDHasASCIILetter(NSString *text)
+{
+    for (NSUInteger i = 0; i < text.length; ++i) {
+        unichar c = [text characterAtIndex:i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) return YES;
+    }
+    return NO;
+}
+
+static BOOL WDIsASCIIVowel(unichar c)
+{
+    return c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u';
+}
+
+static NSDictionary<NSString *, id> *WDIrregularHeadwords(void)
+{
+    static NSDictionary<NSString *, id> *table = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        table = @{
+            // Irregular verbs (past / past participle / irregular 3rd-person)
+            @"am": @"be", @"is": @"be", @"are": @"be", @"was": @"be", @"were": @"be", @"been": @"be",
+            @"arose": @"arise", @"arisen": @"arise",
+            @"awoke": @"awake", @"awoken": @"awake",
+            @"bore": @"bear", @"born": @"bear", @"borne": @"bear",
+            @"beaten": @"beat",
+            @"became": @"become",
+            @"began": @"begin", @"begun": @"begin",
+            @"beheld": @"behold",
+            @"bent": @"bend",
+            @"bestrode": @"bestride",
+            @"bound": @"bind",
+            @"bit": @"bite", @"bitten": @"bite",
+            @"bled": @"bleed",
+            @"blew": @"blow", @"blown": @"blow",
+            @"broke": @"break", @"broken": @"break",
+            @"bred": @"breed",
+            @"brought": @"bring",
+            @"built": @"build",
+            @"burnt": @"burn",
+            @"bought": @"buy",
+            @"caught": @"catch",
+            @"chose": @"choose", @"chosen": @"choose",
+            @"clung": @"cling",
+            @"came": @"come",
+            @"crept": @"creep",
+            @"dealt": @"deal",
+            @"dug": @"dig",
+            @"dove": @"dive",
+            @"does": @"do", @"did": @"do", @"done": @"do",
+            @"drew": @"draw", @"drawn": @"draw",
+            @"dreamt": @"dream",
+            @"drank": @"drink", @"drunk": @"drink",
+            @"drove": @"drive", @"driven": @"drive",
+            @"dwelt": @"dwell",
+            @"ate": @"eat", @"eaten": @"eat",
+            @"fell": @"fall", @"fallen": @"fall",
+            @"fed": @"feed",
+            @"felt": @"feel",
+            @"fought": @"fight",
+            @"found": @"find",
+            @"fled": @"flee",
+            @"flung": @"fling",
+            @"flew": @"fly", @"flown": @"fly",
+            @"forbade": @"forbid", @"forbad": @"forbid", @"forbidden": @"forbid",
+            @"forwent": @"forgo", @"forgone": @"forgo",
+            @"foresaw": @"foresee", @"foreseen": @"foresee",
+            @"foregone": @"forego",
+            @"forgot": @"forget", @"forgotten": @"forget",
+            @"forgave": @"forgive", @"forgiven": @"forgive",
+            @"forsook": @"forsake", @"forsaken": @"forsake",
+            @"froze": @"freeze", @"frozen": @"freeze",
+            @"got": @"get", @"gotten": @"get",
+            @"gave": @"give", @"given": @"give",
+            @"goes": @"go", @"went": @"go", @"gone": @"go",
+            @"ground": @"grind",
+            @"grew": @"grow", @"grown": @"grow",
+            @"hung": @"hang",
+            @"has": @"have", @"had": @"have",
+            @"heard": @"hear",
+            @"hewn": @"hew",
+            @"hid": @"hide", @"hidden": @"hide",
+            @"held": @"hold",
+            @"inlaid": @"inlay",
+            @"kept": @"keep",
+            @"knelt": @"kneel",
+            @"knew": @"know", @"known": @"know",
+            @"laid": @"lay",
+            @"led": @"lead",
+            @"leant": @"lean",
+            @"leapt": @"leap",
+            @"learnt": @"learn",
+            @"left": @"leave",
+            @"lent": @"lend",
+            @"lain": @"lie",
+            @"lit": @"light",
+            @"lost": @"lose",
+            @"made": @"make",
+            @"meant": @"mean",
+            @"met": @"meet",
+            @"mislain": @"mislay",
+            @"mistook": @"mistake", @"mistaken": @"mistake",
+            @"misunderstood": @"misunderstand",
+            @"outdid": @"outdo", @"outdone": @"outdo",
+            @"outgrew": @"outgrow", @"outgrown": @"outgrow",
+            @"overcame": @"overcome",
+            @"overdid": @"overdo", @"overdone": @"overdo",
+            @"overheard": @"overhear",
+            @"overslept": @"oversleep",
+            @"overtook": @"overtake", @"overtaken": @"overtake",
+            @"overthrew": @"overthrow", @"overthrown": @"overthrow",
+            @"paid": @"pay",
+            @"pled": @"plead",
+            @"proven": @"prove",
+            @"rebuilt": @"rebuild",
+            @"remade": @"remake",
+            @"repaid": @"repay",
+            @"resold": @"resell",
+            @"retold": @"retell",
+            @"rewrote": @"rewrite", @"rewritten": @"rewrite",
+            @"rode": @"ride", @"ridden": @"ride",
+            @"rang": @"ring", @"rung": @"ring",
+            @"rose": @"rise", @"risen": @"rise",
+            @"ran": @"run",
+            @"said": @"say",
+            @"saw": @"see", @"seen": @"see",
+            @"sawn": @"saw",
+            @"sought": @"seek",
+            @"sold": @"sell",
+            @"sent": @"send",
+            @"sewn": @"sew",
+            @"shook": @"shake", @"shaken": @"shake",
+            @"shone": @"shine",
+            @"shot": @"shoot",
+            @"shown": @"show",
+            @"shrank": @"shrink", @"shrunk": @"shrink", @"shrunken": @"shrink",
+            @"sang": @"sing", @"sung": @"sing",
+            @"sank": @"sink", @"sunk": @"sink", @"sunken": @"sink",
+            @"sat": @"sit",
+            @"slew": @"slay", @"slain": @"slay",
+            @"slept": @"sleep",
+            @"slid": @"slide",
+            @"slung": @"sling",
+            @"slunk": @"slink",
+            @"smelt": @"smell",
+            @"sown": @"sow",
+            @"spoke": @"speak", @"spoken": @"speak",
+            @"sped": @"speed",
+            @"spelt": @"spell",
+            @"spent": @"spend",
+            @"spilt": @"spill",
+            @"spun": @"spin",
+            @"spat": @"spit",
+            @"spoilt": @"spoil",
+            @"sprang": @"spring", @"sprung": @"spring",
+            @"stood": @"stand",
+            @"stole": @"steal", @"stolen": @"steal",
+            @"stuck": @"stick",
+            @"stung": @"sting",
+            @"stank": @"stink", @"stunk": @"stink",
+            @"strewn": @"strew",
+            @"strode": @"stride", @"stridden": @"stride",
+            @"struck": @"strike", @"stricken": @"strike",
+            @"strung": @"string",
+            @"strove": @"strive", @"striven": @"strive",
+            @"swore": @"swear", @"sworn": @"swear",
+            @"swept": @"sweep",
+            @"swollen": @"swell",
+            @"swam": @"swim", @"swum": @"swim",
+            @"swung": @"swing",
+            @"took": @"take", @"taken": @"take",
+            @"taught": @"teach",
+            @"tore": @"tear", @"torn": @"tear",
+            @"told": @"tell",
+            @"thought": @"think",
+            @"throve": @"thrive", @"thriven": @"thrive",
+            @"threw": @"throw", @"thrown": @"throw",
+            @"trod": @"tread", @"trodden": @"tread",
+            @"underlaid": @"underlay",
+            @"underpaid": @"underpay",
+            @"undersold": @"undersell",
+            @"underwent": @"undergo", @"undergone": @"undergo",
+            @"understood": @"understand",
+            @"undertook": @"undertake", @"undertaken": @"undertake",
+            @"undid": @"undo", @"undone": @"undo",
+            @"unwound": @"unwind",
+            @"upbuilt": @"upbuild",
+            @"upheld": @"uphold",
+            @"woke": @"wake", @"woken": @"wake",
+            @"wore": @"wear", @"worn": @"wear",
+            @"wove": @"weave", @"woven": @"weave",
+            @"wept": @"weep",
+            @"won": @"win",
+            @"wound": @"wind",
+            @"withdrew": @"withdraw", @"withdrawn": @"withdraw",
+            @"withheld": @"withhold",
+            @"withstood": @"withstand",
+            @"wrought": @"work",
+            @"wrung": @"wring",
+            @"wrote": @"write", @"written": @"write",
+
+            // Irregular plurals (including common -f/-fe and Greek/Latin plurals)
+            @"children": @"child", @"mice": @"mouse", @"men": @"man", @"women": @"woman",
+            @"feet": @"foot", @"teeth": @"tooth", @"geese": @"goose", @"oxen": @"ox",
+            @"people": @"person", @"lice": @"louse", @"dice": @"die", @"brethren": @"brother",
+            @"leaves": @[@"leaf", @"leave"], @"wolves": @"wolf", @"knives": @"knife",
+            @"lives": @[@"life", @"live"], @"wives": @"wife", @"halves": @[@"half", @"halve"],
+            @"calves": @"calf", @"loaves": @"loaf", @"shelves": @[@"shelf", @"shelve"],
+            @"thieves": @"thief", @"elves": @"elf", @"scarves": @"scarf", @"selves": @"self",
+            @"sheaves": @"sheaf", @"hooves": @"hoof", @"wharves": @"wharf", @"dwarves": @"dwarf",
+            @"criteria": @"criterion", @"phenomena": @"phenomenon",
+            @"indices": @"index", @"matrices": @"matrix", @"vertices": @"vertex",
+            @"appendices": @"appendix", @"analyses": @"analysis", @"crises": @"crisis",
+            @"bases": @[@"basis", @"base"], @"theses": @"thesis", @"axes": @[@"axis", @"axe"],
+            @"diagnoses": @"diagnosis", @"hypotheses": @"hypothesis",
+            @"parentheses": @"parenthesis", @"oases": @"oasis", @"ellipses": @"ellipsis",
+            @"synopses": @"synopsis", @"stimuli": @"stimulus", @"fungi": @"fungus",
+            @"cacti": @"cactus", @"nuclei": @"nucleus", @"radii": @"radius",
+            @"alumni": @"alumnus", @"syllabi": @"syllabus", @"data": @"datum",
+            @"strata": @"stratum", @"media": @"medium", @"curricula": @"curriculum",
+            @"memoranda": @"memorandum", @"bacteria": @"bacterium", @"formulae": @"formula",
+            @"antennae": @"antenna", @"larvae": @"larva", @"vertebrae": @"vertebra",
+            @"nebulae": @"nebula",
+
+            // Irregular comparatives & superlatives
+            @"better": @"good", @"best": @"good",
+            @"worse": @"bad", @"worst": @"bad",
+            @"further": @"far", @"farther": @"far", @"furthest": @"far", @"farthest": @"far",
+            @"elder": @"old", @"eldest": @"old",
+            @"less": @"little", @"lesser": @"little", @"least": @"little",
+            @"more": @"much", @"most": @"much"
+        };
+    });
+    return table;
+}
+
+static void WDAddSuffixStemCandidates(NSMutableOrderedSet<NSString *> *words, NSString *stem, BOOL allowIE)
+{
+    if (stem.length >= 2 && [stem hasSuffix:@"i"])
+        [words addObject:[[stem substringToIndex:stem.length - 1] stringByAppendingString:@"y"]];
+    if (allowIE && stem.length >= 2 && [stem hasSuffix:@"y"])
+        [words addObject:[[stem substringToIndex:stem.length - 1] stringByAppendingString:@"ie"]];
+    [words addObject:stem];
+    [words addObject:[stem stringByAppendingString:@"e"]];
+    if (stem.length > 2) {
+        unichar last = [stem characterAtIndex:stem.length - 1];
+        if (last == [stem characterAtIndex:stem.length - 2] && !WDIsASCIIVowel(last))
+            [words addObject:[stem substringToIndex:stem.length - 1]];
+    }
+}
+
+// Exact spelling always wins within each source. Derive deterministic English
+// base-form candidates as fallback only; phrases never enter suffix stripping.
 static NSArray<NSString *> *WDHeadwords(NSString *key)
 {
-    if (key.length < 3 || key.length > 64 ||
-        [key rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:
-            @"abcdefghijklmnopqrstuvwxyz’'"] invertedSet]].location != NSNotFound) return @[key];
+    static NSCharacterSet *nonWord = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        nonWord = [[NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyz’'"] invertedSet];
+    });
+    if (key.length < 2 || key.length > 64 || !WDIsWordKey(key) ||
+        [key rangeOfCharacterFromSet:nonWord].location != NSNotFound) return @[key];
 
-    NSMutableOrderedSet *words = [NSMutableOrderedSet orderedSetWithObject:key];
-    NSString *irregular = @{@"went": @"go", @"gone": @"go", @"was": @"be", @"were": @"be",
-        @"had": @"have", @"did": @"do", @"children": @"child", @"mice": @"mouse",
-        @"men": @"man", @"women": @"woman", @"feet": @"foot", @"teeth": @"tooth"}[key];
-    if (irregular) [words addObject:irregular];
+    NSMutableOrderedSet<NSString *> *words = [NSMutableOrderedSet orderedSetWithObject:key];
+    id irregular = WDIrregularHeadwords()[key];
+    if ([irregular isKindOfClass:[NSString class]]) {
+        [words addObject:irregular];
+    } else if ([irregular isKindOfClass:[NSArray class]]) {
+        [words addObjectsInArray:irregular];
+    }
+    if (key.length < 3) return words.array;
+
     if ([key hasSuffix:@"'s"] || [key hasSuffix:@"’s"]) {
         [words addObject:[key substringToIndex:key.length - 2]];
     } else if ([key hasSuffix:@"s"] && ![key hasSuffix:@"ss"]) {
         if (key.length > 4 && [key hasSuffix:@"ies"])
             [words addObject:[[key substringToIndex:key.length - 3] stringByAppendingString:@"y"]];
+        if (key.length > 4 && [key hasSuffix:@"ves"]) {
+            NSString *prefix = [key substringToIndex:key.length - 3];
+            [words addObject:[prefix stringByAppendingString:@"f"]];
+            [words addObject:[prefix stringByAppendingString:@"fe"]];
+        }
         [words addObject:[key substringToIndex:key.length - 1]];
         if (key.length > 3 && [key hasSuffix:@"es"]) [words addObject:[key substringToIndex:key.length - 2]];
     } else if ([key hasSuffix:@"ed"] || [key hasSuffix:@"ing"]) {
         NSUInteger suffix = [key hasSuffix:@"ed"] ? 2 : 3;
         if (key.length >= suffix + 2) {
             NSString *stem = [key substringToIndex:key.length - suffix];
-            if (suffix == 2 && [stem hasSuffix:@"i"])
-                [words addObject:[[stem substringToIndex:stem.length - 1] stringByAppendingString:@"y"]];
-            [words addObject:stem];
-            [words addObject:[stem stringByAppendingString:@"e"]];
-            if (stem.length > 2 && [stem characterAtIndex:stem.length - 1] == [stem characterAtIndex:stem.length - 2])
-                [words addObject:[stem substringToIndex:stem.length - 1]];
+            WDAddSuffixStemCandidates(words, stem, suffix == 3 && stem.length == 2);
+        }
+    } else if ([key hasSuffix:@"er"] || [key hasSuffix:@"est"]) {
+        NSUInteger suffix = [key hasSuffix:@"er"] ? 2 : 3;
+        if (key.length >= suffix + 2) {
+            NSString *stem = [key substringToIndex:key.length - suffix];
+            WDAddSuffixStemCandidates(words, stem, NO);
         }
     }
     return words.array;
@@ -1111,7 +1480,8 @@ static NSDictionary *WDSampleWords(sqlite3 *book, BOOL (^stop)(void))
 
 // Same exact/inflected candidate order and selected-brief-then-book route
 // as the reader. Fetch no definition text. A SQL error invalidates the sample.
-static BOOL WDRankForSample(sqlite3_stmt *external, sqlite3_stmt *local, NSString *word, NSUInteger *rank)
+static BOOL WDSampleDictLookup(sqlite3_stmt *external, sqlite3_stmt *local, NSString *word,
+                               NSUInteger *rank, NSString **headwordOut, NSString **lemmaOut)
 {
     NSArray *keys = WDHeadwords(word);
     sqlite3_stmt *sources[] = {external, local};
@@ -1124,10 +1494,46 @@ static BOOL WDRankForSample(sqlite3_stmt *external, sqlite3_stmt *local, NSStrin
             if (result == SQLITE_DONE) continue;
             if (result != SQLITE_ROW) return NO;
             *rank = WDInteger(stmt, 0).unsignedIntegerValue;
+            if (headwordOut) *headwordOut = key;
+            if (lemmaOut) *lemmaOut = WDText(stmt, 1);
             return YES;
         }
     }
     return YES;
+}
+
+static BOOL WDLookupVocabRating(sqlite3_stmt *stmt, NSString *key, NSString **ratingOut)
+{
+    if (ratingOut) *ratingOut = nil;
+    if (!stmt || !key.length) return YES;
+    if (sqlite3_reset(stmt) != SQLITE_OK || !WDBindText(stmt, 1, key)) return NO;
+    int result = sqlite3_step(stmt);
+    if (result == SQLITE_DONE) return YES;
+    if (result != SQLITE_ROW) return NO;
+    NSString *rating = WDText(stmt, 0);
+    if (!WDRating(rating)) return NO;
+    if (ratingOut) *ratingOut = rating;
+    return YES;
+}
+
+static NSArray<NSString *> *WDLemmaFallbackCandidates(NSString *key, NSString *entryHead, NSString *entryLemma)
+{
+    if (!WDIsWordKey(key)) return @[];
+    NSString *normHead = entryHead.length ? WDWordKey(entryHead) : @"";
+    NSString *normLemma = entryLemma.length ? WDWordKey(entryLemma) : @"";
+    NSMutableOrderedSet<NSString *> *fallbacks = [NSMutableOrderedSet orderedSet];
+    if (WDIsWordKey(normLemma) && ![normLemma isEqualToString:key]) {
+        [fallbacks addObject:normLemma];
+    }
+    // Trust dictionaries that explicitly classify the exact headword as its own lemma
+    // (e.g. building, morning, interesting, better, water, letter).
+    BOOL exactStandalone = [normHead isEqualToString:key] && [normLemma isEqualToString:key];
+    if (!exactStandalone) {
+        for (NSString *candidate in WDHeadwords(key)) {
+            if (![candidate isEqualToString:key]) [fallbacks addObject:candidate];
+        }
+    }
+    return fallbacks.array;
 }
 
 static NSUInteger WDCurrentLevel(void)
@@ -1136,10 +1542,433 @@ static NSUInteger WDCurrentLevel(void)
     return (level == 2000 || level == 5000 || level == 9000 || level == 15000) ? level : 0;
 }
 
+static const off_t WDMaxFrequencyFileSize = 32 * 1024 * 1024;
+static const NSUInteger WDMaxFrequencyDefLength = 512;
+static NSString * const WDFrequencyFileName = @"frequency.json";
+
+static pthread_mutex_t WDFrequencyLock = PTHREAD_MUTEX_INITIALIZER;
+static NSDictionary<NSString *, NSNumber *> *WDFrequencyRanks = nil;
+static NSDictionary<NSString *, NSString *> *WDFrequencyDefinitions = nil;
+static WDFileStamp WDFrequencyStamp;
+static BOOL WDFrequencyHasStamp = NO;
+static BOOL WDFrequencyReloadRequested = YES;
+static uint64_t WDFrequencyGeneration = 1;
+static NSString *WDFrequencyCachedPath = nil;
+static NSString *WDFrequencyFilename = nil;
+static NSString *WDFrequencyLastError = nil;
+static BOOL WDFrequencyFileExists = NO;
+
+static BOOL WDIsStrictJSONNumber(id value)
+{
+    if (![value isKindOfClass:[NSNumber class]] ||
+        [value isMemberOfClass:[[NSNumber numberWithBool:YES] class]]) return NO;
+    return isfinite([value doubleValue]) != 0;
+}
+
+static NSNumber *WDPositiveFrequencyRank(id value)
+{
+    if (!WDIsStrictJSONNumber(value)) return nil;
+    double d = [value doubleValue];
+    if (d <= 0.0 || d > (double)WDMaxEpoch || floor(d) != d) return nil;
+    sqlite3_int64 n = (sqlite3_int64)d;
+    return (n > 0 && n <= WDMaxEpoch) ? @(n) : nil;
+}
+
+static NSNumber *WDFrequencyRankFromLevel(id value)
+{
+    if (!WDIsStrictJSONNumber(value)) return nil;
+    double d = [value doubleValue];
+    if (floor(d) != d) return nil;
+    if (d == 0.0) return @1000;
+    if (d == 1.0) return @3500;
+    if (d == 2.0) return @7000;
+    if (d == 3.0) return @12000;
+    if (d == 4.0) return @20000;
+    return nil;
+}
+
+static NSString *WDTrimmedFrequencyDefinition(id raw)
+{
+    if (![raw isKindOfClass:[NSString class]]) return nil;
+    NSString *trimmed = [(NSString *)raw stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!trimmed.length) return nil;
+    if (trimmed.length > WDMaxFrequencyDefLength) {
+        NSRange end = [trimmed rangeOfComposedCharacterSequenceAtIndex:WDMaxFrequencyDefLength];
+        trimmed = [trimmed substringToIndex:end.location];
+    }
+    return trimmed.length ? trimmed : nil;
+}
+
+static void WDStoreFrequencyRank(NSMutableDictionary<NSString *, NSNumber *> *ranks,
+                                 NSString *key, NSNumber *rank)
+{
+    if (!key.length || !rank) return;
+    NSNumber *existing = ranks[key];
+    if (!existing || rank.unsignedLongLongValue < existing.unsignedLongLongValue) {
+        ranks[key] = rank;
+    }
+}
+
+static void WDStoreFrequencyLemmaFallback(NSMutableDictionary<NSString *, NSNumber *> *ranks,
+                                          id rawLemma, NSNumber *rank)
+{
+    if (!rank || ![rawLemma isKindOfClass:[NSString class]]) return;
+    NSString *lemmaKey = WDWordKey((NSString *)rawLemma);
+    if (lemmaKey.length && WDIsWordKey(lemmaKey) && WDHasASCIILetter(lemmaKey) && !ranks[lemmaKey]) {
+        ranks[lemmaKey] = rank;
+    }
+}
+
+static BOOL WDParseFrequencyData(NSData *data,
+                                 NSDictionary<NSString *, NSNumber *> **ranksOut,
+                                 NSDictionary<NSString *, NSString *> **defsOut,
+                                 NSUInteger *countOut,
+                                 NSError **error)
+{
+    if (ranksOut) *ranksOut = nil;
+    if (defsOut) *defsOut = nil;
+    if (countOut) *countOut = 0;
+    if (!data.length) {
+        WDStateError(error, 24, @"词频文件为空。");
+        return NO;
+    }
+    NSError *jsonError = nil;
+    id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonError];
+    if (!root) {
+        WDStateError(error, 29, @"词频文件不是有效的 UTF-8 JSON。");
+        return NO;
+    }
+    NSMutableDictionary<NSString *, NSNumber *> *ranks = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSString *> *defs = [NSMutableDictionary dictionary];
+    if ([root isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dict = (NSDictionary *)root;
+        if (dict[@"format_version"] != nil &&
+            (dict[@"vocab"] != nil || dict[@"reading_progress"] != nil)) {
+            WDStateError(error, 30, @"这是学习记录同步 JSON，不是词频表文件。");
+            return NO;
+        }
+        for (id rawKey in dict) {
+            @autoreleasepool {
+                if (![rawKey isKindOfClass:[NSString class]]) continue;
+                NSString *key = WDWordKey((NSString *)rawKey);
+                if (!key.length || !WDIsWordKey(key) || !WDHasASCIILetter(key)) continue;
+                id value = dict[rawKey];
+                NSNumber *rank = WDPositiveFrequencyRank(value);
+                if (rank) {
+                    WDStoreFrequencyRank(ranks, key, rank);
+                    continue;
+                }
+                if ([value isKindOfClass:[NSDictionary class]]) {
+                    NSDictionary *entry = (NSDictionary *)value;
+                    rank = WDPositiveFrequencyRank(entry[@"rank"]) ?:
+                           WDPositiveFrequencyRank(entry[@"freq_rank"]) ?:
+                           WDFrequencyRankFromLevel(entry[@"level"]);
+                    if (rank) {
+                        WDStoreFrequencyRank(ranks, key, rank);
+                        WDStoreFrequencyLemmaFallback(ranks, entry[@"lemma"], rank);
+                    }
+                    NSString *def = WDTrimmedFrequencyDefinition(entry[@"definition"]);
+                    if (def && !defs[key]) defs[key] = def;
+                }
+            }
+        }
+    } else if ([root isKindOfClass:[NSArray class]]) {
+        for (id item in (NSArray *)root) {
+            @autoreleasepool {
+                if (![item isKindOfClass:[NSDictionary class]]) continue;
+                NSDictionary *entry = (NSDictionary *)item;
+                id rawWord = entry[@"headword"] ?: entry[@"word"];
+                if (![rawWord isKindOfClass:[NSString class]]) continue;
+                NSString *key = WDWordKey((NSString *)rawWord);
+                if (!key.length || !WDIsWordKey(key) || !WDHasASCIILetter(key)) continue;
+                NSNumber *rank = WDPositiveFrequencyRank(entry[@"freq_rank"]) ?:
+                                 WDPositiveFrequencyRank(entry[@"rank"]) ?:
+                                 WDFrequencyRankFromLevel(entry[@"level"]);
+                if (!rank) continue;
+                WDStoreFrequencyRank(ranks, key, rank);
+                WDStoreFrequencyLemmaFallback(ranks, entry[@"lemma"], rank);
+                NSString *def = WDTrimmedFrequencyDefinition(entry[@"definition"]);
+                if (def && !defs[key]) defs[key] = def;
+            }
+        }
+    } else {
+        WDStateError(error, 31, @"词频文件格式无效，仅支持 JSON 对象或数组。");
+        return NO;
+    }
+    if (!ranks.count) {
+        WDStateError(error, 32, @"词频文件中未找到有效词条。");
+        return NO;
+    }
+    if (ranksOut) *ranksOut = [ranks copy];
+    if (defsOut) *defsOut = defs.count ? [defs copy] : nil;
+    if (countOut) *countOut = ranks.count;
+    return YES;
+}
+
+static NSData *WDReadBoundedFile(NSURL *url, off_t maxSize, WDFileStamp *stampOut, NSError **error)
+{
+    NSString *path = url.path;
+    while (path.length > 1 && [path hasSuffix:@"/"]) path = [path substringToIndex:path.length - 1];
+    const char *rep = path.fileSystemRepresentation;
+    if (!url.isFileURL || !rep || !path.length) {
+        WDStateError(error, 20, @"词频文件路径无效。");
+        return nil;
+    }
+    struct stat lst;
+    if (lstat(rep, &lst) != 0) {
+        if (errno == ENOENT) WDStateError(error, 21, @"未找到词频文件。");
+        else WDStateError(error, 22, @"无法访问词频文件。");
+        return nil;
+    }
+    if (!S_ISREG(lst.st_mode) || lst.st_nlink != 1) {
+        WDStateError(error, 23, @"词频文件必须是普通单链接文件。");
+        return nil;
+    }
+    if (lst.st_size <= 0 || lst.st_size > maxSize) {
+        WDStateError(error, 24, @"词频文件为空或超过 32 MiB 上限。");
+        return nil;
+    }
+    int fd = open(rep, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        WDStateError(error, 25, @"无法安全打开词频文件。");
+        return nil;
+    }
+    struct stat fst;
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_nlink != 1 ||
+        fst.st_dev != lst.st_dev || fst.st_ino != lst.st_ino ||
+        fst.st_size != lst.st_size ||
+        fst.st_mtimespec.tv_sec != lst.st_mtimespec.tv_sec ||
+        fst.st_mtimespec.tv_nsec != lst.st_mtimespec.tv_nsec ||
+        fst.st_size <= 0 || fst.st_size > maxSize) {
+        close(fd);
+        WDStateError(error, 26, @"词频文件在读取前发生变化，请重试。");
+        return nil;
+    }
+    size_t total = (size_t)fst.st_size;
+    NSMutableData *data = [NSMutableData dataWithLength:total];
+    if (!data) {
+        close(fd);
+        WDStateError(error, 27, @"内存不足，无法读取词频文件。");
+        return nil;
+    }
+    unsigned char *buf = data.mutableBytes;
+    size_t offset = 0;
+    BOOL ok = YES;
+    while (offset < total) {
+        ssize_t n = read(fd, buf + offset, total - offset);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ok = NO;
+            break;
+        }
+        if (n == 0) {
+            ok = NO;
+            break;
+        }
+        offset += (size_t)n;
+    }
+    if (ok) {
+        unsigned char extra = 0;
+        ssize_t tail;
+        do { tail = read(fd, &extra, 1); } while (tail < 0 && errno == EINTR);
+        if (tail != 0) ok = NO;
+    }
+    close(fd);
+    if (!ok) {
+        WDStateError(error, 28, @"词频文件在读取过程中发生变化或损坏。");
+        return nil;
+    }
+    if (stampOut) {
+        stampOut->dev = fst.st_dev;
+        stampOut->ino = fst.st_ino;
+        stampOut->size = fst.st_size;
+        stampOut->mtimeSec = fst.st_mtimespec.tv_sec;
+        stampOut->mtimeNsec = fst.st_mtimespec.tv_nsec;
+    }
+    return data;
+}
+
+static BOOL WDWriteAllBytes(int fd, const void *bytes, size_t length)
+{
+    const unsigned char *p = (const unsigned char *)bytes;
+    size_t remaining = length;
+    while (remaining) {
+        ssize_t n = write(fd, p, remaining);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return NO;
+        }
+        if (n == 0) return NO;
+        p += n;
+        remaining -= (size_t)n;
+    }
+    return YES;
+}
+
+static void WDCommitFrequencyState(uint64_t expectedGen,
+                                   BOOL checkGen,
+                                   NSString *path,
+                                   NSDictionary<NSString *, NSNumber *> *ranks,
+                                   NSDictionary<NSString *, NSString *> *defs,
+                                   BOOL hasStamp,
+                                   WDFileStamp stamp,
+                                   BOOL fileExists,
+                                   NSString *filename,
+                                   NSString *errorMessage)
+{
+    pthread_mutex_lock(&WDFrequencyLock);
+    if (!checkGen || WDFrequencyGeneration == expectedGen) {
+        ++WDFrequencyGeneration;
+        WDFrequencyRanks = ranks;
+        WDFrequencyDefinitions = defs;
+        WDFrequencyHasStamp = hasStamp;
+        WDFrequencyStamp = stamp;
+        WDFrequencyFileExists = fileExists;
+        WDFrequencyFilename = filename;
+        WDFrequencyLastError = errorMessage;
+        WDFrequencyCachedPath = path;
+        WDFrequencyReloadRequested = NO;
+    }
+    pthread_mutex_unlock(&WDFrequencyLock);
+}
+
+static void WDRefreshFrequencyTable(BOOL resolvePath, BOOL forceReparse)
+{
+    pthread_mutex_lock(&WDFrequencyLock);
+    NSString *cachedPath = WDFrequencyCachedPath;
+    BOOL needResolve = resolvePath || forceReparse || !cachedPath.length || WDFrequencyReloadRequested;
+    BOOL hasStamp = WDFrequencyHasStamp;
+    WDFileStamp cachedStamp = WDFrequencyStamp;
+    NSString *cachedError = WDFrequencyLastError;
+    uint64_t expectedGen = WDFrequencyGeneration;
+    pthread_mutex_unlock(&WDFrequencyLock);
+
+    NSURL *targetURL = nil;
+    if (needResolve) {
+        NSURL *library = WDLibrary();
+        if (library) targetURL = [library URLByAppendingPathComponent:WDFrequencyFileName isDirectory:NO];
+    } else {
+        targetURL = [NSURL fileURLWithPath:cachedPath isDirectory:NO];
+    }
+    WDFileStamp zeroStamp = {0};
+    NSString *path = targetURL.path;
+    while (path.length > 1 && [path hasSuffix:@"/"]) path = [path substringToIndex:path.length - 1];
+    const char *rep = path.fileSystemRepresentation;
+    if (!targetURL.isFileURL || !rep || !path.length) {
+        WDCommitFrequencyState(expectedGen, YES, nil, nil, nil, NO, zeroStamp, NO, nil, nil);
+        return;
+    }
+    struct stat lst;
+    if (lstat(rep, &lst) != 0) {
+        if (errno == ENOENT) {
+            if (!forceReparse && !hasStamp && !cachedError.length && [path isEqualToString:cachedPath]) {
+                if (needResolve) {
+                    pthread_mutex_lock(&WDFrequencyLock);
+                    if (WDFrequencyGeneration == expectedGen) WDFrequencyReloadRequested = NO;
+                    pthread_mutex_unlock(&WDFrequencyLock);
+                }
+                return;
+            }
+            WDCommitFrequencyState(expectedGen, YES, path, nil, nil, NO, zeroStamp, NO, nil, nil);
+        } else {
+            WDCommitFrequencyState(expectedGen, YES, path, nil, nil, NO, zeroStamp, NO,
+                                   WDFrequencyFileName, @"无法访问词频文件。");
+        }
+        return;
+    }
+    WDFileStamp currentStamp = {
+        .dev = lst.st_dev,
+        .ino = lst.st_ino,
+        .size = lst.st_size,
+        .mtimeSec = lst.st_mtimespec.tv_sec,
+        .mtimeNsec = lst.st_mtimespec.tv_nsec,
+    };
+    BOOL validRegular = S_ISREG(lst.st_mode) && lst.st_nlink == 1;
+    if (!validRegular || lst.st_size <= 0 || lst.st_size > WDMaxFrequencyFileSize) {
+        NSString *err = !validRegular ? @"词频文件必须是普通单链接文件。" : @"词频文件为空或超过 32 MiB 上限。";
+        if (!forceReparse && hasStamp && WDFileStampEqual(cachedStamp, currentStamp) &&
+            [cachedError isEqualToString:err] && [path isEqualToString:cachedPath]) {
+            return;
+        }
+        WDCommitFrequencyState(expectedGen, YES, path, nil, nil, YES, currentStamp, YES, WDFrequencyFileName, err);
+        return;
+    }
+    if (!forceReparse && hasStamp && WDFileStampEqual(cachedStamp, currentStamp) &&
+        [path isEqualToString:cachedPath]) {
+        if (needResolve) {
+            pthread_mutex_lock(&WDFrequencyLock);
+            if (WDFrequencyGeneration == expectedGen) WDFrequencyReloadRequested = NO;
+            pthread_mutex_unlock(&WDFrequencyLock);
+        }
+        return;
+    }
+    NSError *readError = nil;
+    WDFileStamp verifiedStamp = zeroStamp;
+    NSData *data = WDReadBoundedFile(targetURL, WDMaxFrequencyFileSize, &verifiedStamp, &readError);
+    if (!data) {
+        if (readError.code == 21) {
+            WDCommitFrequencyState(expectedGen, YES, path, nil, nil, NO, zeroStamp, NO, nil, nil);
+        } else if (readError.code != 26 && readError.code != 28) {
+            WDCommitFrequencyState(expectedGen, YES, path, nil, nil, YES, currentStamp, YES,
+                                   WDFrequencyFileName, readError.localizedDescription ?: @"无法读取词频文件。");
+        }
+        return;
+    }
+    NSDictionary<NSString *, NSNumber *> *ranks = nil;
+    NSDictionary<NSString *, NSString *> *defs = nil;
+    NSError *parseError = nil;
+    if (WDParseFrequencyData(data, &ranks, &defs, NULL, &parseError)) {
+        WDCommitFrequencyState(expectedGen, YES, path, ranks, defs, YES, verifiedStamp, YES,
+                               WDFrequencyFileName, nil);
+    } else {
+        WDCommitFrequencyState(expectedGen, YES, path, nil, nil, YES, verifiedStamp, YES,
+                               WDFrequencyFileName, parseError.localizedDescription ?: @"词频文件解析失败。");
+    }
+}
+
+static void WDCopyFrequencySnapshot(NSDictionary<NSString *, NSNumber *> * __strong *ranksOut,
+                                    NSDictionary<NSString *, NSString *> * __strong *defsOut)
+{
+    WDRefreshFrequencyTable(NO, NO);
+    pthread_mutex_lock(&WDFrequencyLock);
+    if (ranksOut) *ranksOut = WDFrequencyRanks;
+    if (defsOut) *defsOut = WDFrequencyDefinitions;
+    pthread_mutex_unlock(&WDFrequencyLock);
+}
+
+static NSNumber *WDLookupFrequencyRankInTable(NSDictionary<NSString *, NSNumber *> *table, NSString *key)
+{
+    if (!table.count || !WDIsWordKey(key)) return nil;
+    NSNumber *exact = table[key];
+    if (exact) return exact;
+    for (NSString *candidate in WDHeadwords(key)) {
+        if ([candidate isEqualToString:key]) continue;
+        NSNumber *rank = table[candidate];
+        if (rank) return rank;
+    }
+    return nil;
+}
+
+static NSString *WDLookupFrequencyDefinitionInTable(NSDictionary<NSString *, NSString *> *table, NSString *key)
+{
+    if (!table.count || !WDIsWordKey(key)) return nil;
+    NSString *exact = table[key];
+    if (exact.length) return exact;
+    for (NSString *candidate in WDHeadwords(key)) {
+        if ([candidate isEqualToString:key]) continue;
+        NSString *def = table[candidate];
+        if (def.length) return def;
+    }
+    return nil;
+}
+
 @interface WDStorage ()
-// A setter on another thread may invalidate the choice, but must not close
-// a reader's handles. Rebuild the route lazily on the reader's own thread.
+// A setter or catalog notification on another thread may invalidate the choice
+// or file catalog, but must never close a reader's SQLite handles. Rebuild
+// lazily on the owning thread instead.
 @property (atomic) BOOL briefResolved;
+@property (atomic) BOOL catalogDirty;
 - (BOOL)validChapter:(NSInteger)chapterID offset:(NSUInteger)offset;
 - (nullable NSNumber *)paragraphIndexForChapter:(NSInteger)chapterID offset:(NSUInteger)offset;
 @end
@@ -1150,6 +1979,11 @@ static NSUInteger WDCurrentLevel(void)
     NSArray *_dictionaryFiles;
     sqlite3 *_briefDB;
     sqlite3_stmt *_sharedBrief, *_bookBrief;
+    sqlite3_stmt *_ratingStmt;
+    NSMutableArray<WDDetailConnection *> *_detailPool;
+    uint64_t _loadedCatalogGeneration;
+    uint64_t _loadedMemoryWarningGeneration;
+    BOOL _createdOnMainThread;
     NSArray<NSDictionary<NSString *, id> *> *_chapters;
 }
 
@@ -1177,13 +2011,15 @@ static NSUInteger WDCurrentLevel(void)
         return nil;
     }
 
+    NSDictionary<NSString *, NSNumber *> *freqRanks = nil;
+    if (level) WDCopyFrequencySnapshot(&freqRanks, NULL);
     NSArray *files = level ? WDDictionaryFiles() : @[];
     NSString *choice = [self briefDictionaryIDForCatalog:files];
     sqlite3 *external = choice ? WDOpenDictionary(WDDictionaryForID(files, choice)[@"url"]) : NULL;
     if (external) sqlite3_progress_handler(external, 2000, WDStopEstimate, (__bridge void *)stop);
     sqlite3 *state = stop() ? NULL : WDOpenState(folder, YES);
     sqlite3_stmt *rated = NULL, *local = NULL, *shared = NULL;
-    const char *lookup = "SELECT freq_rank FROM dictionary WHERE headword=?1";
+    const char *lookup = "SELECT freq_rank,lemma FROM dictionary WHERE headword=?1";
     BOOL ok = state && (!choice || external) &&
         sqlite3_prepare_v2(book, lookup, -1, &local, NULL) == SQLITE_OK &&
         (!external || sqlite3_prepare_v2(external, lookup, -1, &shared, NULL) == SQLITE_OK) &&
@@ -1192,12 +2028,30 @@ static NSUInteger WDCurrentLevel(void)
     NSUInteger total = 0, unfamiliar = 0;
     for (NSString *key in counts) {
         @autoreleasepool {
-            if (!ok || stop() || sqlite3_reset(rated) != SQLITE_OK || !WDBindText(rated, 1, key)) { ok = NO; break; }
-            int result = sqlite3_step(rated);
-            NSString *rating = result == SQLITE_ROW ? WDText(rated, 0) : nil;
-            if (result != SQLITE_DONE && !WDRating(rating)) { ok = NO; break; }
+            NSString *rating = nil;
+            if (!ok || stop() || !WDLookupVocabRating(rated, key, &rating)) { ok = NO; break; }
             NSUInteger rank = 0, occurrences = [counts[key] unsignedIntegerValue];
-            if (!rating && level && !WDRankForSample(shared, local, key, &rank)) { ok = NO; break; }
+            NSString *entryHead = nil, *entryLemma = nil;
+            BOOL dictQueried = NO;
+            if (!rating && (level || WDIsWordKey(key))) {
+                if (!WDSampleDictLookup(shared, local, key, &rank, &entryHead, &entryLemma)) { ok = NO; break; }
+                dictQueried = YES;
+            }
+            if (!rating && WDIsWordKey(key)) {
+                for (NSString *fallback in WDLemmaFallbackCandidates(key, entryHead, entryLemma)) {
+                    if (!WDLookupVocabRating(rated, fallback, &rating)) { ok = NO; break; }
+                    if (rating) break;
+                }
+                if (!ok) break;
+            }
+            if (!rating && level && !dictQueried && !WDSampleDictLookup(shared, local, key, &rank, NULL, NULL)) {
+                ok = NO;
+                break;
+            }
+            if (!rating && level && freqRanks.count) {
+                NSNumber *standaloneRank = WDLookupFrequencyRankInTable(freqRanks, key);
+                if (standaloneRank) rank = standaloneRank.unsignedIntegerValue;
+            }
             // 1–4 need review, 5/w/i are mastered or exempt. Unrated and
             // unranked are potential unknowns, not evidence of comprehension.
             BOOL candidate = rating ? (rating.integerValue >= 1 && rating.integerValue <= 4) : (!rank || rank > level);
@@ -1251,13 +2105,26 @@ static NSUInteger WDCurrentLevel(void)
         sqlite3_step(check) == SQLITE_ROW && [WDText(check, 0) isEqualToString:@"ok"] &&
         sqlite3_step(check) == SQLITE_DONE;
     sqlite3_finalize(check);
+    // Upload-time gate vs. runtime WDLookup defense-in-depth:
+    // Avoid a full-table scan that would block Wi-Fi uploads of large dictionaries.
+    // This check validates header, schema shape, PRAGMA quick_check(1), and the
+    // first/last rows via rowid bounds (O(log N) B-tree edge probes). At lookup
+    // time, WDLookup re-validates every returned row's column types, byte limits,
+    // embedded NUL bytes, and detail_text length cap before exposing text to UI.
     ok = ok && [WDScalar(db,
-        "SELECT EXISTS(SELECT 1 FROM dictionary WHERE typeof(headword)='text' AND "
-        "length(CAST(headword AS BLOB)) BETWEEN 1 AND 4096 AND typeof(lemma)='text' AND "
-        "length(CAST(lemma AS BLOB)) BETWEEN 1 AND 4096 AND typeof(brief_zh)='text' AND "
-        "length(CAST(brief_zh AS BLOB)) BETWEEN 1 AND 512 AND typeof(detail_text)='text' AND "
-        "length(CAST(detail_text AS BLOB)) BETWEEN 1 AND 8388608 AND "
-        "(freq_rank IS NULL OR (typeof(freq_rank)='integer' AND freq_rank>0)))") boolValue];
+        "SELECT (typeof(headword)='text' AND length(CAST(headword AS BLOB)) BETWEEN 1 AND 4096 AND "
+        "typeof(lemma)='text' AND length(CAST(lemma AS BLOB)) BETWEEN 1 AND 4096 AND "
+        "typeof(brief_zh)='text' AND length(CAST(brief_zh AS BLOB)) BETWEEN 1 AND 512 AND "
+        "typeof(detail_text)='text' AND length(CAST(detail_text AS BLOB)) BETWEEN 1 AND 8388608 AND "
+        "(freq_rank IS NULL OR (typeof(freq_rank)='integer' AND freq_rank>0))) "
+        "FROM dictionary ORDER BY rowid ASC LIMIT 1") isEqual:@1];
+    ok = ok && [WDScalar(db,
+        "SELECT (typeof(headword)='text' AND length(CAST(headword AS BLOB)) BETWEEN 1 AND 4096 AND "
+        "typeof(lemma)='text' AND length(CAST(lemma AS BLOB)) BETWEEN 1 AND 4096 AND "
+        "typeof(brief_zh)='text' AND length(CAST(brief_zh AS BLOB)) BETWEEN 1 AND 512 AND "
+        "typeof(detail_text)='text' AND length(CAST(detail_text AS BLOB)) BETWEEN 1 AND 8388608 AND "
+        "(freq_rank IS NULL OR (typeof(freq_rank)='integer' AND freq_rank>0))) "
+        "FROM dictionary ORDER BY rowid DESC LIMIT 1") isEqual:@1];
     sqlite3_close(db);
     return ok;
 }
@@ -1513,8 +2380,16 @@ static NSUInteger WDCurrentLevel(void)
         _chapters = WDReadChapters(_content);
         if (WDBookID(_bookID) && _title.length && _chapters.count) {
             _state = WDOpenState(folder, YES); // State failure must not block reading.
-            [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(briefChanged:)
+            _createdOnMainThread = [NSThread isMainThread];
+            _loadedCatalogGeneration = 0;
+            _loadedMemoryWarningGeneration = WDCurrentMemoryWarningGeneration();
+            NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+            [center addObserver:self selector:@selector(briefChanged:)
                 name:WDBriefChoice object:nil];
+            [center addObserver:self selector:@selector(dictionaryCatalogChanged:)
+                name:WDDictionaryCatalogChangedNotification object:nil];
+            [center addObserver:self selector:@selector(memoryWarningReceived:)
+                name:UIApplicationDidReceiveMemoryWarningNotification object:nil];
             return self;
         }
     }
@@ -1526,12 +2401,43 @@ static NSUInteger WDCurrentLevel(void)
     return nil;
 }
 
+- (void)closeBriefHandle
+{
+    sqlite3_finalize(_sharedBrief);
+    _sharedBrief = NULL;
+    sqlite3_close(_briefDB);
+    _briefDB = NULL;
+}
+
+- (void)closeDetailPool
+{
+    for (WDDetailConnection *entry in _detailPool) [entry close];
+    [_detailPool removeAllObjects];
+}
+
+- (void)closeDetailEntryForDictionaryID:(NSString *)dictionaryID path:(NSString *)path
+{
+    for (NSInteger i = (NSInteger)_detailPool.count - 1; i >= 0; --i) {
+        WDDetailConnection *cached = _detailPool[(NSUInteger)i];
+        if ([cached.dictionaryID isEqualToString:dictionaryID] || [cached.path isEqualToString:path]) {
+            [cached close];
+            [_detailPool removeObjectAtIndex:(NSUInteger)i];
+        }
+    }
+}
+
 - (void)dealloc
 {
-    [[NSNotificationCenter defaultCenter] removeObserver:self name:WDBriefChoice object:nil];
-    sqlite3_finalize(_sharedBrief);
+    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+    [center removeObserver:self name:WDBriefChoice object:nil];
+    [center removeObserver:self name:WDDictionaryCatalogChangedNotification object:nil];
+    [center removeObserver:self name:UIApplicationDidReceiveMemoryWarningNotification object:nil];
+    [self closeDetailPool];
+    [self closeBriefHandle];
     sqlite3_finalize(_bookBrief);
-    sqlite3_close(_briefDB);
+    _bookBrief = NULL;
+    sqlite3_finalize(_ratingStmt);
+    _ratingStmt = NULL;
     sqlite3_close(_state);
     sqlite3_close(_content);
 }
@@ -1754,37 +2660,139 @@ static NSUInteger WDCurrentLevel(void)
     return keys.array;
 }
 
++ (void)notifyDictionaryCatalogChanged
+{
+    WDBumpCatalogGeneration();
+    pthread_mutex_lock(&WDFrequencyLock);
+    WDFrequencyReloadRequested = YES;
+    pthread_mutex_unlock(&WDFrequencyLock);
+    [[NSNotificationCenter defaultCenter] postNotificationName:WDDictionaryCatalogChangedNotification object:nil];
+}
+
 + (void)setBriefDictionaryID:(NSString *)dictionaryID
 {
     [[NSUserDefaults standardUserDefaults] setObject:dictionaryID forKey:WDBriefChoice];
     [[NSNotificationCenter defaultCenter] postNotificationName:WDBriefChoice object:nil];
+    [self notifyDictionaryCatalogChanged];
 }
 
 - (void)briefChanged:(NSNotification *)notification
 {
+    // May be posted on any thread; only mark dirty so the owning thread closes handles.
     self.briefResolved = NO;
+}
+
+- (void)dictionaryCatalogChanged:(NSNotification *)notification
+{
+    // May be posted on any thread; never call sqlite3_close here.
+    self.catalogDirty = YES;
+    self.briefResolved = NO;
+}
+
+- (void)memoryWarningReceived:(NSNotification *)notification
+{
+    uint64_t next = WDBumpMemoryWarningGeneration();
+    // Release pooled detail handles immediately only when safe on the owning thread.
+    if (_createdOnMainThread && [NSThread isMainThread]) {
+        _loadedMemoryWarningGeneration = next;
+        [self closeDetailPool];
+    }
 }
 
 + (void)setDetailDictionaryIDs:(NSArray<NSString *> *)dictionaryIDs
 {
     [[NSUserDefaults standardUserDefaults] setObject:dictionaryIDs forKey:WDDetailChoices];
+    [self notifyDictionaryCatalogChanged];
+}
+
+- (void)invalidateDictionaryStateIfNeeded
+{
+    uint64_t currentCatalog = WDCurrentCatalogGeneration();
+    if (currentCatalog != _loadedCatalogGeneration || self.catalogDirty) {
+        self.catalogDirty = NO;
+        _loadedCatalogGeneration = currentCatalog;
+        _dictionaryFiles = nil;
+        self.briefResolved = NO;
+        [self closeBriefHandle];
+        [self closeDetailPool];
+    } else if (!self.briefResolved) {
+        [self closeBriefHandle];
+    }
+    uint64_t currentMemWarn = WDCurrentMemoryWarningGeneration();
+    if (currentMemWarn != _loadedMemoryWarningGeneration) {
+        _loadedMemoryWarningGeneration = currentMemWarn;
+        [self closeDetailPool];
+    }
+}
+
+- (sqlite3 *)detailDatabaseForEntry:(NSDictionary *)file
+{
+    NSString *dictionaryID = file[@"dictionaryID"];
+    NSURL *url = file[@"url"];
+    if (!dictionaryID.length || !url.isFileURL) return NULL;
+    // Recheck directory containment, sidecars and file stamp before reusing a handle.
+    NSURL *folder = url.URLByDeletingLastPathComponent;
+    if (WDKind(folder.URLByDeletingLastPathComponent) != WDDirectory || WDKind(folder) != WDDirectory ||
+        !WDNoSidecars(url)) {
+        [self closeDetailEntryForDictionaryID:dictionaryID path:url.path];
+        return NULL;
+    }
+    WDFileStamp stamp;
+    if (!WDReadFileStamp(url, &stamp)) {
+        [self closeDetailEntryForDictionaryID:dictionaryID path:url.path];
+        return NULL;
+    }
+    NSString *path = url.path;
+    for (NSUInteger i = 0; i < _detailPool.count; ++i) {
+        WDDetailConnection *cached = _detailPool[i];
+        if ([cached.dictionaryID isEqualToString:dictionaryID] &&
+            [cached.path isEqualToString:path] &&
+            WDFileStampEqual(cached.stamp, stamp) && cached.db) {
+            if (i + 1 < _detailPool.count) {
+                [_detailPool removeObjectAtIndex:i];
+                [_detailPool addObject:cached];
+            }
+            return cached.db;
+        }
+    }
+    [self closeDetailEntryForDictionaryID:dictionaryID path:path];
+    sqlite3 *db = WDOpenDictionary(url);
+    if (!db) return NULL;
+    WDFileStamp verifiedStamp;
+    if (!WDReadFileStamp(url, &verifiedStamp) || !WDFileStampEqual(stamp, verifiedStamp)) {
+        sqlite3_close(db);
+        return NULL;
+    }
+    if (!_detailPool) _detailPool = [NSMutableArray arrayWithCapacity:WDMaxDetailPoolSize];
+    while (_detailPool.count >= WDMaxDetailPoolSize) {
+        WDDetailConnection *oldest = _detailPool.firstObject;
+        [oldest close];
+        [_detailPool removeObjectAtIndex:0];
+    }
+    WDDetailConnection *connection = [[WDDetailConnection alloc] init];
+    connection.dictionaryID = dictionaryID;
+    connection.path = path;
+    connection.stamp = verifiedStamp;
+    connection.db = db;
+    [_detailPool addObject:connection];
+    return db;
 }
 
 - (NSArray<NSDictionary<NSString *, id> *> *)definitionsForWord:(NSString *)word
 {
     NSString *key = WDWordKey(word);
     if (!key.length) return @[];
+    [self invalidateDictionaryStateIfNeeded];
     if (!_dictionaryFiles) _dictionaryFiles = WDDictionaryFiles();
     NSArray *words = WDHeadwords(key);
     NSMutableArray *results = [NSMutableArray array];
-    // Open at most one extra handle at a time, only for explicitly requested
-    // details. No multi-dictionary fan-out on the scrolling path.
+    // Reuse a bounded read-only pool (max 3 handles) keyed by dictionaryID and
+    // file stamp so repeated taps avoid repeated SQLite open/pragma checks.
     for (NSString *dictionaryID in [WDStorage detailDictionaryIDsForCatalog:_dictionaryFiles]) {
         NSDictionary *file = WDDictionaryForID(_dictionaryFiles, dictionaryID);
-        sqlite3 *db = WDOpenDictionary(file[@"url"]);
+        sqlite3 *db = [self detailDatabaseForEntry:file];
         if (!db) continue;
         NSMutableDictionary *entry = [WDLookup(db, YES, NULL, words) mutableCopy];
-        sqlite3_close(db);
         if (!entry) continue;
         entry[@"dictionaryID"] = dictionaryID;
         entry[@"dictionaryTitle"] = file[@"title"];
@@ -1798,44 +2806,225 @@ static NSUInteger WDCurrentLevel(void)
     return @[[local copy]];
 }
 
++ (NSArray<NSString *> *)headwordCandidatesForWord:(NSString *)word
+{
+    NSString *key = WDWordKey(word);
+    return key.length ? WDHeadwords(key) : @[];
+}
+
++ (nullable NSNumber *)frequencyRankForWord:(NSString *)word
+{
+    if (![word isKindOfClass:[NSString class]]) return nil;
+    NSString *key = WDWordKey(word);
+    if (!key.length || !WDIsWordKey(key)) return nil;
+    NSDictionary<NSString *, NSNumber *> *ranks = nil;
+    WDCopyFrequencySnapshot(&ranks, NULL);
+    return WDLookupFrequencyRankInTable(ranks, key);
+}
+
++ (NSDictionary<NSString *, id> *)frequencyTableStatus
+{
+    WDRefreshFrequencyTable(YES, NO);
+    pthread_mutex_lock(&WDFrequencyLock);
+    NSUInteger count = WDFrequencyRanks.count;
+    BOOL loaded = count > 0;
+    BOOL hasDefs = WDFrequencyDefinitions.count > 0;
+    BOOL exists = WDFrequencyFileExists;
+    NSString *filename = WDFrequencyFilename ?: WDFrequencyFileName;
+    NSString *error = WDFrequencyLastError ?: @"";
+    pthread_mutex_unlock(&WDFrequencyLock);
+    return @{
+        @"loaded": @(loaded),
+        @"count": @(count),
+        @"filename": filename,
+        @"error": error,
+        @"hasDefinitions": @(hasDefs),
+        @"exists": @(exists),
+    };
+}
+
++ (BOOL)validateFrequencyJSONAtURL:(NSURL *)url count:(NSUInteger *)count error:(NSError **)error
+{
+    if (error) *error = nil;
+    if (count) *count = 0;
+    NSData *data = WDReadBoundedFile(url, WDMaxFrequencyFileSize, NULL, error);
+    if (!data) return NO;
+    return WDParseFrequencyData(data, NULL, NULL, count, error);
+}
+
++ (BOOL)installFrequencyJSONFromURL:(NSURL *)url error:(NSError **)error
+{
+    if (error) *error = nil;
+    NSData *data = WDReadBoundedFile(url, WDMaxFrequencyFileSize, NULL, error);
+    if (!data) return NO;
+    NSDictionary<NSString *, NSNumber *> *ranks = nil;
+    NSDictionary<NSString *, NSString *> *defs = nil;
+    if (!WDParseFrequencyData(data, &ranks, &defs, NULL, error)) return NO;
+
+    NSURL *library = WDLibrary();
+    if (!library || WDKind(library) != WDDirectory) {
+        WDStateError(error, 33, @"无法访问 WordDrizzle 文档目录。");
+        return NO;
+    }
+    NSURL *target = [library URLByAppendingPathComponent:WDFrequencyFileName isDirectory:NO];
+    WDFileKind existingKind = WDKind(target);
+    if (existingKind != WDMissing && existingKind != WDRegular) {
+        WDStateError(error, 34, @"目标 frequency.json 路径异常，未覆盖。");
+        return NO;
+    }
+    NSString *tmpName = [NSString stringWithFormat:@".frequency-%@.tmp", NSUUID.UUID.UUIDString];
+    NSURL *tmpURL = [library URLByAppendingPathComponent:tmpName isDirectory:NO];
+    const char *tmpRep = tmpURL.path.fileSystemRepresentation;
+    const char *targetRep = target.path.fileSystemRepresentation;
+    if (!tmpRep || !targetRep) {
+        WDStateError(error, 35, @"词频文件路径编码无效。");
+        return NO;
+    }
+    int fd = open(tmpRep, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        WDStateError(error, 36, @"无法创建临时词频文件。");
+        return NO;
+    }
+    BOOL ok = WDWriteAllBytes(fd, data.bytes, data.length) &&
+              fsync(fd) == 0 &&
+              fchmod(fd, 0644) == 0;
+    if (close(fd) != 0) ok = NO;
+    if (!ok) {
+        unlink(tmpRep);
+        WDStateError(error, 37, @"写入词频文件失败，请检查可用空间。");
+        return NO;
+    }
+    WDFileKind recheckKind = WDKind(target);
+    if ((recheckKind != WDMissing && recheckKind != WDRegular) || rename(tmpRep, targetRep) != 0) {
+        unlink(tmpRep);
+        WDStateError(error, 38, @"替换 frequency.json 失败，请重试。");
+        return NO;
+    }
+    WDFileStamp newStamp = {0};
+    BOOL hasStamp = WDReadFileStamp(target, &newStamp);
+    WDCommitFrequencyState(0, NO, target.path, ranks, defs, hasStamp, newStamp, YES,
+                           WDFrequencyFileName, nil);
+    [self notifyDictionaryCatalogChanged];
+    return YES;
+}
+
++ (BOOL)removeFrequencyJSONWithError:(NSError **)error
+{
+    if (error) *error = nil;
+    NSURL *library = WDLibrary();
+    if (!library || WDKind(library) != WDDirectory) {
+        WDStateError(error, 33, @"无法访问 WordDrizzle 文档目录。");
+        return NO;
+    }
+    NSURL *target = [library URLByAppendingPathComponent:WDFrequencyFileName isDirectory:NO];
+    WDFileStamp zeroStamp = {0};
+    WDFileKind kind = WDKind(target);
+    if (kind == WDMissing) {
+        WDCommitFrequencyState(0, NO, target.path, nil, nil, NO, zeroStamp, NO, nil, nil);
+        [self notifyDictionaryCatalogChanged];
+        return YES;
+    }
+    if (kind != WDRegular || !target.path.fileSystemRepresentation) {
+        WDStateError(error, 34, @"frequency.json 文件类型异常，未删除。");
+        return NO;
+    }
+    if (unlink(target.path.fileSystemRepresentation) != 0 && errno != ENOENT) {
+        WDStateError(error, 39, @"无法删除 frequency.json，请重试。");
+        return NO;
+    }
+    WDCommitFrequencyState(0, NO, target.path, nil, nil, NO, zeroStamp, NO, nil, nil);
+    [self notifyDictionaryCatalogChanged];
+    return YES;
+}
+
++ (void)reloadFrequencyTable
+{
+    WDRefreshFrequencyTable(YES, YES);
+}
+
 - (nullable NSDictionary<NSString *, id> *)summaryForWord:(NSString *)word
 {
     NSString *key = WDWordKey(word);
     if (!key.length) return nil;
+    [self invalidateDictionaryStateIfNeeded];
     if (!_dictionaryFiles) _dictionaryFiles = WDDictionaryFiles();
     if (!self.briefResolved) {
         self.briefResolved = YES;
         NSString *selected = [WDStorage briefDictionaryIDForCatalog:_dictionaryFiles];
-        sqlite3_finalize(_sharedBrief);
-        _sharedBrief = NULL;
-        sqlite3_close(_briefDB);
+        [self closeBriefHandle];
         _briefDB = selected ? WDOpenDictionary(WDDictionaryForID(_dictionaryFiles, selected)[@"url"]) : NULL;
     }
     NSArray *words = WDHeadwords(key);
-    return WDLookup(_briefDB, YES, &_sharedBrief, words) ?: WDLookup(_content, NO, &_bookBrief, words);
+    NSDictionary *entry = WDLookup(_briefDB, YES, &_sharedBrief, words) ?: WDLookup(_content, NO, &_bookBrief, words);
+    NSDictionary<NSString *, NSNumber *> *freqRanks = nil;
+    NSDictionary<NSString *, NSString *> *freqDefs = nil;
+    WDCopyFrequencySnapshot(&freqRanks, &freqDefs);
+    NSNumber *freqRank = WDLookupFrequencyRankInTable(freqRanks, key);
+    if (entry) {
+        if (freqRank) {
+            NSMutableDictionary *merged = [entry mutableCopy];
+            merged[@"freq_rank"] = freqRank;
+            return [merged copy];
+        }
+        return entry;
+    }
+    // Keep lemma empty so ratingForWord: continues to fall back to WDHeadwords.
+    NSString *fallbackBrief = !_dictionaryFiles.count ? WDLookupFrequencyDefinitionInTable(freqDefs, key) : nil;
+    if (freqRank || fallbackBrief.length) {
+        return @{
+            @"headword": key,
+            @"lemma": @"",
+            @"freq_rank": freqRank ?: [NSNull null],
+            @"brief_zh": fallbackBrief ?: @""
+        };
+    }
+    return nil;
 }
 
 - (NSString *)ratingForWord:(NSString *)word
 {
     NSString *key = WDWordKey(word);
     if (!_state || !key.length) return nil;
-    sqlite3_stmt *statement = NULL;
-    NSString *result = nil;
-    if (sqlite3_prepare_v2(_state, "SELECT rating FROM vocab WHERE word_key=?1", -1, &statement, NULL) == SQLITE_OK &&
-        WDBindText(statement, 1, key) && sqlite3_step(statement) == SQLITE_ROW) {
-        NSString *rating = WDText(statement, 0);
-        if (WDRating(rating)) result = rating;
+    if (!_ratingStmt &&
+        sqlite3_prepare_v2(_state, "SELECT rating FROM vocab WHERE word_key=?1", -1, &_ratingStmt, NULL) != SQLITE_OK) {
+        sqlite3_finalize(_ratingStmt);
+        _ratingStmt = NULL;
+        return nil;
     }
-    sqlite3_finalize(statement);
+    NSString *result = nil;
+    BOOL ok = WDLookupVocabRating(_ratingStmt, key, &result);
+    // Always reset and clear bindings to release the read lock on _state before
+    // any dictionary lookup or subsequent write transaction.
+    sqlite3_reset(_ratingStmt);
+    sqlite3_clear_bindings(_ratingStmt);
+    // Phrases never fall back to single-word lemmas or stripped stems.
+    if (ok && !result && WDIsWordKey(key)) {
+        NSDictionary *entry = WDHasASCIILetter(key) ? [self summaryForWord:key] : nil;
+        NSArray<NSString *> *fallbacks = WDLemmaFallbackCandidates(key, entry[@"headword"], entry[@"lemma"]);
+        for (NSString *candidate in fallbacks) {
+            if (!WDLookupVocabRating(_ratingStmt, candidate, &result)) break;
+            if (result) break;
+        }
+        sqlite3_reset(_ratingStmt);
+        sqlite3_clear_bindings(_ratingStmt);
+    }
     return result;
 }
 
 - (NSDictionary<NSString *, NSString *> *)ratingsForPhraseKeys:(NSArray<NSString *> *)keys includeHiddenRatings:(BOOL)includeHiddenRatings
 {
     if (!_state || !keys.count) return @{};
+    // Filter to valid space-containing phrases first so we never run all-NULL IN batches.
+    NSMutableArray<NSString *> *phrases = [NSMutableArray array];
+    for (NSString *key in keys) {
+        if ([key isKindOfClass:[NSString class]] && [key containsString:@" "]) {
+            [phrases addObject:key];
+        }
+    }
+    if (!phrases.count) return @{};
     // Reuse one bounded primary-key query. Clear bindings so an incomplete last
     // batch cannot inherit earlier keys. No context or full vocabulary scan.
-    NSUInteger width = MIN(keys.count, 128u);
+    NSUInteger width = MIN(phrases.count, 128u);
     NSMutableString *sql = [NSMutableString stringWithString:@"SELECT word_key,rating FROM vocab WHERE word_key IN (?"];
     for (NSUInteger i = 1; i < width; ++i) [sql appendString:@",?"];
     [sql appendString:includeHiddenRatings ? @") AND rating IN ('1','2','3','4','5','w','i')"
@@ -1844,15 +3033,14 @@ static NSUInteger WDCurrentLevel(void)
     sqlite3_stmt *statement = NULL;
     BOOL ok = sqlite3_prepare_v2(_state, sql.UTF8String, -1, &statement, NULL) == SQLITE_OK;
     NSMutableDictionary *matches = [NSMutableDictionary dictionary];
-    for (NSUInteger base = 0; ok && base < keys.count; base += width) {
+    for (NSUInteger base = 0; ok && base < phrases.count; base += width) {
         @autoreleasepool {
             ok = sqlite3_reset(statement) == SQLITE_OK && sqlite3_clear_bindings(statement) == SQLITE_OK;
-            NSUInteger count = MIN(width, keys.count - base);
+            NSUInteger count = MIN(width, phrases.count - base);
             for (NSUInteger i = 0; ok && i < count; ++i) {
-                NSString *key = keys[base + i];
-                if ([key containsString:@" "]) ok = WDBindText(statement, (int)i + 1, key);
+                ok = WDBindText(statement, (int)i + 1, phrases[base + i]);
             }
-            int status;
+            int status = SQLITE_DONE;
             while (ok && (status = sqlite3_step(statement)) == SQLITE_ROW) {
                 NSString *key = WDText(statement, 0), *rating = WDText(statement, 1);
                 if (key.length && rating.length) matches[key] = rating;

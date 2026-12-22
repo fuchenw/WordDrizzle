@@ -310,7 +310,15 @@ static NSInteger WDIndexAtPoint(CGPoint p, CGRect plot, NSInteger count, BOOL he
 @implementation WDStatsViewController
 
 - (instancetype)initWithCatalogQueue:(NSOperationQueue *)queue {
-    if ((self = [super initWithNibName:nil bundle:nil])) _queue = queue;
+    if ((self = [super initWithNibName:nil bundle:nil])) {
+        if (queue) {
+            _queue = queue;
+        } else {
+            _queue = [[NSOperationQueue alloc] init];
+            _queue.maxConcurrentOperationCount = 1;
+            _queue.qualityOfService = NSQualityOfServiceUserInitiated;
+        }
+    }
     return self;
 }
 

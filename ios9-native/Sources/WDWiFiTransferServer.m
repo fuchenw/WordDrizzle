@@ -22,7 +22,7 @@ static NSString *WDTransferPage(void) {
     "text-align:center;cursor:pointer;background:white}input{display:block;margin:1em auto;max-width:100%}</style>"
     "<h1>WordDrizzle · Wi-Fi 传书</h1><p>仅限可信 Wi-Fi，传输未加密。请保持 iPad 设置页打开。</p>"
     "<label>把文件拖到这里，或点选文件<input type=file multiple id=f accept='.epub,.html,.htm,.md,.sqlite,.yaml,.json'></label>"
-    "<p>EPUB、HTML、MD、WDDI 词典（.sqlite）。wordbook.yaml 和 import.json 需在 iPad 确认。私密地址 10 分钟有效，请在设置页查看结果。</p>"
+    "<p>EPUB、HTML、MD、WDDI 词典（.sqlite）。frequency.json / coca20000.json 将确认后更新独立词频表；wordbook.yaml 和 import.json 需在 iPad 确认。私密地址 10 分钟有效，请在设置页查看结果。</p>"
     "<div id=s role=status></div><script>"
     "var key=location.hash.slice(1),f=document.getElementById('f'),s=document.getElementById('s'),q=[],busy=false;"
     "if(key)history.replaceState(null,'','/');else s.textContent='请重新输入 iPad 上的完整地址（含 # 后的口令）。';"
@@ -133,6 +133,7 @@ static size_t WDUploadLimit(NSString *name) {
         [name rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound ||
         [name rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/\\:"]].location != NSNotFound) return 0;
     if ([name isEqual:@"wordbook.yaml"] || [name isEqual:@"import.json"]) return 16 * WDMiB;
+    if ([name isEqual:@"frequency.json"] || [name isEqual:@"coca20000.json"]) return 32 * WDMiB;
     NSString *ext = name.pathExtension.lowercaseString;
     if ([ext isEqual:@"sqlite"] || [ext isEqual:@"epub"]) return 256 * WDMiB;
     if ([ext isEqual:@"html"] || [ext isEqual:@"htm"] || [ext isEqual:@"md"]) return 8 * WDMiB;

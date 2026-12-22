@@ -10,6 +10,7 @@ N1 在单书内容库和个人状态库之外增加一份可选的共享词典�
 | --- | --- | --- |
 | `Documents/WordDrizzle/books/*.sqlite` | `WDCT`（`0x57444354`） | 每书一个只读内容库，单独增删、替换；文件名不是书籍身份 |
 | `Documents/WordDrizzle/dictionary.sqlite` | `WDDI`（`0x57444449`） | 全部书共享的只读大词典，可缺省；没有词典或查无此词时回退到当前书内词表 |
+| `Documents/WordDrizzle/frequency.json` | 无（UTF-8 JSON） | 可选的独立词频表，上限 32 MiB；与词典解耦，用于词频底色、门槛过滤、查词卡徽章与单书生词率体检 |
 | `Documents/WordDrizzle/user_state.sqlite` | `WDST`（`0x57445354`） | 唯一可写的学习库；按 `word_key` 跨书共享评级和原句，按 `book_id` 分开保存阅读位置 |
 
 原生端以只读方式打开内容库和大词典，不在其中保存进度。换书时仍用同一个状态库；从电脑补书或换词典时，只传新内容库或词典，**不要用电脑新建的空状态库覆盖设备上的学习记录**。例如 A、B 两书都出现 `river`，只保留一条词汇记录（原句对应的书和位置随该记录保存），但可以同时保留 A、B 两条阅读进度。书籍缺失时不得把旧锚点移到同名新书。
@@ -47,6 +48,20 @@ npm run test:sqlite
 主键支持按词头精确查找，另为 `lemma` 与 `freq_rank` 建索引。同名词保留第一条简释，其他不同释义用 LF 追加到详义。`prepareStarDict({ idxPath, dictPath, dictionaryPath, frequencyPath })` 返回的 `entries` 是合并后的词头数。
 
 可选 COCA 输入为 UTF-8 JSON（最多 16 MiB），只补已有词条。可用 `{"river":1450,"tea":123}` 指定排名，也可用 `[{"headword":"dogs","lemma":"dog","freq_rank":12}]` 同时指定词元。排名须为正安全整数；解析后不同记录的规范化词头不能重复。示例数值均为合成数据。
+
+## 独立词频表 `frequency.json`（N03）
+
+iOS 原生端支持可选的 `Documents/WordDrizzle/frequency.json`（UTF-8 JSON，上限 32 MiB），将词频与 `WDDI`/书内词典解耦；切换不含 `freq_rank` 的纯释义词典时，词频底色、门槛过滤、查词卡词频徽章与单书生词率体检仍正常工作。
+
+兼容以下三种 JSON 格式：
+
+1. **Web 版原生 `coca20000.json` 格式**：`{"word": {"lemma": "word", "level": 0..4, "definition": "..."}}`（若含正整数 `rank` 或 `freq_rank` 则优先采用；否则按 `level` 映射代表排名：`0→1000`、`1→3500`、`2→7000`、`3→12000`、`4→20000`）。当设备未安装任何外部词典且书内词典未命中时，`definition` 还可作为极简行间释义兜底。
+2. **精简键值排名格式**：`{"river": 1450, "abandon": 2810}`（与 `prepare-native-db.mjs --frequency` 格式一致）。
+3. **数组格式**：`[{"headword": "dogs", "lemma": "dog", "freq_rank": 950}]`（同时兼容 `word` / `rank` / `level` 字段）。
+
+- **词频优先级**：独立 `frequency.json` > 行间词典 `freq_rank` > 书内词典 `freq_rank`。未安装 `frequency.json` 时行为 100% 回退至词典自带 `freq_rank`。
+- **查询与安全规则**：仅对单字词（不含空白）按规范化精确键与离线英文原形回退查询；读取遵循 `lstat`、`O_RDONLY | O_NOFOLLOW`、单链接普通文件与 32 MiB 上限，并按 `(dev, ino, size, mtime)` 在内存中缓存不可变词频快照。
+- **Wi-Fi 传书直传**：支持上传 `frequency.json` 或 `coca20000.json`（上限 32 MiB），经 iPad 确认并校验 JSON 有效性后原子替换写入 `Documents/WordDrizzle/frequency.json`，绝不修改 `user_state.sqlite`。
 
 ## 单书内容库 `books/*.sqlite`
 

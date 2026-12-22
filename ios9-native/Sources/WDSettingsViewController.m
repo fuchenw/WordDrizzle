@@ -83,8 +83,12 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
 @property (nonatomic, strong) NSMutableArray<WDWiFiTransferInbox *> *uploads;
 @property (nonatomic, strong) NSMutableArray<WDWiFiTransferInbox *> *pendingSync;
 @property (nonatomic, strong) UIButton *glossColorButton;
+@property (nonatomic, strong) NSOperationQueue *dictionaryQueryQueue;
 @property (nonatomic, weak) UIStackView *dictionaryOptions;
 @property (nonatomic, copy) NSArray<NSDictionary *> *dictionaries;
+@property (nonatomic, weak) UILabel *frequencyStatusLabel;
+@property (nonatomic, weak) UIButton *frequencyReloadButton;
+@property (nonatomic, weak) UIButton *frequencyRemoveButton;
 @property (nonatomic, weak) UIAlertAction *saveColorAction;
 @property (nonatomic, strong) NSMutableArray<UISegmentedControl *> *selectors;
 @property (nonatomic, strong) NSMutableArray<UIStackView *> *previews;
@@ -94,7 +98,16 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
 
 - (instancetype)initWithCatalogQueue:(NSOperationQueue *)queue onLibraryChanged:(void (^)(void))onLibraryChanged {
     if ((self = [super initWithNibName:nil bundle:nil])) {
-        _catalogQueue = queue;
+        if (queue) {
+            _catalogQueue = queue;
+        } else {
+            _catalogQueue = [[NSOperationQueue alloc] init];
+            _catalogQueue.maxConcurrentOperationCount = 1;
+            _catalogQueue.qualityOfService = NSQualityOfServiceUserInitiated;
+        }
+        _dictionaryQueryQueue = [[NSOperationQueue alloc] init];
+        _dictionaryQueryQueue.maxConcurrentOperationCount = 1;
+        _dictionaryQueryQueue.qualityOfService = NSQualityOfServiceUserInitiated;
         _onLibraryChanged = [onLibraryChanged copy];
         _night = [[NSUserDefaults standardUserDefaults] integerForKey:@"wd.reader.theme"] == 2;
         self.title = @"设置与数据";
@@ -206,12 +219,40 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
     [dictionary addArrangedSubview:options];
     self.dictionaryOptions = options;
     [options addArrangedSubview:[self label:@"正在检查离线词典…" size:15]];
+    UIStackView *frequency = [self addCard:@"词频表" toStack:stack];
+    UILabel *freqStatus = [self label:@"正在检查独立词频表…" size:15];
+    freqStatus.accessibilityIdentifier = @"wd.settings.frequency.status";
+    [frequency addArrangedSubview:freqStatus];
+    self.frequencyStatusLabel = freqStatus;
+    [frequency addArrangedSubview:[self label:
+        @"可将 Web 版 coca20000.json、精简 {\"word\": rank} 或数组格式 JSON 上传为 Documents/WordDrizzle/frequency.json。优先级：独立词频表 > 行间词典 > 书内词典。"
+        size:14]];
+    UIButton *reloadFreq = [UIButton buttonWithType:UIButtonTypeSystem];
+    reloadFreq.accessibilityIdentifier = @"wd.settings.frequency.reload";
+    [reloadFreq setTitle:@"重新扫描" forState:UIControlStateNormal];
+    [reloadFreq.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    [reloadFreq addTarget:self action:@selector(reloadFrequency) forControlEvents:UIControlEventTouchUpInside];
+    self.frequencyReloadButton = reloadFreq;
+    UIButton *removeFreq = [UIButton buttonWithType:UIButtonTypeSystem];
+    removeFreq.accessibilityIdentifier = @"wd.settings.frequency.remove";
+    [removeFreq setTitle:@"移除独立词频表" forState:UIControlStateNormal];
+    [removeFreq setTitleColor:WDSettingsColor(self.night ? @"#FCA5A5" : @"#DC2626") forState:UIControlStateNormal];
+    [removeFreq.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    removeFreq.hidden = YES;
+    [removeFreq addTarget:self action:@selector(confirmRemoveFrequency) forControlEvents:UIControlEventTouchUpInside];
+    self.frequencyRemoveButton = removeFreq;
+    UIStackView *freqActions = [[UIStackView alloc] initWithArrangedSubviews:@[reloadFreq, removeFreq]];
+    freqActions.distribution = UIStackViewDistributionFillEqually;
+    freqActions.spacing = 12;
+    [frequency addArrangedSubview:freqActions];
     __weak typeof(self) weakSelf = self;
-    [self.catalogQueue addOperationWithBlock:^{
+    [self.dictionaryQueryQueue addOperationWithBlock:^{
         NSArray *catalog = [WDStorage dictionaryCatalog];
+        NSDictionary *freqInfo = [WDStorage frequencyTableStatus];
         [[NSOperationQueue mainQueue] addOperationWithBlock:^{
             weakSelf.dictionaries = catalog;
             [weakSelf showDictionariesFocusing:nil];
+            [weakSelf showFrequencyStatus:freqInfo];
         }];
     }];
 }
@@ -239,7 +280,7 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
     [card addArrangedSubview:address];
     self.transferAddress = address;
     [card addArrangedSubview:[self label:
-        @"EPUB、HTML、MD 与 WDDI 词典 (.sqlite) 自动导入。import.json 和 wordbook.yaml 需在此确认备份并合并。不会覆盖同名文件。"
+        @"EPUB、HTML、MD 与 WDDI 词典 (.sqlite) 自动导入。frequency.json / coca20000.json 将确认后替换独立词频表；import.json 和 wordbook.yaml 需在此确认备份并合并。"
         size:15]];
     UILabel *status = [self label:@"" size:15];
     status.accessibilityIdentifier = @"wd.transfer.status";
@@ -323,8 +364,12 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
 - (void)confirmTransfer {
     WDWiFiTransferInbox *first = self.pendingSync.firstObject;
     if (!first || self.exchangeBusy || self.presentedViewController) return;
+    BOOL isFrequency = [first.name isEqual:@"frequency.json"] || [first.name isEqual:@"coca20000.json"];
+    NSString *message = isFrequency ?
+        @"请确认这是你刚刚发送的词频文件。校验通过后将原子替换本地 Documents/WordDrizzle/frequency.json，不会修改学习记录。" :
+        @"请确认这是你刚刚发送的文件。导入前将备份学习记录；JSON 保留较新的记录，词书只补入新词。";
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:first.name
-        message:@"请确认这是你刚刚发送的文件。导入前将备份学习记录；JSON 保留较新的记录，词书只补入新词。"
+        message:message
         preferredStyle:UIAlertControllerStyleAlert];
     self.confirmationAlert = alert;
     __weak typeof(self) weakSelf = self;
@@ -338,7 +383,7 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
     };
     [alert addAction:[UIAlertAction actionWithTitle:@"放弃此文件" style:UIAlertActionStyleCancel
         handler:^(UIAlertAction *choice) { decide(NO); }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"备份并导入" style:UIAlertActionStyleDefault
+    [alert addAction:[UIAlertAction actionWithTitle:isFrequency ? @"校验并替换" : @"备份并导入" style:UIAlertActionStyleDefault
         handler:^(UIAlertAction *choice) { decide(YES); }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
@@ -346,10 +391,15 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
 - (void)installUpload:(WDWiFiTransferInbox *)upload confirmed:(BOOL)confirmed {
     __weak typeof(self) weakSelf = self;
     void (^refresh)(void) = self.onLibraryChanged;
+    BOOL isFrequency = [upload.name isEqual:@"frequency.json"] || [upload.name isEqual:@"coca20000.json"];
     [self.catalogQueue addOperationWithBlock:^{
         BOOL changed = NO;
         NSString *result = [upload installConfirmed:confirmed changed:&changed];
+        if (changed && upload.dictionary) {
+            [WDStorage notifyDictionaryCatalogChanged];
+        }
         NSArray *catalog = changed && upload.dictionary ? [WDStorage dictionaryCatalog] : nil;
+        NSDictionary *freqInfo = changed && isFrequency ? [WDStorage frequencyTableStatus] : nil;
         [[NSOperationQueue mainQueue] addOperationWithBlock:^{
             WDSettingsViewController *settings = weakSelf;
             if (catalog && settings) {
@@ -364,6 +414,7 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
                 settings.dictionaries = catalog;
                 [settings showDictionariesFocusing:nil];
             }
+            if (freqInfo && settings) [settings showFrequencyStatus:freqInfo];
             if (changed && refresh) refresh();
             if (![settings.uploads containsObject:upload]) return;
             [settings.uploads removeObject:upload];
@@ -390,6 +441,80 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
     [NSNotificationCenter.defaultCenter removeObserver:self];
     [_transferServer stop];
     for (WDWiFiTransferInbox *file in _uploads) file.cancelled = YES;
+}
+
+- (void)showFrequencyStatus:(NSDictionary *)status {
+    BOOL loaded = [status[@"loaded"] boolValue];
+    BOOL exists = [status[@"exists"] boolValue];
+    NSString *error = status[@"error"];
+    NSString *filename = status[@"filename"];
+    if (!filename.length) filename = @"frequency.json";
+    NSString *text;
+    if (loaded) {
+        NSNumberFormatter *formatter = [[NSNumberFormatter alloc] init];
+        formatter.numberStyle = NSNumberFormatterDecimalStyle;
+        NSString *countText = [formatter stringFromNumber:status[@"count"] ?: @0] ?: @"0";
+        text = [NSString stringWithFormat:@"独立词频表已加载 · %@ 词（%@）%@",
+            countText, filename, [status[@"hasDefinitions"] boolValue] ? @" · 含极简释义兜底" : @""];
+        self.frequencyRemoveButton.hidden = NO;
+    } else if (error.length) {
+        text = [NSString stringWithFormat:@"独立词频表加载失败：%@。当前回退使用词典自带词频。", error];
+        self.frequencyRemoveButton.hidden = !exists;
+    } else {
+        text = @"未安装独立词频表，当前回退使用词典自带词频。";
+        self.frequencyRemoveButton.hidden = YES;
+    }
+    self.frequencyStatusLabel.text = text;
+    self.frequencyStatusLabel.accessibilityLabel = text;
+}
+
+- (void)reloadFrequency {
+    self.frequencyReloadButton.enabled = NO;
+    self.frequencyStatusLabel.text = @"正在重新扫描独立词频表…";
+    __weak typeof(self) weakSelf = self;
+    [self.dictionaryQueryQueue addOperationWithBlock:^{
+        [WDStorage reloadFrequencyTable];
+        NSDictionary *status = [WDStorage frequencyTableStatus];
+        [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+            WDSettingsViewController *settings = weakSelf;
+            if (!settings) return;
+            settings.frequencyReloadButton.enabled = YES;
+            [settings showFrequencyStatus:status];
+            UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification,
+                settings.frequencyStatusLabel.text ?: @"词频表扫描完成。");
+        }];
+    }];
+}
+
+- (void)confirmRemoveFrequency {
+    if (self.presentedViewController) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"移除独立词频表"
+        message:@"将删除 Documents/WordDrizzle/frequency.json，并回退使用词典自带词频。学习记录不受影响。"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    void (^refresh)(void) = self.onLibraryChanged;
+    [alert addAction:[UIAlertAction actionWithTitle:@"移除" style:UIAlertActionStyleDestructive
+        handler:^(UIAlertAction *action) {
+            WDSettingsViewController *settings = weakSelf;
+            if (!settings) return;
+            settings.frequencyRemoveButton.enabled = NO;
+            [settings.dictionaryQueryQueue addOperationWithBlock:^{
+                NSError *error = nil;
+                BOOL ok = [WDStorage removeFrequencyJSONWithError:&error];
+                NSDictionary *status = [WDStorage frequencyTableStatus];
+                [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+                    WDSettingsViewController *inner = weakSelf;
+                    if (!inner) return;
+                    inner.frequencyRemoveButton.enabled = YES;
+                    [inner showFrequencyStatus:status];
+                    if (ok && refresh) refresh();
+                    NSString *notice = ok ? @"已移除独立词频表。" : (error.localizedDescription ?: @"未能移除独立词频表。");
+                    UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, notice);
+                }];
+            }];
+        }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 // Use the immutable catalog index as a button tag, never the displayed order

@@ -249,7 +249,7 @@ const formatYamlKey = (key: string) => {
 export const formatWordbookYaml = (words: KnownWordsMap) => {
   const entries = Object.entries(words || {}).sort(([a], [b]) => a.localeCompare(b));
   const lines = [
-    '# WordDrizzle Wordbook',
+    '# WordDrizzle Vocabulary',
     '# Format: word: status (1-5, w, i)',
     'words:'
   ];

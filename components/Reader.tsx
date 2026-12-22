@@ -902,7 +902,7 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
           <button
             onClick={() => toggleSetting('showKnownHighlights')}
             className={`p-2 rounded-full transition-colors ${settings.showKnownHighlights ? 'bg-blue-50 text-blue-700' : 'text-gray-600 hover:bg-gray-100'}`}
-            title="Toggle wordbook highlights"
+            title="Toggle vocabulary highlights"
             aria-pressed={settings.showKnownHighlights}
           >
             <Bookmark size={20} />

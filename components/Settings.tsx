@@ -3,6 +3,7 @@ import React, { useEffect, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { applyNativeSyncVocab, db, getUserSettings, updateUserSettings } from '../services/db';
 import { formatWordbookYaml, normalizeWordbookFileName, parseWordbookFile } from '../services/wordbook';
+import { exportVocabCsv } from '../services/export';
 import {
   mergeNativeSync,
   normalizeWordKey,
@@ -175,6 +176,7 @@ const Settings: React.FC = () => {
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [pendingSyncImport, setPendingSyncImport] = useState<PendingSyncImport | null>(null);
+  const [vocabCsvMessage, setVocabCsvMessage] = useState<string | null>(null);
 
   useEffect(() => {
     const activeId = settings.activeDictionaryId;
@@ -224,7 +226,7 @@ const Settings: React.FC = () => {
     setPaletteEditor({
       kind,
       id: palette?.id || createPaletteId(),
-      label: palette?.label || (kind === 'frequency' ? 'Custom Palette' : 'Custom Wordbook'),
+      label: palette?.label || (kind === 'frequency' ? 'Custom Palette' : 'Custom Vocabulary'),
       colors
     });
   };
@@ -248,7 +250,7 @@ const Settings: React.FC = () => {
 
   const savePalette = async () => {
     if (!paletteEditor) return;
-    const fallbackLabel = paletteEditor.kind === 'frequency' ? 'Custom Palette' : 'Custom Wordbook';
+    const fallbackLabel = paletteEditor.kind === 'frequency' ? 'Custom Palette' : 'Custom Vocabulary';
     const fallbackColors = paletteEditor.kind === 'frequency'
       ? DEFAULT_SETTINGS.highlightColors
       : DEFAULT_SETTINGS.knownHighlightColors;
@@ -303,8 +305,8 @@ const Settings: React.FC = () => {
         knownWordsFileName: file.name
       });
     } catch (error) {
-      console.error('Failed to import wordbook', error);
-      alert('No changes saved. Check the wordbook format and entries.');
+      console.error('Failed to import vocabulary ratings', error);
+      alert('No changes saved. Check the vocabulary ratings format and entries.');
     } finally {
       event.target.value = '';
     }
@@ -327,12 +329,27 @@ const Settings: React.FC = () => {
     }
   };
 
+  const handleExportVocabCsv = async () => {
+    const [vocabEntries, books] = await Promise.all([db.vocab.toArray(), db.books.toArray()]);
+    if (!vocabEntries.length) {
+      setVocabCsvMessage('No vocabulary entries to export.');
+      return;
+    }
+    const titles = new Map(books.map((book) => [book.id, book.title]));
+    exportVocabCsv(
+      vocabEntries.map((word) => ({ ...word, bookTitle: word.bookTitle || titles.get(word.bookId) })),
+      'WordDrizzle.csv'
+    );
+    await updateUserSettings({ lastCsvExportAt: Date.now() });
+    setVocabCsvMessage(`${vocabEntries.length} rows exported.`);
+  };
+
   const openWordbookPreview = () => {
     const fileName = normalizeWordbookFileName(settings.knownWordsFileName);
     const payload = formatWordbookYaml(settings.knownWords || {});
     const preview = window.open('', '_blank');
     if (!preview) {
-      alert('Popup blocked. Please allow popups to view the wordbook.');
+      alert('Popup blocked. Please allow popups to view the vocabulary ratings.');
       return;
     }
     preview.document.title = fileName;
@@ -558,7 +575,7 @@ const Settings: React.FC = () => {
                 checked={settings.showKnownHighlights}
                 onChange={(e) => handleSettingChange({ showKnownHighlights: e.target.checked })}
               />
-              Show wordbook highlights
+              Show vocabulary highlights
             </label>
           </div>
         </div>
@@ -664,7 +681,7 @@ const Settings: React.FC = () => {
               />
             </label>
             <label className="text-xs font-medium text-gray-600">
-              Wordbook
+              Vocabulary
               <input
                 type="text"
                 maxLength={1}
@@ -681,10 +698,10 @@ const Settings: React.FC = () => {
       </div>
 
       <div className="bg-white rounded-lg shadow-sm border border-gray-200 p-6 mb-6">
-        <h2 className="text-lg font-semibold mb-4">Wordbook</h2>
+        <h2 className="text-lg font-semibold mb-4">Vocabulary</h2>
         <div className="text-sm text-gray-600 mb-4">
           <div>
-            Current file:{' '}
+            Ratings file:{' '}
             <button
               type="button"
               onClick={openWordbookPreview}
@@ -695,9 +712,9 @@ const Settings: React.FC = () => {
           </div>
           <div>Entries: <span className="font-medium text-gray-900">{knownWordCount}</span></div>
         </div>
-          <div className="flex flex-wrap gap-3 items-center">
+        <div className="flex flex-wrap gap-3 items-center">
           <label className="px-3 py-2 text-xs border border-gray-300 rounded-md hover:bg-gray-50 cursor-pointer">
-            Import YAML/JSON
+            Import Ratings (YAML)
             <input
               type="file"
               accept=".yaml,.yml,.json,application/json,text/yaml,application/x-yaml"
@@ -706,14 +723,22 @@ const Settings: React.FC = () => {
             />
           </label>
           <Button variant="secondary" onClick={handleExportKnownWords}>
-            Export YAML
+            Export Ratings (YAML)
+          </Button>
+          <Button variant="secondary" onClick={handleExportVocabCsv}>
+            Export Vocabulary (CSV)
           </Button>
         </div>
+        {vocabCsvMessage && (
+          <div className="mt-3 text-xs text-gray-600" role="status">
+            {vocabCsvMessage}
+          </div>
+        )}
         <p className="text-xs text-gray-400 mt-3">
-          Use keys 1-5, w, i when hovering a word to update this wordbook. YAML supports # comments.
+          Use keys 1-5, w, i when hovering a word to update ratings. YAML stores word ratings; CSV exports definitions, examples, and sources.
         </p>
         <div className="mt-4">
-          <div className="text-sm font-medium text-gray-700 mb-2">Wordbook highlight palette</div>
+          <div className="text-sm font-medium text-gray-700 mb-2">Vocabulary highlight palette</div>
           <div className="flex flex-wrap gap-2 items-center">
             {knownHighlightPalettes.map((palette) => {
               const isCustom = customKnownHighlightIds.has(palette.id);
@@ -762,16 +787,16 @@ const Settings: React.FC = () => {
       </div>
 
       <div className="bg-white rounded-lg shadow-sm border border-gray-200 p-6 mb-6">
-        <h2 className="text-lg font-semibold mb-2">Cross-Device Sync (JSON v2)</h2>
+        <h2 className="text-lg font-semibold mb-2">Learning Records</h2>
         <p className="text-xs text-gray-500 mb-4">
-          Exchange vocabulary and context between PC Web and iPad using strict WordDrizzle JSON v2 files. Legacy v1 files are rejected without modifying local data.
+          Sync and back up vocabulary data, learning history, and reading time between PC Web and iPad using strict WordDrizzle JSON v2 files. Legacy v1 files are rejected without modifying local data.
         </p>
         <div className="flex flex-wrap gap-3 items-center">
           <Button variant="secondary" disabled={syncBusy} onClick={handleExportSyncJson}>
-            Export Sync JSON (v2)
+            Export Learning Records (JSON)
           </Button>
           <label className={`px-3 py-2 text-xs border border-gray-300 rounded-md hover:bg-gray-50 cursor-pointer ${syncBusy ? 'opacity-50 pointer-events-none' : ''}`}>
-            Merge Import JSON (v2)
+            Merge Learning Records (JSON)
             <input
               type="file"
               accept=".json,application/json"
@@ -862,6 +887,9 @@ const Settings: React.FC = () => {
           {dictionaryStatus === 'ready' && 'Dictionary index ready.'}
           {dictionaryStatus === 'error' && (dictionaryStatusMessage || 'Dictionary error.')}
           {dictionaryStatus === 'idle' && 'Optional. Loads on first lookup. Reload after adding local files.'}
+        </div>
+        <div className="mt-2 text-xs text-gray-400">
+          Frequency table: built-in COCA 20,000 word list.
         </div>
       </div>
 

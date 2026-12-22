@@ -64,7 +64,7 @@ try {
   await page.getByLabel('Back to library').click();
   await page.getByText('Data', { exact: true }).click();
   await page.getByText('Entries: 1').waitFor();
-  await page.getByLabel('Import YAML/JSON').setInputFiles({
+  await page.getByLabel('Import Ratings (YAML)').setInputFiles({
     name: 'words.yaml',
     mimeType: 'text/yaml',
     buffer: Buffer.from('words:\n  dogs: w\n  moon: 3')
@@ -114,7 +114,7 @@ try {
   await page.getByText('Stats', { exact: true }).click();
   await page.getByText('Reading activity').waitFor();
   await page.getByText('Data', { exact: true }).click();
-  const exportButton = page.getByText('Export Sync JSON (v2)');
+  const exportButton = page.getByText('Export Learning Records (JSON)');
   const doc = JSON.parse(await download(exportButton));
   const row = doc.vocab.find((w) => w.word_key === phrase.toLowerCase());
   assert.equal(row.book_title, 'Morning');

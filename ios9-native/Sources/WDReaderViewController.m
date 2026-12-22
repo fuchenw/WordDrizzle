@@ -1702,13 +1702,16 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
 // Decorate two viewports at a time, off the draw path. Each cache entry has
 // only one short gloss, a rank and a rating; large definitions are tap-only.
 - (void)queueDecoration {
+    // finishReadingDrag and finishSelection refresh the final viewport.
+    // Never interrupt UIKit's pan or inertia with SQLite and TextKit edits.
+    if (self.reader.dragging || self.reader.decelerating || self.dragLink) return;
     if (self.refreshQueued || !self.body.length || self.preparing) return;
     self.refreshQueued = YES;
     __weak WDReaderViewController *weakSelf = self;
-    NSTimeInterval delay = self.reader.decelerating ? 1.0/30.0 : 0;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_async(dispatch_get_main_queue(), ^{
         WDReaderViewController *reader = weakSelf;
         reader.refreshQueued = NO;
+        if (reader.reader.dragging || reader.reader.decelerating || reader.dragLink) return;
         [reader decorateViewport:NO matchingKey:nil];
     });
 }
@@ -1838,20 +1841,21 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
     // only a bounded margin for whitespace, never an entire long paragraph.
     NSCharacterSet *space = [NSCharacterSet whitespaceAndNewlineCharacterSet];
     // Include phrase context beyond both edges, even for soft line wraps.
-    NSUInteger start = self.preparedRange.location - MIN(WDPhraseMargin, self.preparedRange.location);
-    NSUInteger end = MIN(text.length, NSMaxRange(self.preparedRange) + WDPhraseMargin);
+    BOOL collect = self.layers[2].selected && !self.phraseHighlights && [self.storage phraseIndex].count > 0;
+    NSUInteger margin = collect ? WDPhraseMargin : 0;
+    NSUInteger start = self.preparedRange.location - MIN(margin, self.preparedRange.location);
+    NSUInteger end = MIN(text.length, NSMaxRange(self.preparedRange) + margin);
     NSUInteger limit = MIN(128, start);
     while (limit && ![space characterIsMember:[text characterAtIndex:start - 1]]) { start--; limit--; }
     limit = MIN(128, text.length - end);
     while (limit && ![space characterIsMember:[text characterAtIndex:end]]) { end++; limit--; }
     NSRange words = [text rangeOfComposedCharacterSequencesForRange:NSMakeRange(start, end - start)];
     NSMutableSet *dirtyForms = key ? [NSMutableSet setWithObjects:key, self.lookupKey, nil] : nil;
-    BOOL collect = self.layers[2].selected && !self.phraseHighlights;
     NSMutableArray *keys = collect ? [NSMutableArray array] : nil;
     NSMutableArray *ranges = collect ? [NSMutableArray array] : nil;
     [self.body beginEditing];
     // Also clear spaces previously covered by a rated phrase.
-    if (!key) [self.body removeAttribute:NSBackgroundColorAttributeName range:[self.chapterLayout displayRangeForSourceRange:words]];
+    if (!key) [self.body removeAttribute:NSBackgroundColorAttributeName range:[self.chapterLayout displayRangeForSourceRange:self.preparedRange]];
     [text enumerateSubstringsInRange:words
         options:NSStringEnumerationByWords | NSStringEnumerationSubstringNotRequired
         usingBlock:^(NSString *substring, NSRange range, NSRange enclosing, BOOL *stop) {
@@ -1864,6 +1868,8 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
                     [keys addObject:word];
                     [ranges addObject:[NSValue valueWithRange:range]];
                 }
+                // Margin tokens are for phrase matching only, never dictionary lookups.
+                if (!NSIntersectionRange(range, self.preparedRange).length) return;
                 // Unaffected forms still have a cached summary. Missing ones
                 // include every invalidated inflection and any evicted entry.
                 if (key && !self.summaries[word]) [dirtyForms addObject:word];
@@ -1875,6 +1881,7 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
     if (collect) self.phraseHighlights = [self phraseMatches:keys ranges:ranges];
     if (self.layers[2].selected) {
         for (NSValue *span in self.phraseHighlights) {
+            if (!NSIntersectionRange(span.rangeValue, self.preparedRange).length) continue;
             UIColor *color = self.vocabColors[self.phraseHighlights[span]];
             if (color) [self.body addAttribute:NSBackgroundColorAttributeName value:color range:[self.chapterLayout displayRangeForSourceRange:span.rangeValue]];
         }
@@ -2121,6 +2128,7 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
     self.dragLayer = nil;
     self.dragLayout = nil;
     self.reader.scrollEnabled = YES;
+    [self queueDecoration];
     [self applyTapPaging:self.tapPaging];
 }
 

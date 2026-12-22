@@ -1,7 +1,7 @@
 # T02 [P0]：修复 EPUB / HTML / MD 导入解析缺陷（SVG 封面、HTML4 实体与边界问题）
 
 - **优先级**：P0（直接影响市面真实 EPUB 2/3 书籍导入成功率与图文完整性）
-- **状态**：OPEN
+- **状态**：DONE
 - **目标文件**：`ios9-native/Sources/WDBookImportContent.m`、`ios9-native/Sources/WDBookImporter.m`
 
 ## 1. 问题描述与源码依据

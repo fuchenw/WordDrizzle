@@ -1,7 +1,7 @@
 # T08 [P2]：统一 CI Workflow 第三方 GitHub Action 的 Commit SHA 固定
 
 - **优先级**：P2（CI 供应链安全一致性）
-- **状态**：OPEN
+- **状态**：DONE
 - **目标文件**：`.github/workflows/ci.yml`、`.github/workflows/nightly_smoke.yml`
 
 ## 1. 问题描述与源码依据

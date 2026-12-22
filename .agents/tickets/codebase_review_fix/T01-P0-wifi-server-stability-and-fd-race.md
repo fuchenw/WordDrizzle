@@ -1,7 +1,7 @@
 # T01 [P0]：修复 Wi-Fi 传书 Socket fd 复用竞态与大文件上传稳定性
 
 - **优先级**：P0（并发安全与核心传书可靠性）
-- **状态**：OPEN
+- **状态**：DONE
 - **目标文件**：`ios9-native/Sources/WDWiFiTransferServer.m`
 
 ## 1. 问题描述与源码依据

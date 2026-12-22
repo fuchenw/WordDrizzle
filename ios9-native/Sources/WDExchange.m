@@ -620,7 +620,7 @@ static NSURL *WDWriteJSON(NSString *folder, NSDictionary *document, BOOL backup,
 // Protect the spreadsheet copy only; JSON and the learning DB stay exact.
 static NSString *WDCSVText(id value)
 {
-    if (value == [NSNull null]) return @"\"\"";
+    if (!value || value == [NSNull null] || ![value isKindOfClass:[NSString class]]) return @"\"\"";
     NSString *text = value;
     NSCharacterSet *trim = [NSCharacterSet whitespaceAndNewlineCharacterSet];
     NSCharacterSet *operators = [NSCharacterSet characterSetWithCharactersInString:@"=+-@＝＋－＠"];
@@ -658,7 +658,25 @@ static NSString *WDCSVText(id value)
     return [files copy];
 }
 
+static NSString *const WDLastCSVExportKey = @"wd.export.lastCsvAt";
+
+static BOOL WDIsLearningRating(id rating)
+{
+    return [rating isKindOfClass:[NSString class]] &&
+        ([rating isEqualToString:@"1"] || [rating isEqualToString:@"2"] ||
+         [rating isEqualToString:@"3"] || [rating isEqualToString:@"4"]);
+}
+
 + (NSURL *)exportCSVForBookID:(NSString *)bookID error:(NSError **)error
+{
+    return [self exportCSVForBookID:bookID learningOnly:NO stubbornOnly:NO incremental:NO error:error];
+}
+
++ (NSURL *)exportCSVForBookID:(NSString *)bookID
+                 learningOnly:(BOOL)learningOnly
+                 stubbornOnly:(BOOL)stubbornOnly
+                  incremental:(BOOL)incremental
+                        error:(NSError **)error
 {
     if (error) *error = nil;
     if (bookID && !WDSHA256(bookID)) return WDFail(error, @"无效的书籍标识。");
@@ -668,15 +686,81 @@ static NSString *WDCSVText(id value)
     if (!raw) return nil;
     NSDictionary *local = WDDocument(raw);
     if (!local) return WDFail(error, @"学习记录格式异常，未导出。");
-    NSString *header = @"\ufeffword_key,rating,context_sentence,book_id,updated_at\r\n";
-    NSMutableData *csv = [[header dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
-    BOOL complete = YES;
+
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    long long lastCsvAt = 0;
+    if (incremental) {
+        id stored = [defaults objectForKey:WDLastCSVExportKey];
+        if ([stored isKindOfClass:[NSNumber class]]) {
+            long long value = [stored longLongValue];
+            if (value > 0) lastCsvAt = value;
+        }
+    }
+
+    NSMutableArray<NSDictionary *> *selectedRows = [NSMutableArray array];
+    NSMutableArray<NSString *> *wordKeys = [NSMutableArray array];
+    BOOL needsBookTitles = NO;
+    long long maxUpdatedAt = 0;
     for (NSDictionary *row in local[@"vocab"]) {
         if (bookID && ![row[@"book_id"] isEqual:bookID]) continue;
+        if (learningOnly && !WDIsLearningRating(row[@"rating"])) continue;
+        long long lookupCount = [row[@"lookup_count"] longLongValue];
+        if (stubbornOnly && lookupCount < 2) continue;
+        long long updatedAt = [row[@"updated_at"] longLongValue];
+        if (incremental && lastCsvAt > 0 && updatedAt <= lastCsvAt) continue;
+        [selectedRows addObject:row];
+        NSString *key = row[@"word_key"];
+        if ([key isKindOfClass:[NSString class]] && key.length) [wordKeys addObject:key];
+        if ([row[@"book_id"] isKindOfClass:[NSString class]]) needsBookTitles = YES;
+        if (updatedAt > maxUpdatedAt) maxUpdatedAt = updatedAt;
+    }
+
+    if (!selectedRows.count) {
+        return WDFail(error, incremental ? @"上次导出后没有符合条件的新增或变动词条。" :
+                                           @"当前筛选条件下没有可导出的词条。");
+    }
+
+    NSMutableDictionary<NSString *, NSString *> *bookTitles = [NSMutableDictionary dictionary];
+    if (needsBookTitles) {
+        for (NSDictionary *book in [WDStorage bookCatalogWithError:NULL]) {
+            NSString *bid = book[@"bookID"];
+            NSString *title = book[@"title"];
+            if ([bid isKindOfClass:[NSString class]] && bid.length &&
+                [title isKindOfClass:[NSString class]] && title.length) {
+                bookTitles[bid] = title;
+            }
+        }
+    }
+    NSDictionary<NSString *, NSString *> *briefs = [WDStorage briefDefinitionsForWords:wordKeys];
+    NSDateFormatter *formatter = WDUTCFormatter();
+
+    NSString *header = @"\ufeffWord,Rating,LookupCount,Brief,ContextSentence,BookTitle,UpdatedAt\r\n";
+    NSMutableData *csv = [[header dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
+    BOOL complete = YES;
+    for (NSDictionary *row in selectedRows) {
         @autoreleasepool {
-            NSString *record = [NSString stringWithFormat:@"%@,%@,%@,%@,%@\r\n",
-                WDCSVText(row[@"word_key"]), row[@"rating"], WDCSVText(row[@"context_sentence"]),
-                WDCSVText(row[@"book_id"]), row[@"updated_at"]];
+            NSString *wordKey = row[@"word_key"];
+            long long lookupCount = [row[@"lookup_count"] longLongValue];
+            NSString *brief = [wordKey isKindOfClass:[NSString class]] ? briefs[wordKey] : nil;
+            id bid = row[@"book_id"];
+            NSString *bookTitle = @"";
+            if ([bid isKindOfClass:[NSString class]]) {
+                NSString *bookKey = (NSString *)bid;
+                if (bookKey.length) {
+                    bookTitle = bookTitles[bookKey] ?: (bookKey.length >= 8 ? [bookKey substringToIndex:8] : bookKey);
+                }
+            }
+            long long updatedAtMs = [row[@"updated_at"] longLongValue];
+            NSString *updatedText = updatedAtMs > 0 ?
+                [formatter stringFromDate:[NSDate dateWithTimeIntervalSince1970:updatedAtMs / 1000.0]] : @"";
+            NSString *record = [NSString stringWithFormat:@"%@,%@,%lld,%@,%@,%@,%@\r\n",
+                WDCSVText(wordKey),
+                row[@"rating"],
+                lookupCount,
+                WDCSVText(brief ?: @""),
+                WDCSVText(row[@"context_sentence"]),
+                WDCSVText(bookTitle),
+                WDCSVText(updatedText)];
             NSData *line = [record dataUsingEncoding:NSUTF8StringEncoding];
             if (!line.length || line.length > WDExchangeLimit - csv.length) {
                 complete = NO;
@@ -686,7 +770,13 @@ static NSString *WDCSVText(id value)
         }
     }
     if (!complete) return WDFail(error, @"无法生成完整 CSV，单份文件上限为 32 MiB。");
-    return WDWriteExchange(folder, csv, NO, YES, error);
+    NSURL *exported = WDWriteExchange(folder, csv, NO, YES, error);
+    if (exported) {
+        long long nowMs = (long long)([[NSDate date] timeIntervalSince1970] * 1000.0);
+        long long stamp = MAX(nowMs, maxUpdatedAt);
+        if (stamp > 0) [defaults setObject:@(stamp) forKey:WDLastCSVExportKey];
+    }
+    return exported;
 }
 
 + (NSDictionary *)importWordbook:(BOOL)wordbook error:(NSError **)error

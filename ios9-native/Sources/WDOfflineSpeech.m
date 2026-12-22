@@ -1,6 +1,20 @@
 #import "WDOfflineSpeech.h"
 #import <AVFoundation/AVSpeechSynthesis.h>
 
+NSString * const WDSpeechRateDefaultsKey = @"wd.speech.rate";
+NSString * const WDSpeechAccentDefaultsKey = @"wd.speech.accent";
+
+static const float WDDefaultSpeechRate = 0.48f;
+
+static float WDClampSpeechRate(float rate) {
+    float minRate = AVSpeechUtteranceMinimumSpeechRate;
+    float maxRate = AVSpeechUtteranceMaximumSpeechRate;
+    if (!(rate > 0)) rate = WDDefaultSpeechRate;
+    if (rate < minRate) return minRate;
+    if (rate > maxRate) return maxRate;
+    return rate;
+}
+
 // Only the selected English text goes to the system voice. Strip other
 // scripts and controls without joining the words on opposite sides of them.
 // Work on a bounded copy, never mutate a stored sentence or UTF-16 anchor.
@@ -35,16 +49,24 @@ static NSString *WDSpeechText(NSString *source, NSUInteger limit) {
     return [NSString stringWithCharacters:text length:WDSpeechFilter(text, count, source.length > count)];
 }
 
-static AVSpeechSynthesisVoice *WDInstalledVoice(void) {
-    AVSpeechSynthesisVoice *fallback = nil;
+static AVSpeechSynthesisVoice *WDInstalledVoice(NSString *preferredAccent) {
+    NSString *wanted = [preferredAccent isKindOfClass:[NSString class]] ? preferredAccent : @"en-US";
+    NSString *alternate = [wanted caseInsensitiveCompare:@"en-GB"] == NSOrderedSame ? @"en-US" : @"en-GB";
+    AVSpeechSynthesisVoice *alternateMatch = nil;
+    AVSpeechSynthesisVoice *anyEnglish = nil;
     for (AVSpeechSynthesisVoice *candidate in [AVSpeechSynthesisVoice speechVoices]) {
-        if (![candidate.language hasPrefix:@"en-"] || !candidate.identifier.length) continue;
+        NSString *lang = [candidate.language stringByReplacingOccurrencesOfString:@"_" withString:@"-"];
+        if (!lang.length || !candidate.identifier.length) continue;
+        NSString *lower = lang.lowercaseString;
+        if (![lower isEqualToString:@"en"] && ![lower hasPrefix:@"en-"]) continue;
         // iOS 9 returns nil for a known but not installed voice identifier.
         AVSpeechSynthesisVoice *voice = [AVSpeechSynthesisVoice voiceWithIdentifier:candidate.identifier];
-        if ([voice.language isEqualToString:@"en-US"]) return voice;
-        if (!fallback) fallback = voice;
+        if (!voice) continue;
+        if ([lang caseInsensitiveCompare:wanted] == NSOrderedSame) return voice;
+        if (!alternateMatch && [lang caseInsensitiveCompare:alternate] == NSOrderedSame) alternateMatch = voice;
+        if (!anyEnglish) anyEnglish = voice;
     }
-    return fallback;
+    return alternateMatch ?: anyEnglish;
 }
 
 @interface WDOfflineSpeech ()
@@ -60,6 +82,31 @@ static AVSpeechSynthesisVoice *WDInstalledVoice(void) {
 
 static AVSpeechSynthesizer *player;
 static __weak WDOfflineSpeech *speaker;
+
++ (void)initialize {
+    if (self == [WDOfflineSpeech class]) {
+        [[NSUserDefaults standardUserDefaults] registerDefaults:@{
+            WDSpeechRateDefaultsKey: @(WDDefaultSpeechRate),
+            WDSpeechAccentDefaultsKey: @"en-US"
+        }];
+    }
+}
+
++ (float)preferredRate {
+    id stored = [[NSUserDefaults standardUserDefaults] objectForKey:WDSpeechRateDefaultsKey];
+    float raw = [stored isKindOfClass:[NSNumber class]] ? [stored floatValue] : WDDefaultSpeechRate;
+    return WDClampSpeechRate(raw);
+}
+
++ (NSString *)preferredAccent {
+    id stored = [[NSUserDefaults standardUserDefaults] objectForKey:WDSpeechAccentDefaultsKey];
+    if ([stored isKindOfClass:[NSString class]]) {
+        NSString *trimmed = [(NSString *)stored stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if ([trimmed caseInsensitiveCompare:@"en-GB"] == NSOrderedSame) return @"en-GB";
+        if ([trimmed caseInsensitiveCompare:@"en-US"] == NSOrderedSame) return @"en-US";
+    }
+    return @"en-US";
+}
 
 + (instancetype)controlsForWord:(NSString *)word sentence:(NSString *)sentence {
     WDOfflineSpeech *row = [[self alloc] initWithFrame:CGRectZero];
@@ -116,7 +163,7 @@ static __weak WDOfflineSpeech *speaker;
     NSString *text = button == self.wordButton ? self.wordText : self.sentenceText;
     if (!text.length) return;
     [WDOfflineSpeech stop];
-    AVSpeechSynthesisVoice *voice = WDInstalledVoice();
+    AVSpeechSynthesisVoice *voice = WDInstalledVoice([WDOfflineSpeech preferredAccent]);
     if (voice && !player) player = [[AVSpeechSynthesizer alloc] init];
     if (!voice || !player) {
         button.accessibilityLabel = button == self.wordButton ? @"单词朗读不可用" : @"原句朗读不可用";
@@ -127,6 +174,7 @@ static __weak WDOfflineSpeech *speaker;
     [self resetTitles];
     AVSpeechUtterance *utterance = [AVSpeechUtterance speechUtteranceWithString:text];
     utterance.voice = voice;
+    utterance.rate = [WDOfflineSpeech preferredRate];
     speaker = self;
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(resignActive:)
         name:UIApplicationWillResignActiveNotification object:nil];
@@ -139,6 +187,10 @@ static __weak WDOfflineSpeech *speaker;
 - (void)didMoveToWindow {
     [super didMoveToWindow];
     if (!self.window && self == speaker) [WDOfflineSpeech stop];
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
 + (void)stop {

@@ -1429,6 +1429,76 @@ static BOOL WDShelfWrite(sqlite3 *db, const char *sql, NSArray *parameters, BOOL
     return ok;
 }
 
+static const NSUInteger WDMaxContextSentenceCount = 3;
+static const NSUInteger WDMaxContextSentenceLength = 1000;
+
+static NSString *WDTruncateSentenceSafe(NSString *text, NSUInteger maxLength)
+{
+    if (text.length <= maxLength) return text;
+    NSRange end = [text rangeOfComposedCharacterSequenceAtIndex:maxLength];
+    return [[text substringToIndex:end.location]
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+}
+
+// Preserve up to 3 distinct context sentences joined by " | " within the safe
+// length limit while keeping the single TEXT column and JSON v2 format unchanged.
+static NSString *WDMergeContextSentences(NSString *existing, NSString *incoming)
+{
+    NSCharacterSet *trim = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSString *cleanNew = [incoming isKindOfClass:[NSString class]] ?
+        [incoming stringByTrimmingCharactersInSet:trim] : @"";
+    NSString *cleanOld = [existing isKindOfClass:[NSString class]] ?
+        [existing stringByTrimmingCharactersInSet:trim] : @"";
+    if (!cleanNew.length) {
+        return cleanOld.length ? WDTruncateSentenceSafe(cleanOld, WDMaxContextSentenceLength) : nil;
+    }
+    if (!cleanOld.length) {
+        return WDTruncateSentenceSafe(cleanNew, WDMaxContextSentenceLength);
+    }
+
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (NSString *raw in [cleanOld componentsSeparatedByString:@" | "]) {
+        NSString *piece = [raw stringByTrimmingCharactersInSet:trim];
+        if (!piece.length || [parts containsObject:piece]) continue;
+        [parts addObject:piece];
+    }
+    if (!parts.count) {
+        return WDTruncateSentenceSafe(cleanNew, WDMaxContextSentenceLength);
+    }
+
+    // Check if incoming is already present or is a substring of any existing sentence.
+    BOOL duplicateOrSub = ([cleanOld rangeOfString:cleanNew options:NSLiteralSearch].location != NSNotFound);
+    NSUInteger upgradeIndex = NSNotFound;
+    for (NSUInteger i = 0; i < parts.count; ++i) {
+        NSString *piece = parts[i];
+        if ([piece isEqualToString:cleanNew] || [piece rangeOfString:cleanNew options:NSLiteralSearch].location != NSNotFound) {
+            duplicateOrSub = YES;
+            break;
+        }
+        if (upgradeIndex == NSNotFound &&
+            [cleanNew rangeOfString:piece options:NSLiteralSearch].location != NSNotFound) {
+            upgradeIndex = i;
+        }
+    }
+    if (!duplicateOrSub) {
+        if (upgradeIndex != NSNotFound) {
+            parts[upgradeIndex] = cleanNew;
+        } else {
+            [parts addObject:cleanNew];
+        }
+    }
+
+    while (parts.count > WDMaxContextSentenceCount) {
+        [parts removeObjectAtIndex:0];
+    }
+    NSString *joined = [parts componentsJoinedByString:@" | "];
+    while (joined.length > WDMaxContextSentenceLength && parts.count > 1) {
+        [parts removeObjectAtIndex:0];
+        joined = [parts componentsJoinedByString:@" | "];
+    }
+    return WDTruncateSentenceSafe(joined, WDMaxContextSentenceLength);
+}
+
 // Both local edit paths share one transaction. Read the old rating under the
 // same write lock; sync/import and lookup-only changes never enter this path.
 // A review has no new anchor, so retain its sentence even for an offline book.
@@ -1438,16 +1508,17 @@ static BOOL WDEditRating(sqlite3 *db, NSString *key, NSString *rating, NSString 
     if (!db || !key.length || !WDRating(rating) || ![WDWordKey(key) isEqual:key] ||
         sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) return NO;
     sqlite3_stmt *stmt = NULL;
-    int status = sqlite3_prepare_v2(db, "SELECT rating,book_id,updated_at FROM vocab WHERE word_key=?1",
+    int status = sqlite3_prepare_v2(db, "SELECT rating,book_id,updated_at,context_sentence FROM vocab WHERE word_key=?1",
                                     -1, &stmt, NULL);
     if (status == SQLITE_OK && WDBindText(stmt, 1, key)) status = sqlite3_step(stmt);
-    NSString *old = nil, *source = book;
+    NSString *old = nil, *source = book, *oldSentence = nil;
     sqlite3_int64 stamp = WDNowMilliseconds();
     BOOL ok = status == SQLITE_DONE && book;
     if (status == SQLITE_ROW) {
         old = WDText(stmt, 0);
         if (!book && sqlite3_column_type(stmt, 1) != SQLITE_NULL) source = WDText(stmt, 1);
         NSNumber *updated = WDInteger(stmt, 2);
+        if (sqlite3_column_type(stmt, 3) != SQLITE_NULL) oldSentence = WDText(stmt, 3);
         ok = WDRating(old) && updated && updated.longLongValue <= WDMaxEpoch &&
              (book || sqlite3_column_type(stmt, 1) == SQLITE_NULL || WDBookID(source));
         if (ok) stamp = MAX(stamp, updated.longLongValue + 1);
@@ -1457,11 +1528,12 @@ static BOOL WDEditRating(sqlite3 *db, NSString *key, NSString *rating, NSString 
     if (ok && (book || change)) {
         ok = stamp <= WDMaxEpoch;
         if (ok && book) {
+            NSString *mergedSentence = WDMergeContextSentences(oldSentence, sentence);
             ok = WDShelfWrite(db,
                 "INSERT OR REPLACE INTO vocab (word_key,rating,context_sentence,book_id,chapter_index,char_offset,updated_at,lookup_count)"
                 "VALUES (?1,?2,?3,?4,?5,?6,?7,MAX(COALESCE((SELECT lookup_count FROM vocab WHERE word_key=?1),0),"
                 "COALESCE((SELECT lookup_count FROM pending_lookups WHERE word_key=?1),0)))",
-                @[key, rating, sentence ?: NSNull.null, book, @(chapter), @(offset), @(stamp)], YES) &&
+                @[key, rating, mergedSentence ?: NSNull.null, book, @(chapter), @(offset), @(stamp)], YES) &&
                 WDShelfWrite(db, "DELETE FROM pending_lookups WHERE word_key=?1", @[key], NO);
         } else if (ok) {
             ok = WDShelfWrite(db, "UPDATE vocab SET rating=?1,updated_at=?2 WHERE word_key=?3",
@@ -2436,6 +2508,38 @@ static NSString *WDLookupFrequencyDefinitionInTable(NSDictionary<NSString *, NSS
     sqlite3_close(db);
     if (!ok) WDStateError(error, 6, @"未能更新评级，请刷新生词本后重试。");
     return ok;
+}
+
++ (NSTimeInterval)srsIntervalSecondsForRating:(NSString *)rating lookupCount:(NSUInteger)lookupCount
+{
+    if (![rating isKindOfClass:[NSString class]]) return 0;
+    NSTimeInterval base = 0;
+    if ([rating isEqualToString:@"1"]) base = 43200.0;        // 12 hours
+    else if ([rating isEqualToString:@"2"]) base = 172800.0;  // 2 days
+    else if ([rating isEqualToString:@"3"]) base = 518400.0;  // 6 days
+    else if ([rating isEqualToString:@"4"]) base = 1296000.0; // 15 days
+    else return 0;
+    if (lookupCount >= 3) base *= 0.5;
+    return base;
+}
+
++ (NSTimeInterval)srsOverdueSecondsForVocabRow:(NSDictionary *)row now:(NSTimeInterval)now
+{
+    if (![row isKindOfClass:[NSDictionary class]]) return -1.0;
+    NSString *rating = [row[@"rating"] isKindOfClass:[NSString class]] ? row[@"rating"] : nil;
+    NSNumber *lookupNum = [row[@"lookup_count"] isKindOfClass:[NSNumber class]] ? row[@"lookup_count"] : nil;
+    NSUInteger lookupCount = (lookupNum && lookupNum.longLongValue > 0) ? (NSUInteger)lookupNum.longLongValue : 0;
+    NSTimeInterval interval = [self srsIntervalSecondsForRating:rating lookupCount:lookupCount];
+    if (interval <= 0) return -1.0;
+    NSNumber *updatedNum = [row[@"updated_at"] isKindOfClass:[NSNumber class]] ? row[@"updated_at"] : nil;
+    NSTimeInterval updatedSec = (updatedNum && updatedNum.doubleValue > 0) ? (updatedNum.doubleValue / 1000.0) : 0.0;
+    if (!(now > 0)) now = [[NSDate date] timeIntervalSince1970];
+    return now - (updatedSec + interval);
+}
+
++ (BOOL)isVocabRowDueForReview:(NSDictionary *)row now:(NSTimeInterval)now
+{
+    return [self srsOverdueSecondsForVocabRow:row now:now] >= 0.0;
 }
 
 + (nullable NSArray<NSDictionary<NSString *, id> *> *)shelfFoldersWithError:(NSError **)error
@@ -3793,6 +3897,38 @@ static void WDSyncDiskFoldersAndBooks(NSURL *library,
 + (void)reloadFrequencyTable
 {
     WDRefreshFrequencyTable(YES, YES);
+}
+
++ (NSDictionary<NSString *, NSString *> *)briefDefinitionsForWords:(NSArray<NSString *> *)words
+{
+    if (!words.count) return @{};
+    NSArray *files = WDDictionaryFiles();
+    NSString *selected = [WDStorage briefDictionaryIDForCatalog:files];
+    sqlite3 *briefDB = selected ? WDOpenDictionary(WDDictionaryForID(files, selected)[@"url"]) : NULL;
+    sqlite3_stmt *briefStmt = NULL;
+    NSDictionary<NSString *, NSString *> *freqDefs = nil;
+    WDCopyFrequencySnapshot(NULL, &freqDefs);
+    NSMutableDictionary<NSString *, NSString *> *results = [NSMutableDictionary dictionary];
+    for (NSString *raw in words) {
+        if (![raw isKindOfClass:[NSString class]]) continue;
+        @autoreleasepool {
+            NSString *key = WDWordKey(raw);
+            if (!key.length || results[key]) continue;
+            NSString *brief = nil;
+            if (briefDB) {
+                NSDictionary *entry = WDLookup(briefDB, YES, &briefStmt, WDHeadwords(key));
+                NSString *value = entry[@"brief_zh"];
+                if ([value isKindOfClass:[NSString class]] && value.length) brief = value;
+            }
+            if (!brief.length && freqDefs.count) {
+                brief = WDLookupFrequencyDefinitionInTable(freqDefs, key);
+            }
+            if (brief.length) results[key] = brief;
+        }
+    }
+    if (briefStmt) sqlite3_finalize(briefStmt);
+    if (briefDB) sqlite3_close(briefDB);
+    return [results copy];
 }
 
 - (nullable NSDictionary<NSString *, id> *)summaryForWord:(NSString *)word

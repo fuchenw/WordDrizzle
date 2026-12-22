@@ -1,7 +1,7 @@
 # N07 [P1]：极简语言学习闭环补齐（按评级自动撤译文、多例句保留与增量导出）
 
 - **优先级**：P1（低改动成本、高语言习得回报的核心机制补齐）
-- **状态**：OPEN
+- **状态**：DONE
 - **目标文件**：`ios9-native/Sources/WDReaderViewController.m`、`ios9-native/Sources/WDSettingsViewController.m`、`ios9-native/Sources/WDStorage.h/.m`、`ios9-native/Sources/WDExchange.h/.m`、`ios9-native/Sources/WDSettingsExchange.m`
 
 ## 1. 设计动机（从二语习得角度做最克制的 3 项补强）

@@ -28,6 +28,14 @@ extern NSString * const WDDictionaryCatalogChangedNotification;
 + (BOOL)updateRating:(NSString *)rating
              forWord:(NSString *)key
                error:(NSError * _Nullable * _Nullable)error;
+// Lightweight in-memory SRS helpers based on existing v2 vocab fields
+// (rating, lookup_count, updated_at in Unix milliseconds). No schema changes.
+// Returns 0 for ratings outside 1–4 (e.g. 5/w/i).
++ (NSTimeInterval)srsIntervalSecondsForRating:(NSString *)rating lookupCount:(NSUInteger)lookupCount;
+// now is Unix seconds. Returns negative value if excluded (5/w/i) or not yet due;
+// returns >= 0 (seconds overdue) when due for review.
++ (NSTimeInterval)srsOverdueSecondsForVocabRow:(NSDictionary *)row now:(NSTimeInterval)now;
++ (BOOL)isVocabRowDueForReview:(NSDictionary *)row now:(NSTimeInterval)now;
 
 // Independent immutable snapshot for a worker. Counts are in 1–5/w/i order.
 // seconds, total, mastered (5), streak, distribution and 90 local days ending
@@ -105,6 +113,8 @@ extern NSString * const WDDictionaryCatalogChangedNotification;
 - (NSArray<NSDictionary<NSString *, id> *> *)definitionsForWord:(NSString *)word;
 // For visible-word decoration only; does not read the detailed definition column.
 - (nullable NSDictionary<NSString *, id> *)summaryForWord:(NSString *)word;
+// Read-only brief definitions for CSV export (active brief dictionary with frequency.json fallback).
++ (NSDictionary<NSString *, NSString *> *)briefDefinitionsForWords:(NSArray<NSString *> *)words;
 // Normalized exact key followed by offline English base-form candidates.
 // Phrases containing spaces are never stripped or lemmatized.
 + (NSArray<NSString *> *)headwordCandidatesForWord:(NSString *)word;

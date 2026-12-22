@@ -14,7 +14,7 @@
 | [N04](./N04-P0-real-folder-sync.md) | **P0** | 明确需求 | 书架文件夹与实机 `books/` 子目录双向同步 | `WDStorage.h/.m`, `WDBookshelfViewController.m`, `WDBookImporter.m` | `DONE` |
 | [N05](./N05-P1-json-v2-only-cleanup.md) | **P1** | 明确需求 | 废弃跨端 JSON v1 兼容，全仓仅保留 JSON v2 | `WDExchange.h/.m`, `WDSettingsExchange.m`, `WDStorage.h/.m`, `services/nativeSync.ts`, `services/__tests__/nativeSync.test.ts` | `DONE` |
 | [N06](./N06-P1-wifi-transfer-simple-auth.md) | **P1** | 明确需求 | Wi-Fi 传书口令极简化（4 位数字 PIN 或可选局域网免口令） | `WDWiFiTransferServer.h/.m`, `WDSettingsViewController.m` | `DONE` |
-| [N07](./N07-P1-learning-loop-essentials.md) | **P1** | 学习补齐 | 极简语言学习补齐：按评级撤译文、多例句保留与增量导出（对接 Anki） | `WDReaderViewController.m`, `WDStorage.h/.m`, `WDExchange.h/.m`, `WDSettingsViewController.m` | `OPEN` |
+| [N07](./N07-P1-learning-loop-essentials.md) | **P1** | 学习补齐 | 极简语言学习补齐：按评级撤译文、多例句保留与增量导出（对接 Anki） | `WDReaderViewController.m`, `WDStorage.h/.m`, `WDExchange.h/.m`, `WDSettingsViewController.m` | `DONE` |
 
 ## 全局开发约束
 

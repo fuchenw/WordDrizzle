@@ -984,6 +984,9 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
             <div className="flex justify-between items-start mb-4">
               <div>
                 <h3 className="text-2xl font-serif font-bold text-gray-900 capitalize">{popupWord}</h3>
+                {dictionary?.[popupWord]?.rank && (
+                  <p className="text-sm font-medium text-blue-800">COCA 词频 #{dictionary[popupWord].rank}</p>
+                )}
                 <button onClick={()=>updateUserSettings({lookupFontSize:settings.lookupFontSize-1})}>A−</button> · <button onClick={()=>updateUserSettings({lookupFontSize:settings.lookupFontSize+1})}>A+</button>
                 <Speak settings={settings} word={popupWord} context={popupContext}/>
                 {popupContext && (

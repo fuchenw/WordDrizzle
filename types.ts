@@ -102,6 +102,7 @@ export interface Annotation {
 
 // Mock Dictionary Entry
 export interface DictEntry {
+  rank?: number;
   lemma: string;
   level: WordLevel;
   definition: string;

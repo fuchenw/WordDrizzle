@@ -31,12 +31,12 @@ npm run dev
 
 | 文件 | 用途 |
 | --- | --- |
-| `public/data/coca20000.json` | 以小写原形为键的 JSON 对象。每个值包含 `lemma`、从 0 到 4 的 `level` 和字符串 `definition` |
+| `public/data/coca20000.json` | 以小写原形为键的 JSON 对象。每个值包含 `lemma`、从 0 到 4 的 `level`、字符串 `definition` 和可选的正整数排名 `rank` |
 | `public/<folder>/<baseName>.idx` 和同名 `.dict` | 可选 StarDict 词典。目录与文件名在 `constants.ts` 的 `AVAILABLE_STARDICTS` 中配置 |
 
 StarDict 需要按小写词头排序的 32 位索引和 UTF-8 纯文本释义。首次查询加载索引。支持 HTTP Range 的服务器只传输命中词条的释义，否则可能下载完整词典。添加文件后刷新页面。
 
-`npm run build` 先检查 TypeScript，再把应用编译到 `dist/`。构建不会复制 `public/`。若在自己的服务器上使用词典，请在构建后单独放入 `dist/public/` 下的对应目录。请勿公开提供无权分发的数据。
+`npm run build` 先检查 TypeScript，再把应用编译到 `dist/`。构建不会复制 `public/`。本机 `npm run preview` 会从当前工作树的 `public/` 读取上表文件。将 COCA 原始表格放在 `data/coca20000/part*.xlsx` 后运行 `python scripts/build_coca_dictionary.py`（需要 pandas 和 openpyxl），按原表行号取首次出现的排名。启动预览后用 `npm run test:dictionary` 验证真实本地词典与词频。若在自己的服务器上使用词典，请在构建后单独放入 `dist/public/` 下的对应目录。请勿公开提供无权分发的数据。
 
 ## 数据与隐私
 

@@ -9,6 +9,7 @@
     "typecheck": "tsc --noEmit",
     "test": "tsx --test services/__tests__/*.test.ts",
     "test:browser": "node scripts/test-browser.mjs",
+    "test:dictionary": "node scripts/test-local-dictionary.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

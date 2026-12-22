@@ -45,18 +45,21 @@ def main() -> None:
         SOURCE_DIR.glob("part*.xlsx"),
         key=lambda p: int(re.search(r"part(\d+)_", p.name).group(1)),
     )
+    if not files:
+        raise FileNotFoundError(f"No COCA spreadsheets in {SOURCE_DIR}")
     dictionary: dict[str, dict] = {}
     rank = 0
     for file_path in files:
         df = pd.read_excel(file_path, header=None)
         for word, _pron, definition in df.itertuples(index=False, name=None):
+            rank += 1
             if not isinstance(word, str):
                 continue
             lemma = get_lemma(word)
             if not lemma or lemma in dictionary:
                 continue
-            rank += 1
             dictionary[lemma] = {
+                "rank": rank,
                 "lemma": lemma,
                 "level": word_level(rank),
                 "definition": extract_definition(definition),

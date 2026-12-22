@@ -38,6 +38,8 @@
         tab.tag = _row.arrangedSubviews.count;
         tab.titleLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
         tab.contentEdgeInsets = UIEdgeInsetsMake(0, 10, 0, 10);
+        tab.layer.cornerRadius = 6;
+        tab.clipsToBounds = YES;
         [tab setTitle:name forState:UIControlStateNormal];
         tab.accessibilityLabel = [@"查词来源，" stringByAppendingString:name];
         tab.accessibilityIdentifier = [NSString stringWithFormat:@"wd.lookup.dictionary.%ld", (long)tab.tag];
@@ -52,8 +54,10 @@
     for (UIButton *tab in _row.arrangedSubviews) {
         BOOL active = tab.tag == (NSInteger)index;
         tab.accessibilityTraits = UIAccessibilityTraitButton | (active ? UIAccessibilityTraitSelected : 0);
-        tab.titleLabel.font = active ? [UIFont boldSystemFontOfSize:16] : [UIFont systemFontOfSize:16];
-        tab.backgroundColor = active ? [self.tintColor colorWithAlphaComponent:0.14] : [UIColor clearColor];
+        tab.titleLabel.font = active ? [UIFont boldSystemFontOfSize:14] : [UIFont systemFontOfSize:14];
+        tab.backgroundColor = active ? [self.tintColor colorWithAlphaComponent:0.18] : [self.tintColor colorWithAlphaComponent:0.04];
+        tab.layer.borderWidth = active ? 1.0 : 0.5;
+        tab.layer.borderColor = [self.tintColor colorWithAlphaComponent:active ? 0.50 : 0.18].CGColor;
         if (active && self.window && !CGRectIsEmpty(tab.frame))
             [self scrollRectToVisible:tab.frame animated:NO];
     }
@@ -74,11 +78,16 @@ static NSUInteger WDTagEnd(NSString *text, NSUInteger at) {
 }
 
 NSAttributedString *WDStyledDefinition(NSString *text, BOOL markup, UIColor *ink, UIColor *accent) {
+    return WDStyledDefinitionWithFontSize(text, markup, 17.0, ink, accent);
+}
+
+NSAttributedString *WDStyledDefinitionWithFontSize(NSString *text, BOOL markup, CGFloat fontSize, UIColor *ink, UIColor *accent) {
     // Bound work per selected tab on older devices, independently of DB size.
     BOOL clipped = text.length > 32768;
     if (clipped) text = [text substringToIndex:[text rangeOfComposedCharacterSequenceAtIndex:32768].location];
     if (!text.length) return nil;
-    NSDictionary *normal = @{NSFontAttributeName:[UIFont systemFontOfSize:17], NSForegroundColorAttributeName:ink};
+    CGFloat size = (fontSize > 0.0) ? MIN(26.0, MAX(14.0, fontSize)) : 17.0;
+    NSDictionary *normal = @{NSFontAttributeName:[UIFont systemFontOfSize:size], NSForegroundColorAttributeName:ink};
     if (!markup || ![text containsString:@"<"]) {
         if (markup) text = WDDecodeHTMLEntities(text);
         if (![text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length) return nil;
@@ -86,12 +95,12 @@ NSAttributedString *WDStyledDefinition(NSString *text, BOOL markup, UIColor *ink
                                               attributes:normal];
     }
 
-    UIFont *baseFont = [UIFont systemFontOfSize:17];
-    UIFont *boldFont = [UIFont boldSystemFontOfSize:17];
-    UIFont *italicFont = [UIFont italicSystemFontOfSize:17];
+    UIFont *baseFont = [UIFont systemFontOfSize:size];
+    UIFont *boldFont = [UIFont boldSystemFontOfSize:size];
+    UIFont *italicFont = [UIFont italicSystemFontOfSize:size];
     UIFontDescriptor *boldItalicDesc = [baseFont.fontDescriptor
         fontDescriptorWithSymbolicTraits:(UIFontDescriptorTraitBold | UIFontDescriptorTraitItalic)];
-    UIFont *boldItalicFont = boldItalicDesc ? [UIFont fontWithDescriptor:boldItalicDesc size:17] : boldFont;
+    UIFont *boldItalicFont = boldItalicDesc ? [UIFont fontWithDescriptor:boldItalicDesc size:size] : boldFont;
     if (!boldItalicFont) boldItalicFont = boldFont;
     NSDictionary *bold = @{NSFontAttributeName:boldFont, NSForegroundColorAttributeName:accent};
     NSDictionary *italic = @{NSFontAttributeName:italicFont, NSForegroundColorAttributeName:ink};

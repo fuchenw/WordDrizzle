@@ -1,8 +1,16 @@
+#import "AppDelegate.h"
 #import "WDVocabViewController.h"
 #import "WDReaderViewController.h"
 #import "WDDictionaryUI.h"
 #import "WDStorage.h"
 #import "WDOfflineSpeech.h"
+
+static UIColor *WDVocabColor(unsigned rgb) {
+    return [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
+                           green:((rgb >> 8) & 0xFF) / 255.0
+                            blue:(rgb & 0xFF) / 255.0
+                           alpha:1.0];
+}
 
 static NSArray<NSString *> *WDReviewFilters(void) {
     return @[@"全部", @"1", @"2", @"3", @"4", @"5", @"w", @"i"];
@@ -113,6 +121,36 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     ]];
     return self;
 }
+
+- (void)applyTheme:(NSInteger)theme {
+    BOOL night = (theme == 2);
+    UIColor *bg = night ? WDVocabColor(0x1F2937) : [UIColor whiteColor];
+    UIColor *accent = night ? WDVocabColor(0x93C5FD) : [UIColor colorWithRed:0.09 green:0.27 blue:0.23 alpha:1];
+    self.backgroundColor = bg;
+    self.contentView.backgroundColor = bg;
+    self.word.textColor = accent;
+    self.book.textColor = night ? WDVocabColor(0x94A3B8) : [UIColor darkGrayColor];
+    self.meaning.textColor = night ? WDVocabColor(0xCBD5E1) : [UIColor darkGrayColor];
+    self.sentence.textColor = night ? WDVocabColor(0xF1F5F9) : [UIColor blackColor];
+    self.speech.tintColor = accent;
+    self.grade.tintColor = night ? WDVocabColor(0x99F6E4) : accent;
+    self.grade.backgroundColor = night ? WDVocabColor(0x134E4A) : [UIColor colorWithRed:0.88 green:0.95 blue:0.92 alpha:1];
+    self.definition.backgroundColor = night ? WDVocabColor(0x0F172A) : [UIColor colorWithWhite:0.96 alpha:1];
+    self.definition.textColor = night ? WDVocabColor(0xE5E7EB) : [UIColor blackColor];
+    self.definition.tintColor = night ? accent : nil;
+    self.ratings.tintColor = accent;
+    self.jump.tintColor = night ? accent : nil;
+    if (night) {
+        if (!self.selectedBackgroundView || self.selectedBackgroundView.tag != 2002) {
+            UIView *selectedBg = [[UIView alloc] init];
+            selectedBg.tag = 2002;
+            selectedBg.backgroundColor = WDVocabColor(0x334155);
+            self.selectedBackgroundView = selectedBg;
+        }
+    } else if (self.selectedBackgroundView && self.selectedBackgroundView.tag == 2002) {
+        self.selectedBackgroundView = nil;
+    }
+}
 @end
 
 static NSString *WDVocabBriefCacheKey(NSString *bookID, NSString *wordKey) {
@@ -183,6 +221,10 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
 @property (nonatomic, strong) UISwitch *quiz;
 @property (nonatomic, strong) UISwitch *showBrief;
 @property (nonatomic, strong) UILabel *hint;
+@property (nonatomic, strong) UILabel *quizLabel;
+@property (nonatomic, strong) UILabel *briefLabel;
+@property (nonatomic) NSInteger theme;
+@property (nonatomic) BOOL night;
 @property (nonatomic, copy) NSString *expandedKey;
 @property (nonatomic, copy) NSString *definition;
 @property (nonatomic, strong) NSOperationQueue *searchQueue;
@@ -253,6 +295,8 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
         label.font = [UIFont systemFontOfSize:15];
         [label setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     }
+    self.quizLabel = test;
+    self.briefLabel = brief;
     UIStackView *controls = [[UIStackView alloc] initWithArrangedSubviews:@[self.search, test, self.quiz, brief, self.showBrief]];
     controls.alignment = UIStackViewAlignmentCenter;
     controls.spacing = 10;
@@ -284,6 +328,7 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
     ]];
     self.tableView.tableHeaderView = header;
     [self updateHeaderLayoutForWidth:CGRectGetWidth(self.tableView.bounds) force:YES];
+    [self applyTheme];
     self.queue = [[NSOperationQueue alloc] init];
     self.queue.maxConcurrentOperationCount = 1;
     self.queue.qualityOfService = NSQualityOfServiceUserInitiated;
@@ -356,8 +401,50 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
     }
 }
 
+- (UIStatusBarStyle)preferredStatusBarStyle {
+    return self.night ? UIStatusBarStyleLightContent : UIStatusBarStyleDefault;
+}
+
+- (void)applyTheme {
+    NSInteger theme = WDCurrentReaderTheme();
+    BOOL night = (theme == 2);
+    self.theme = theme;
+    self.night = night;
+    UIColor *pageBg = night ? WDVocabColor(0x111827) : [UIColor whiteColor];
+    UIColor *accent = night ? WDVocabColor(0x93C5FD) : nil;
+    self.view.backgroundColor = pageBg;
+    self.tableView.backgroundColor = pageBg;
+    self.tableView.separatorColor = night ? WDVocabColor(0x334155) : nil;
+    self.tableView.tableHeaderView.backgroundColor = pageBg;
+    self.search.barStyle = night ? UIBarStyleBlack : UIBarStyleDefault;
+    self.search.keyboardAppearance = night ? UIKeyboardAppearanceDark : UIKeyboardAppearanceDefault;
+    self.search.tintColor = accent;
+    self.quizLabel.textColor = night ? WDVocabColor(0xF1F5F9) : [UIColor blackColor];
+    self.briefLabel.textColor = night ? WDVocabColor(0xF1F5F9) : [UIColor blackColor];
+    self.hint.textColor = night ? WDVocabColor(0xCBD5E1) : [UIColor darkGrayColor];
+    self.filter.tintColor = accent;
+    self.sortOrder.tintColor = accent;
+    if (night) {
+        self.quiz.onTintColor = WDVocabColor(0x2563EB);
+        self.showBrief.onTintColor = WDVocabColor(0x2563EB);
+    }
+    WDApplyNavigationBarTheme(self.navigationController.navigationBar, theme);
+    [self setNeedsStatusBarAppearanceUpdate];
+    [self.navigationController setNeedsStatusBarAppearanceUpdate];
+}
+
+- (void)tableView:(UITableView *)tableView willDisplayFooterView:(UIView *)view forSection:(NSInteger)section {
+    (void)tableView;
+    (void)section;
+    if (![view isKindOfClass:[UITableViewHeaderFooterView class]]) return;
+    UITableViewHeaderFooterView *footer = (UITableViewHeaderFooterView *)view;
+    footer.contentView.backgroundColor = self.night ? WDVocabColor(0x111827) : WDVocabColor(0xF7F7F7);
+    footer.textLabel.textColor = self.night ? WDVocabColor(0x94A3B8) : [UIColor darkGrayColor];
+}
+
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    [self applyTheme];
     [self conceal];
     [self invalidateBriefCache];
     [self loadRowsUpdatingWord:nil rating:nil];
@@ -587,6 +674,7 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)path {
     WDReviewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"review" forIndexPath:path];
+    [cell applyTheme:self.theme];
     NSDictionary *row = self.visibleRows[path.row];
     NSString *key = row[@"word_key"];
     NSString *bookID = [row[@"book_id"] isKindOfClass:[NSString class]] ? row[@"book_id"] : @"";

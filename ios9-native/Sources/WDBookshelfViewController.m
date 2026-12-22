@@ -1,3 +1,4 @@
+#import "AppDelegate.h"
 #import "WDBookshelfViewController.h"
 #import "WDReaderViewController.h"
 #import "WDStorage.h"
@@ -336,16 +337,22 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
     return CGSizeMake(MAX(1, floor((grid.bounds.size.width - 48 - (columns - 1) * 18) / columns)), 268);
 }
 
+- (UIStatusBarStyle)preferredStatusBarStyle {
+    return self.night ? UIStatusBarStyleLightContent : UIStatusBarStyleDefault;
+}
+
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
-    self.night = [[NSUserDefaults standardUserDefaults] integerForKey:@"wd.reader.theme"] == 2;
+    NSInteger theme = WDCurrentReaderTheme();
+    self.night = (theme == 2);
     self.view.backgroundColor = self.grid.backgroundColor = WDShelfColor(self.night ? 0x111827 : 0xF9FAFB);
     self.view.tintColor = self.pullRefresh.tintColor = WDAccent(self.night);
     self.heading.textColor = WDInk(self.night);
     self.note.textColor = WDSecondary(self.night);
     self.remove.tintColor = WDShelfColor(self.night ? 0xFCA5A5 : 0xB91C1C);
-    self.navigationController.navigationBar.barStyle = self.night ? UIBarStyleBlack : UIBarStyleDefault;
-    self.navigationController.navigationBar.tintColor = WDAccent(self.night);
+    WDApplyNavigationBarTheme(self.navigationController.navigationBar, theme);
+    [self setNeedsStatusBarAppearanceUpdate];
+    [self.navigationController setNeedsStatusBarAppearanceUpdate];
     [self.grid reloadData];
     [self refreshShelf];
 }
@@ -360,8 +367,6 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
 - (void)viewWillDisappear:(BOOL)animated {
     [self cancelEstimate];
     [super viewWillDisappear:animated];
-    self.navigationController.navigationBar.barStyle = UIBarStyleDefault;
-    self.navigationController.navigationBar.tintColor = nil;
 }
 
 - (void)setShelfBusy:(BOOL)busy {

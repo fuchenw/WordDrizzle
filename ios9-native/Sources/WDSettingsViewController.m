@@ -1,3 +1,4 @@
+#import "AppDelegate.h"
 #import "WDSettingsViewController.h"
 #import "WDSettingsExchange.h"
 #import "WDStorage.h"
@@ -76,7 +77,11 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
 @interface WDSettingsViewController ()
 @property (nonatomic, strong) WDWiFiTransferServer *transferServer;
 @property (nonatomic, weak) UISwitch *transferSwitch;
+@property (nonatomic, weak) UISwitch *passwordlessSwitch;
+@property (nonatomic, weak) UILabel *passwordlessHint;
+@property (nonatomic, weak) UIView *transferCredentialsBox;
 @property (nonatomic, weak) UILabel *transferAddress;
+@property (nonatomic, weak) UILabel *transferPINLabel;
 @property (nonatomic, weak) UILabel *transferStatus;
 @property (nonatomic, weak) UIButton *reviewTransfer;
 @property (nonatomic, weak) UIAlertController *confirmationAlert;
@@ -89,6 +94,9 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
 @property (nonatomic, weak) UILabel *frequencyStatusLabel;
 @property (nonatomic, weak) UIButton *frequencyReloadButton;
 @property (nonatomic, weak) UIButton *frequencyRemoveButton;
+@property (nonatomic, weak) UILabel *lookupFontSizeLabel;
+@property (nonatomic, weak) UIButton *lookupFontMinusButton;
+@property (nonatomic, weak) UIButton *lookupFontPlusButton;
 @property (nonatomic, weak) UIAlertAction *saveColorAction;
 @property (nonatomic, strong) NSMutableArray<UISegmentedControl *> *selectors;
 @property (nonatomic, strong) NSMutableArray<UIStackView *> *previews;
@@ -190,7 +198,8 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
     ]];
     [[NSUserDefaults standardUserDefaults] registerDefaults:@{
         @"wd.reader.gloss": @YES, @"wd.reader.freq": @YES, @"wd.reader.vocab": @YES,
-        @"wd.reader.glossSize": @1
+        @"wd.reader.glossSize": @1, @"wd.lookup.fontSize": @17,
+        @"wd.wifi.passwordless": @NO
     }];
     UIStackView *reading = [self addCard:@"阅读偏好" toStack:stack];
     [self addChoice:@"词频门槛" key:@"wd.reader.userLevel" choices:@[@"全部", @"2k+", @"5k+", @"9k+", @"15k+"] to:reading];
@@ -199,6 +208,7 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
     [self addSwitch:@"词 · 生词底色" key:@"wd.reader.vocab" to:reading];
     [self addChoice:@"阅读方式" key:@"wd.reader.tapPaging" choices:@[@"连续滚动", @"点击翻页"] to:reading];
     [self addChoice:@"译文字号" key:@"wd.reader.glossSize" choices:@[@"小", @"中", @"大"] to:reading];
+    [self addLookupFontSizeTo:reading];
     self.glossColorButton = [UIButton buttonWithType:UIButtonTypeSystem];
     self.glossColorButton.accessibilityIdentifier = @"wd.reader.glossColor";
     [self.glossColorButton addTarget:self action:@selector(editGlossColor) forControlEvents:UIControlEventTouchUpInside];
@@ -270,15 +280,48 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
     [row.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
     [card addArrangedSubview:row];
     self.transferSwitch = toggle;
+    UILabel *pwCaption = [self label:@"免口令传输（仅限家庭私密 Wi-Fi）" size:16];
+    pwCaption.isAccessibilityElement = NO;
+    UISwitch *pwToggle = [[UISwitch alloc] init];
+    pwToggle.on = [[NSUserDefaults standardUserDefaults] boolForKey:@"wd.wifi.passwordless"];
+    pwToggle.accessibilityIdentifier = @"wd.wifi.passwordless";
+    pwToggle.accessibilityLabel = @"免口令传输（仅限家庭私密 Wi-Fi）";
+    [pwToggle addTarget:self action:@selector(changePasswordless:) forControlEvents:UIControlEventValueChanged];
+    UIStackView *pwRow = [[UIStackView alloc] initWithArrangedSubviews:@[pwCaption, pwToggle]];
+    pwRow.alignment = UIStackViewAlignmentCenter;
+    pwRow.spacing = 12;
+    [pwRow.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    [card addArrangedSubview:pwRow];
+    self.passwordlessSwitch = pwToggle;
+    UILabel *pwHint = [self label:@"" size:14];
+    pwHint.accessibilityIdentifier = @"wd.wifi.passwordless.hint";
+    [card addArrangedSubview:pwHint];
+    self.passwordlessHint = pwHint;
+    [self refreshPasswordlessHintRunning:NO];
     [card addArrangedSubview:[self label:
         @"仅在可信的同一 Wi-Fi 下使用。HTTP 未加密，请勿分享临时地址。10 分钟或 10 个文件后关闭；离开设置或切到后台立即关闭。"
         size:15]];
-    UILabel *address = [self label:@"" size:17];
+    UIStackView *credentials = [[UIStackView alloc] init];
+    credentials.axis = UILayoutConstraintAxisVertical;
+    credentials.spacing = 6;
+    credentials.hidden = YES;
+    UILabel *addressPrompt = [self label:@"请在电脑浏览器输入下方地址：" size:14];
+    [credentials addArrangedSubview:addressPrompt];
+    UILabel *address = [self label:@"" size:20];
+    address.font = [UIFont boldSystemFontOfSize:20];
+    address.textColor = self.ink;
     address.lineBreakMode = NSLineBreakByCharWrapping;
     address.accessibilityIdentifier = @"wd.transfer.address";
-    address.hidden = YES;
-    [card addArrangedSubview:address];
+    [credentials addArrangedSubview:address];
     self.transferAddress = address;
+    UILabel *pinLabel = [self label:@"" size:26];
+    pinLabel.font = [UIFont monospacedDigitSystemFontOfSize:26 weight:UIFontWeightBold];
+    pinLabel.textColor = self.ink;
+    pinLabel.accessibilityIdentifier = @"wd.transfer.pin";
+    [credentials addArrangedSubview:pinLabel];
+    self.transferPINLabel = pinLabel;
+    [card addArrangedSubview:credentials];
+    self.transferCredentialsBox = credentials;
     [card addArrangedSubview:[self label:
         @"EPUB、HTML、MD 与 WDDI 词典 (.sqlite) 自动导入。frequency.json / coca20000.json 将确认后替换独立词频表；import.json 和 wordbook.yaml 需在此确认备份并合并。"
         size:15]];
@@ -299,11 +342,16 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
     self.pendingSync = [NSMutableArray array];
     __weak typeof(self) weakSelf = self;
     self.transferServer.onStop = ^{
-        // Natural expiry also closes the listener. Files already delivered
+        // Natural expiry or PIN lockout also closes the listener. Files already delivered
         // to this foreground page may still be finishing on the catalog queue.
-        weakSelf.transferSwitch.on = NO;
-        weakSelf.transferAddress.text = nil;
-        weakSelf.transferAddress.hidden = YES;
+        WDSettingsViewController *settings = weakSelf;
+        if (!settings) return;
+        settings.transferSwitch.on = NO;
+        settings.transferAddress.text = nil;
+        settings.transferPINLabel.text = nil;
+        settings.transferCredentialsBox.hidden = YES;
+        settings.passwordlessSwitch.enabled = YES;
+        [settings refreshPasswordlessHintRunning:NO];
     };
     self.transferServer.onUpload = ^(NSURL *file, NSString *name) {
         WDWiFiTransferInbox *upload = [[WDWiFiTransferInbox alloc] initWithTemporaryFile:file name:name];
@@ -322,6 +370,25 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
         name:UIApplicationWillResignActiveNotification object:nil];
 }
 
+- (void)refreshPasswordlessHintRunning:(BOOL)running {
+    BOOL passwordless = [[NSUserDefaults standardUserDefaults] boolForKey:@"wd.wifi.passwordless"];
+    NSString *base = passwordless ?
+        @"仅依赖同一局域网校验，无需输入 4 位数字" :
+        @"默认开启 4 位数字口令，打开网页后输入即可连续传书；连续输错 5 次自动关闭。";
+    self.passwordlessHint.text = running ?
+        [base stringByAppendingString:@"（当前会话运行中，如需切换请先关闭传书再重开生效）"] : base;
+}
+
+- (void)changePasswordless:(UISwitch *)sender {
+    if (self.transferSwitch.on) {
+        sender.on = [[NSUserDefaults standardUserDefaults] boolForKey:@"wd.wifi.passwordless"];
+        [self refreshPasswordlessHintRunning:YES];
+        return;
+    }
+    [[NSUserDefaults standardUserDefaults] setBool:sender.on forKey:@"wd.wifi.passwordless"];
+    [self refreshPasswordlessHintRunning:NO];
+}
+
 - (void)changeTransfer:(UISwitch *)sender {
     if (!sender.on) { [self stopTransfers:nil]; return; }
     if (self.uploads.count) {
@@ -331,16 +398,39 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
     }
     self.transferStatus.text = nil;
     self.transferStatus.hidden = YES;
+    BOOL passwordless = [[NSUserDefaults standardUserDefaults] boolForKey:@"wd.wifi.passwordless"];
+    self.transferServer.passwordless = passwordless;
     NSError *error = nil;
     NSURL *url = [self.transferServer startWithError:&error];
     if (!url) {
         sender.on = NO;
+        self.passwordlessSwitch.enabled = YES;
+        [self refreshPasswordlessHintRunning:NO];
         [self reportTransfer:error.localizedDescription ?: @"未能开启传输。"];
         return;
     }
-    self.transferAddress.text = [@"请在电脑浏览器输入完整地址（含 # 后的口令）：\n"
-        stringByAppendingString:url.absoluteString];
-    self.transferAddress.hidden = NO;
+    NSString *address = self.transferServer.serverAddress ?: url.absoluteString;
+    NSString *pin = self.transferServer.sessionPIN;
+    self.transferAddress.text = [@"地址：" stringByAppendingString:address];
+    self.transferAddress.accessibilityLabel = [@"传书地址 " stringByAppendingString:address];
+    if (pin.length) {
+        self.transferPINLabel.text = [@"口令：" stringByAppendingString:pin];
+        self.transferPINLabel.font = [UIFont monospacedDigitSystemFontOfSize:26 weight:UIFontWeightBold];
+        self.transferPINLabel.textColor = self.ink;
+        NSMutableString *spoken = [NSMutableString stringWithString:@"4 位传书口令"];
+        for (NSUInteger i = 0; i < pin.length; i++) {
+            [spoken appendFormat:@" %C", [pin characterAtIndex:i]];
+        }
+        self.transferPINLabel.accessibilityLabel = spoken;
+    } else {
+        self.transferPINLabel.text = @"口令：免口令模式";
+        self.transferPINLabel.font = [UIFont boldSystemFontOfSize:20];
+        self.transferPINLabel.textColor = WDSettingsColor(self.night ? @"#FCD34D" : @"#B45309");
+        self.transferPINLabel.accessibilityLabel = @"当前为免口令模式，无需输入口令";
+    }
+    self.transferCredentialsBox.hidden = NO;
+    self.passwordlessSwitch.enabled = NO;
+    [self refreshPasswordlessHintRunning:YES];
 }
 
 - (void)reportTransfer:(NSString *)message {
@@ -430,6 +520,18 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
     [self.pendingSync removeAllObjects];
     [self updateTransferReview];
     if (self.confirmationAlert) [self.confirmationAlert dismissViewControllerAnimated:NO completion:nil];
+}
+
+- (UIStatusBarStyle)preferredStatusBarStyle {
+    return self.night ? UIStatusBarStyleLightContent : UIStatusBarStyleDefault;
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    NSInteger theme = WDCurrentReaderTheme();
+    WDApplyNavigationBarTheme(self.navigationController.navigationBar, theme);
+    [self setNeedsStatusBarAppearanceUpdate];
+    [self.navigationController setNeedsStatusBarAppearanceUpdate];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
@@ -617,6 +719,78 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
 
 static NSArray<NSNumber *> *WDLevels(void) {
     return @[@0, @2000, @5000, @9000, @15000];
+}
+
+- (void)addLookupFontSizeTo:(UIStackView *)items {
+    UILabel *caption = [self label:@"查词字号" size:16];
+    caption.isAccessibilityElement = NO;
+    UIButton *minus = [UIButton buttonWithType:UIButtonTypeSystem];
+    [minus setTitle:@"A-" forState:UIControlStateNormal];
+    minus.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+    minus.accessibilityIdentifier = @"wd.lookup.fontSize.decrease";
+    minus.accessibilityLabel = @"减小查词字号";
+    minus.layer.cornerRadius = 6;
+    minus.layer.borderWidth = 0.5;
+    minus.layer.borderColor = WDSettingsColor(self.night ? @"#475569" : @"#CBD5E1").CGColor;
+    [minus.widthAnchor constraintEqualToConstant:48].active = YES;
+    [minus.heightAnchor constraintEqualToConstant:36].active = YES;
+    [minus addTarget:self action:@selector(decreaseLookupFontSize) forControlEvents:UIControlEventTouchUpInside];
+
+    UILabel *value = [self label:@"17 pt" size:16];
+    value.font = [UIFont monospacedDigitSystemFontOfSize:16 weight:UIFontWeightMedium];
+    value.textAlignment = NSTextAlignmentCenter;
+    value.accessibilityIdentifier = @"wd.lookup.fontSize";
+    [value.widthAnchor constraintEqualToConstant:60].active = YES;
+
+    UIButton *plus = [UIButton buttonWithType:UIButtonTypeSystem];
+    [plus setTitle:@"A+" forState:UIControlStateNormal];
+    plus.titleLabel.font = [UIFont boldSystemFontOfSize:15];
+    plus.accessibilityIdentifier = @"wd.lookup.fontSize.increase";
+    plus.accessibilityLabel = @"增大查词字号";
+    plus.layer.cornerRadius = 6;
+    plus.layer.borderWidth = 0.5;
+    plus.layer.borderColor = WDSettingsColor(self.night ? @"#475569" : @"#CBD5E1").CGColor;
+    [plus.widthAnchor constraintEqualToConstant:48].active = YES;
+    [plus.heightAnchor constraintEqualToConstant:36].active = YES;
+    [plus addTarget:self action:@selector(increaseLookupFontSize) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *controls = [[UIStackView alloc] initWithArrangedSubviews:@[minus, value, plus]];
+    controls.alignment = UIStackViewAlignmentCenter;
+    controls.spacing = 8;
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[caption, controls]];
+    row.alignment = UIStackViewAlignmentCenter;
+    row.spacing = 12;
+    [row.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    [items addArrangedSubview:row];
+    self.lookupFontSizeLabel = value;
+    self.lookupFontMinusButton = minus;
+    self.lookupFontPlusButton = plus;
+    [self refreshLookupFontSize];
+}
+
+- (NSInteger)currentLookupFontSize {
+    NSInteger size = [[NSUserDefaults standardUserDefaults] integerForKey:@"wd.lookup.fontSize"];
+    return (size >= 14 && size <= 26) ? size : 17;
+}
+
+- (void)refreshLookupFontSize {
+    NSInteger size = [self currentLookupFontSize];
+    NSString *text = [NSString stringWithFormat:@"%ld pt", (long)size];
+    self.lookupFontSizeLabel.text = text;
+    self.lookupFontSizeLabel.accessibilityLabel = [@"查词字号 " stringByAppendingString:text];
+    self.lookupFontMinusButton.enabled = size > 14;
+    self.lookupFontPlusButton.enabled = size < 26;
+}
+
+- (void)decreaseLookupFontSize { [self adjustLookupFontSize:-1]; }
+- (void)increaseLookupFontSize { [self adjustLookupFontSize:1]; }
+
+- (void)adjustLookupFontSize:(NSInteger)delta {
+    NSInteger current = [self currentLookupFontSize];
+    NSInteger next = MIN(26, MAX(14, current + delta));
+    if (next == current) return;
+    [[NSUserDefaults standardUserDefaults] setInteger:next forKey:@"wd.lookup.fontSize"];
+    [self refreshLookupFontSize];
 }
 
 - (void)addSwitch:(NSString *)title key:(NSString *)key to:(UIStackView *)items {

@@ -1,7 +1,7 @@
 # N03 [P0]：词频与词典彻底解耦（iOS 原生端支持独立词频 JSON 文件）
 
 - **优先级**：P0（解决切换无词频词典后词频高亮/门槛全面失效的架构短板）
-- **状态**：OPEN
+- **状态**：DONE
 - **目标文件**：`ios9-native/Sources/WDStorage.h/.m`、`ios9-native/Sources/WDReaderViewController.m`、`ios9-native/Sources/WDSettingsViewController.m`、`ios9-native/Sources/WDWiFiTransferServer.m`、`ios9-native/Sources/WDWiFiTransferInbox.m`、`docs/specs/cross-platform-schema-v1.md`（或新规范文档）
 
 ## 1. 现状根因分析

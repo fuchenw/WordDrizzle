@@ -1,7 +1,7 @@
 # T05 [P1]：SQLite 查询热路径优化、词典缓存刷新与后台队列解耦
 
 - **优先级**：P1（iPad Air 2 滚动/查词 60fps 流畅度与后台并发响应）
-- **状态**：OPEN
+- **状态**：DONE
 - **目标文件**：`ios9-native/Sources/WDStorage.h/.m`、`ios9-native/Sources/WDBookshelfViewController.m`、`ios9-native/Sources/WDSettingsViewController.m`、`ios9-native/Sources/WDStatsViewController.m`、`ios9-native/Sources/WDVocabViewController.m`
 
 ## 1. 问题描述与源码依据

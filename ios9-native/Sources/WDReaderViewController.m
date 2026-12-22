@@ -230,7 +230,8 @@ static NSString *WDDefinition(NSDictionary *entry) {
     [defaults registerDefaults:@{@"wd.reader.theme": @0, @"wd.reader.size": @19,
         @"wd.reader.tapPaging": @NO, @"wd.reader.userLevel": @0, @"wd.reader.glossSize": @1,
         @"wd.reader.frequencyPalette": @0, @"wd.reader.vocabPalette": @0,
-        @"wd.reader.gloss": @YES, @"wd.reader.freq": @YES, @"wd.reader.vocab": @YES}];
+        @"wd.reader.gloss": @YES, @"wd.reader.freq": @YES, @"wd.reader.vocab": @YES,
+        @"wd.vocab.saveByForm": @NO}];
     self.theme = MIN(2, MAX(0, [defaults integerForKey:@"wd.reader.theme"]));
     self.pointSize = MIN(32, MAX(15, [defaults integerForKey:@"wd.reader.size"]));
     NSInteger level = [defaults integerForKey:@"wd.reader.userLevel"];
@@ -657,6 +658,9 @@ static NSString *WDDefinition(NSDictionary *entry) {
             selected:self.frequencyPalette action:@selector(changePalette:) to:stack];
     [self addSetting:@"生词配色" key:@"wd.reader.vocabPalette" choices:vocabOptions
             selected:self.vocabPalette action:@selector(changePalette:) to:stack];
+    [self addSetting:@"入库词形" key:@"wd.vocab.saveByForm" choices:@[@"按原形", @"当前词形"]
+            selected:[[NSUserDefaults standardUserDefaults] boolForKey:@"wd.vocab.saveByForm"] ? 1 : 0
+              action:@selector(changeSaveByForm:) to:stack];
     panel.preferredContentSize = CGSizeMake(500, 20 + 56 * stack.arrangedSubviews.count);
     [NSLayoutConstraint activateConstraints:@[
         [stack.topAnchor constraintEqualToAnchor:panel.view.topAnchor constant:16],
@@ -731,6 +735,14 @@ static NSString *WDDefinition(NSDictionary *entry) {
     [sender setTitle:[NSString stringWithFormat:@"%ld pt", (long)next] forSegmentAtIndex:1];
     [[NSUserDefaults standardUserDefaults] setInteger:next forKey:@"wd.reader.size"];
     [self applyAppearance];
+}
+
+- (void)changeSaveByForm:(UISegmentedControl *)sender {
+    BOOL byForm = sender.selectedSegmentIndex == 1;
+    [[NSUserDefaults standardUserDefaults] setBool:byForm forKey:@"wd.vocab.saveByForm"];
+    if (!self.lookupCard.hidden && self.lookupKey) {
+        [self updateRatingLabel:[self currentLookupRating]];
+    }
 }
 
 - (void)changeLevel:(UISegmentedControl *)sender {
@@ -1497,6 +1509,37 @@ static NSString *WDDefinition(NSDictionary *entry) {
     }
 }
 
+- (NSString *)activeLookupLemma {
+    if (self.lookupWordCount != 1 || self.lookupTabIndex >= self.lookupEntries.count) return nil;
+    NSString *raw = self.lookupEntries[self.lookupTabIndex][@"lemma"];
+    if (![raw isKindOfClass:[NSString class]]) return nil;
+    NSString *lemma = [WDStorage headwordCandidatesForWord:raw].firstObject;
+    if (!lemma.length || [lemma rangeOfCharacterFromSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].location != NSNotFound)
+        return nil;
+    return lemma;
+}
+
+- (NSString *)ratingKeyForLookup {
+    NSString *key = self.lookupKey;
+    if (!key.length || self.lookupWordCount > 1 ||
+        [key rangeOfCharacterFromSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].location != NSNotFound) {
+        return key;
+    }
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:@"wd.vocab.saveByForm"]) return key;
+    return [self activeLookupLemma] ?: key;
+}
+
+- (nullable NSString *)currentLookupRating {
+    NSString *key = self.lookupKey;
+    if (!key.length) return nil;
+    NSString *rating = [self.storage ratingForWord:key];
+    if (!rating && self.lookupWordCount == 1) {
+        NSString *lemma = [self activeLookupLemma];
+        if (lemma.length && ![lemma isEqualToString:key]) rating = [self.storage ratingForWord:lemma];
+    }
+    return rating;
+}
+
 - (void)updateRatingLabel:(nullable NSString *)rating {
     NSArray<NSString *> *grades = WDRatings();
     for (UIButton *button in self.lookupRatings.arrangedSubviews) {
@@ -1506,8 +1549,19 @@ static NSString *WDDefinition(NSDictionary *entry) {
             (button.enabled ? 0 : UIAccessibilityTraitNotEnabled);
     }
     [self refreshLookupColors];
-    self.lookupRating.text = !self.storage.canSaveState ? @"只读 · 不会写入学习记录"
-        : rating.length ? [@"当前熟悉度：" stringByAppendingString:rating] : @"选择评级（1–5 / w / i）";
+    NSString *saveKey = [self ratingKeyForLookup];
+    BOOL mapped = self.lookupWordCount == 1 && saveKey.length && ![saveKey isEqualToString:self.lookupKey];
+    if (!self.storage.canSaveState) {
+        self.lookupRating.text = @"只读 · 不会写入学习记录";
+    } else if (rating.length) {
+        self.lookupRating.text = mapped ?
+            [NSString stringWithFormat:@"当前熟悉度：%@（原形 %@）", rating, saveKey] :
+            [@"当前熟悉度：" stringByAppendingString:rating];
+    } else {
+        self.lookupRating.text = mapped ?
+            [NSString stringWithFormat:@"选择评级（存入原形 %@）", saveKey] :
+            @"选择评级（1–5 / w / i）";
+    }
 }
 
 // Keep the full sentence for the v1 record. Only the card is abbreviated;
@@ -1544,7 +1598,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
 }
 
 - (void)rateWord:(UIButton *)sender {
-    NSString *key = self.lookupKey;
+    NSString *key = [self ratingKeyForLookup];
     NSRange range = self.highlightedWord;
     if (!key || !self.storage.canSaveState || self.currentChapter >= self.chapters.count ||
         range.location >= self.chapterLayout.text.length || sender.tag < 0 || (NSUInteger)sender.tag >= WDRatings().count) return;
@@ -1558,9 +1612,10 @@ static NSString *WDDefinition(NSDictionary *entry) {
         self.lookupRating.text = @"熟悉度未保存，原评级不变。";
         return;
     }
-    [self.summaries removeObjectForKey:key];
+    // Clear cached summaries so all inflected forms sharing this lemma update immediately.
+    [self.summaries removeAllObjects];
     if (self.lookupWordCount > 1) self.phraseHighlights = nil;
-    [self decorateViewport:YES matchingKey:self.lookupWordCount > 1 ? nil : key];
+    [self decorateViewport:YES matchingKey:nil];
     [self updateRatingLabel:rating];
 }
 
@@ -1669,7 +1724,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
         WDNeighbor(self.chapterLayout.text, self.lookupSentence, range, YES).length > 0;
     self.extendRight.enabled = count < WDMaxPhraseWords &&
         WDNeighbor(self.chapterLayout.text, self.lookupSentence, range, NO).length > 0;
-    [self updateRatingLabel:[self.storage ratingForWord:key]];
+    [self updateRatingLabel:[self currentLookupRating]];
     self.lookupCard.hidden = NO;
     [WDBenchLogger logEvent:@"lookup" startedAt:started];
     UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, self.lookupWord);
@@ -1679,6 +1734,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
     if (self.lookupCard.hidden || sender.tag < 0 || (NSUInteger)sender.tag >= self.lookupEntries.count ||
         self.lookupTabIndex == (NSUInteger)sender.tag) return;
     [self presentDefinitionAtIndex:(NSUInteger)sender.tag];
+    [self updateRatingLabel:[self currentLookupRating]];
     UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, self.lookupDefinition);
 }
 
@@ -1695,8 +1751,9 @@ static NSString *WDDefinition(NSDictionary *entry) {
     BOOL showLemma = lemma.length && [lemma caseInsensitiveCompare:key] != NSOrderedSame;
     self.lookupWord.text = showLemma ? [NSString stringWithFormat:@"%@ → %@", word, lemma] : word;
     self.lookupWord.accessibilityLabel = showLemma ? [NSString stringWithFormat:@"%@，原形 %@", word, lemma] : word;
-    // Both COCA and BNC may supply freq_rank; the v1 row has no source field.
-    NSNumber *rank = entry[@"freq_rank"];
+    // Priority: standalone frequency.json > dictionary entry freq_rank.
+    NSNumber *standaloneRank = (self.lookupWordCount == 1 && key.length) ? [WDStorage frequencyRankForWord:key] : nil;
+    NSNumber *rank = standaloneRank ?: entry[@"freq_rank"];
     BOOL ranked = [rank isKindOfClass:[NSNumber class]] && rank.integerValue > 0;
     self.lookupRank.hidden = !ranked;
     self.lookupRank.text = ranked ? [NSString stringWithFormat:@"  词频 #%@  ", rank] : @"";

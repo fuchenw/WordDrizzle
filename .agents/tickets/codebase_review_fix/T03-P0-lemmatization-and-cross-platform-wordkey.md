@@ -1,7 +1,7 @@
 # T03 [P0]：补齐原生端词形还原并统一跨端词键匹配（消除同词多形态重复标记）
 
 - **优先级**：P0（核心英语学习体验与 PC ↔ iPad 词书互通关键痛点）
-- **状态**：OPEN
+- **状态**：DONE
 - **目标文件**：`ios9-native/Sources/WDStorage.h/.m`、`ios9-native/Sources/WDReaderViewController.m`、`ios9-native/Sources/WDVocabViewController.m`（可选同步评估 `scripts/prepare-native-db.mjs`）
 
 ## 1. 问题描述与源码依据

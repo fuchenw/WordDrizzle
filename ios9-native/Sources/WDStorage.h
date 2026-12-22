@@ -2,6 +2,11 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+// Posted on any thread when the verified dictionary catalog or active selection
+// changes (e.g. after a Wi-Fi upload). Listeners invalidate lazily and never
+// close SQLite handles from another thread.
+extern NSString * const WDDictionaryCatalogChangedNotification;
+
 // One reader instance per open book. Keep its SQLite handles on the creating thread.
 @interface WDStorage : NSObject
 
@@ -83,6 +88,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSArray<NSString *> *)detailDictionaryIDsForCatalog:(NSArray *)catalog;
 + (void)setBriefDictionaryID:(NSString *)dictionaryID;
 + (void)setDetailDictionaryIDs:(NSArray<NSString *> *)dictionaryIDs;
++ (void)notifyDictionaryCatalogChanged;
 
 // Returns matches in detail preference order, with dictionaryID/dictionaryTitle.
 // Shared detail_text can contain untrusted HTML; book-local results keep detail_json.
@@ -90,6 +96,21 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSArray<NSDictionary<NSString *, id> *> *)definitionsForWord:(NSString *)word;
 // For visible-word decoration only; does not read the detailed definition column.
 - (nullable NSDictionary<NSString *, id> *)summaryForWord:(NSString *)word;
+// Normalized exact key followed by offline English base-form candidates.
+// Phrases containing spaces are never stripped or lemmatized.
++ (NSArray<NSString *> *)headwordCandidatesForWord:(NSString *)word;
+
+// Optional standalone frequency table at Documents/WordDrizzle/frequency.json
+// (max 32 MiB). Priority: frequency.json > brief dictionary > book dictionary.
++ (nullable NSNumber *)frequencyRankForWord:(NSString *)word;
++ (NSDictionary<NSString *, id> *)frequencyTableStatus;
++ (BOOL)validateFrequencyJSONAtURL:(NSURL *)url
+                             count:(NSUInteger * _Nullable)count
+                             error:(NSError * _Nullable * _Nullable)error;
++ (BOOL)installFrequencyJSONFromURL:(NSURL *)url
+                              error:(NSError * _Nullable * _Nullable)error;
++ (BOOL)removeFrequencyJSONWithError:(NSError * _Nullable * _Nullable)error;
++ (void)reloadFrequencyTable;
 
 // Optional illustrations: read just placement metadata on the reader's thread.
 // The media worker reopens the verified content file read-only on its own thread.

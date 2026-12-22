@@ -115,6 +115,69 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
 }
 @end
 
+static NSString *WDVocabBriefCacheKey(NSString *bookID, NSString *wordKey) {
+    NSString *book = [bookID isKindOfClass:[NSString class]] ? bookID : @"";
+    NSString *word = [wordKey isKindOfClass:[NSString class]] ? wordKey : @"";
+    return [NSString stringWithFormat:@"%lu:%@:%@", (unsigned long)book.length, book, word];
+}
+
+// Background-only brief lookup helper. Keeps all SQLite handles strictly inside
+// the caller's worker thread and releases them before returning.
+static NSDictionary<NSString *, NSString *> *WDVocabPrefetchBriefs(NSArray<NSDictionary *> *items,
+                                                                   NSDictionary<NSString *, NSDictionary *> *catalog,
+                                                                   BOOL (^cancelled)(void)) {
+    if (!items.count) return @{};
+    NSMutableDictionary<NSString *, NSString *> *results = [NSMutableDictionary dictionaryWithCapacity:items.count];
+    NSMutableDictionary<NSString *, WDStorage *> *localDicts = [NSMutableDictionary dictionaryWithCapacity:3];
+    NSMutableSet<NSString *> *unavailableBooks = [NSMutableSet set];
+    for (NSDictionary *item in items) {
+        if (cancelled && cancelled()) break;
+        NSString *cacheKey = item[@"cacheKey"];
+        NSString *wordKey = item[@"word_key"];
+        NSString *bookID = item[@"book_id"];
+        if (!cacheKey.length || !wordKey.length) continue;
+        NSString *dictKey = (catalog[bookID] && ![unavailableBooks containsObject:bookID]) ? bookID : @"sample";
+        WDStorage *source = localDicts[dictKey];
+        if (!source) {
+            if (localDicts.count >= 3) [localDicts removeAllObjects];
+            source = [[WDStorage alloc] initWithBookURL:catalog[dictKey][@"bookURL"] error:NULL];
+            if (![dictKey isEqualToString:@"sample"] && ![source.bookID isEqualToString:dictKey]) {
+                [unavailableBooks addObject:dictKey];
+                dictKey = @"sample";
+                source = localDicts[@"sample"];
+                if (!source) {
+                    if (localDicts.count >= 3) [localDicts removeAllObjects];
+                    source = [[WDStorage alloc] initWithBookURL:nil error:NULL];
+                    if (source) localDicts[@"sample"] = source;
+                }
+            } else if (source) {
+                localDicts[dictKey] = source;
+            }
+        }
+        NSString *brief = [source summaryForWord:wordKey][@"brief_zh"];
+        results[cacheKey] = brief.length ? brief : @"";
+    }
+    return [results copy];
+}
+
+static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *> *rows, NSUInteger limit) {
+    NSUInteger count = MIN(rows.count, limit);
+    if (!count) return @[];
+    NSMutableArray<NSDictionary *> *items = [NSMutableArray arrayWithCapacity:count];
+    for (NSUInteger i = 0; i < count; ++i) {
+        NSDictionary *row = rows[i];
+        NSString *wordKey = WDReviewText(row[@"word_key"]);
+        if (!wordKey.length) continue;
+        NSString *bookID = WDReviewText(row[@"book_id"]);
+        [items addObject:@{
+            @"cacheKey": WDVocabBriefCacheKey(bookID, wordKey),
+            @"word_key": wordKey,
+            @"book_id": bookID
+        }];
+    }
+    return [items copy];
+}
+
 @interface WDVocabViewController () <UISearchBarDelegate>
 @property (nonatomic, strong) UISearchBar *search;
 @property (nonatomic, strong) UISwitch *quiz;
@@ -123,7 +186,9 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
 @property (nonatomic, copy) NSString *expandedKey;
 @property (nonatomic, copy) NSString *definition;
 @property (nonatomic, strong) NSOperationQueue *searchQueue;
+@property (nonatomic, strong) NSOperationQueue *briefQueue;
 @property (nonatomic) NSUInteger revision;
+@property (nonatomic) NSUInteger briefGeneration;
 @property (nonatomic, strong) NSOperationQueue *queue;
 @property (nonatomic, strong) UISegmentedControl *filter;
 @property (nonatomic, strong) UISegmentedControl *sortOrder;
@@ -131,6 +196,8 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
 @property (nonatomic, copy) NSArray<NSDictionary *> *visibleRows;
 @property (nonatomic, copy) NSDictionary<NSString *, NSDictionary *> *catalog;
 @property (nonatomic, strong) NSCache<NSString *, WDStorage *> *dictionaries;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *briefCache;
+@property (nonatomic, strong) NSMutableSet<NSString *> *pendingBriefKeys;
 @property (nonatomic, copy) NSString *note;
 @property (nonatomic) BOOL busy;
 @end
@@ -208,14 +275,53 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     self.tableView.tableHeaderView = header;
     self.queue = [[NSOperationQueue alloc] init];
     self.queue.maxConcurrentOperationCount = 1;
+    self.queue.qualityOfService = NSQualityOfServiceUserInitiated;
+    self.briefQueue = [[NSOperationQueue alloc] init];
+    self.briefQueue.maxConcurrentOperationCount = 1;
+    self.briefQueue.qualityOfService = NSQualityOfServiceUserInitiated;
     self.dictionaries = [[NSCache alloc] init];
     self.dictionaries.countLimit = 3;
+    self.briefCache = [NSMutableDictionary dictionary];
+    self.pendingBriefKeys = [NSMutableSet set];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(dictionaryCatalogChanged:)
+        name:WDDictionaryCatalogChangedNotification object:nil];
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [_searchQueue cancelAllOperations];
+    [_briefQueue cancelAllOperations];
+}
+
+- (void)didReceiveMemoryWarning {
+    [super didReceiveMemoryWarning];
+    [self invalidateBriefCache];
+}
+
+- (void)invalidateBriefCache {
+    ++self.briefGeneration;
+    [self.briefQueue cancelAllOperations];
+    [self.briefCache removeAllObjects];
+    [self.pendingBriefKeys removeAllObjects];
+    [self.dictionaries removeAllObjects];
+}
+
+- (void)dictionaryCatalogChanged:(NSNotification *)notification {
+    __weak WDVocabViewController *weakSelf = self;
+    void (^apply)(void) = ^{
+        WDVocabViewController *review = weakSelf;
+        if (!review) return;
+        [review invalidateBriefCache];
+        if (review.view.window) [review.tableView reloadData];
+    };
+    if ([NSThread isMainThread]) apply();
+    else dispatch_async(dispatch_get_main_queue(), apply);
 }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self conceal];
-    [self.dictionaries removeAllObjects];
+    [self invalidateBriefCache];
     [self loadRowsUpdatingWord:nil rating:nil];
 }
 
@@ -238,6 +344,7 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     self.filter.enabled = NO;
     self.navigationItem.prompt = key ? @"正在保存评级…" : @"正在读取生词本…";
     NSArray *current = self.allRows;
+    NSUInteger briefGeneration = self.briefGeneration;
     __weak WDVocabViewController *weakSelf = self;
     [self.queue addOperationWithBlock:^{
         // Update by primary key only: rerating must not replace the original
@@ -245,9 +352,12 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
         BOOL saved = !key || [WDStorage updateRating:rating forWord:key error:NULL];
         NSArray *rows = current;
         NSMutableDictionary *catalog = [NSMutableDictionary dictionary];
+        NSDictionary<NSString *, NSString *> *prefetchedBriefs = nil;
         if (!key) {
             rows = [WDStorage vocabularyWithError:NULL];
             for (NSDictionary *book in [WDStorage bookCatalogWithError:NULL]) catalog[book[@"bookID"]] = book;
+            NSArray<NSDictionary *> *initialItems = WDVocabBriefItemsFromRows(rows, 60);
+            prefetchedBriefs = WDVocabPrefetchBriefs(initialItems, catalog, nil);
         } else if (saved) {
             // A single grade change does not need another full SQLite snapshot.
             NSMutableArray *next = [current mutableCopy];
@@ -266,7 +376,12 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
         [[NSOperationQueue mainQueue] addOperationWithBlock:^{
             WDVocabViewController *review = weakSelf;
             if (!review) return;
-            if (!key) review.catalog = books;
+            if (!key) {
+                review.catalog = books;
+                if (prefetchedBriefs.count && review.briefGeneration == briefGeneration) {
+                    [review.briefCache addEntriesFromDictionary:prefetchedBriefs];
+                }
+            }
             review.navigationItem.prompt = nil;
             review.busy = NO;
             review.filter.enabled = YES;
@@ -328,10 +443,14 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     }
     __weak WDVocabViewController *weakSelf = self;
     [self.searchQueue addOperationWithBlock:^{
+        NSSet<NSString *> *queryCandidates = (query.length && [query rangeOfCharacterFromSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].location == NSNotFound) ?
+            [NSSet setWithArray:[WDStorage headwordCandidatesForWord:query]] : nil;
         NSMutableArray *group = [NSMutableArray array];
         for (NSDictionary *row in rows) {
             if (rating && ![row[@"rating"] isEqual:rating]) continue;
-            if (query.length && [row[@"word_key"] rangeOfString:query options:NSCaseInsensitiveSearch].location == NSNotFound &&
+            NSString *wordKey = row[@"word_key"];
+            if (query.length && [wordKey rangeOfString:query options:NSCaseInsensitiveSearch].location == NSNotFound &&
+                ![queryCandidates containsObject:wordKey] &&
                 [WDReviewText(row[@"context_sentence"]) rangeOfString:query options:NSCaseInsensitiveSearch].location == NSNotFound)
                 continue;
             [group addObject:row];
@@ -365,9 +484,8 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
             (unsigned long)self.visibleRows.count];
 }
 
-// Main-thread handles only, opened lazily for visible cells. Never read large
-// definition bodies while scrolling. The sample provides shared dictionary
-// access even for imported words without an available local book.
+// Main-thread handles only for tap-to-reveal definitions in quiz mode.
+// Scrolling cells read exclusively from the background-populated briefCache.
 - (WDStorage *)dictionaryForBook:(NSString *)bookID {
     NSString *key = self.catalog[bookID] ? bookID : @"sample";
     WDStorage *source = [self.dictionaries objectForKey:key];
@@ -378,6 +496,54 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
         if (source) [self.dictionaries setObject:source forKey:key];
     }
     return source;
+}
+
+- (void)enqueueBriefPrefetchStartingAtRow:(NSUInteger)startRow {
+    if (startRow >= self.visibleRows.count) return;
+    NSUInteger endRow = MIN(self.visibleRows.count, startRow + 32u);
+    NSMutableArray<NSDictionary *> *batch = [NSMutableArray array];
+    NSMutableArray<NSString *> *batchKeys = [NSMutableArray array];
+    for (NSUInteger i = startRow; i < endRow; ++i) {
+        NSDictionary *row = self.visibleRows[i];
+        NSString *wordKey = WDReviewText(row[@"word_key"]);
+        if (!wordKey.length) continue;
+        NSString *bookID = WDReviewText(row[@"book_id"]);
+        NSString *cacheKey = WDVocabBriefCacheKey(bookID, wordKey);
+        if (self.briefCache[cacheKey] || [self.pendingBriefKeys containsObject:cacheKey]) continue;
+        [self.pendingBriefKeys addObject:cacheKey];
+        [batchKeys addObject:cacheKey];
+        [batch addObject:@{@"cacheKey": cacheKey, @"word_key": wordKey, @"book_id": bookID}];
+    }
+    if (!batch.count) return;
+    NSDictionary *catalog = [self.catalog copy];
+    NSUInteger generation = self.briefGeneration;
+    __weak WDVocabViewController *weakSelf = self;
+    NSBlockOperation *op = [[NSBlockOperation alloc] init];
+    __weak NSOperation *weakOp = op;
+    [op addExecutionBlock:^{
+        NSDictionary<NSString *, NSString *> *results = WDVocabPrefetchBriefs(batch, catalog, ^BOOL{
+            return !weakOp || weakOp.isCancelled;
+        });
+        [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+            WDVocabViewController *review = weakSelf;
+            if (!review || generation != review.briefGeneration) return;
+            for (NSString *cacheKey in batchKeys) [review.pendingBriefKeys removeObject:cacheKey];
+            if (!results.count) return;
+            if (review.briefCache.count > 4000) [review.briefCache removeAllObjects];
+            [review.briefCache addEntriesFromDictionary:results];
+            for (NSIndexPath *visiblePath in review.tableView.indexPathsForVisibleRows) {
+                if ((NSUInteger)visiblePath.row >= review.visibleRows.count) continue;
+                NSDictionary *row = review.visibleRows[visiblePath.row];
+                NSString *cacheKey = WDVocabBriefCacheKey(WDReviewText(row[@"book_id"]), WDReviewText(row[@"word_key"]));
+                NSString *brief = results[cacheKey];
+                if (!brief) continue;
+                WDReviewCell *cell = (WDReviewCell *)[review.tableView cellForRowAtIndexPath:visiblePath];
+                if (!cell || cell.meaning.hidden) continue;
+                cell.meaning.text = brief.length ? brief : @"暂无简释";
+            }
+        }];
+    }];
+    [self.briefQueue addOperation:op];
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)path {
@@ -401,8 +567,14 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     cell.meaning.isAccessibilityElement = showBrief;
     cell.meaning.text = nil;
     if (showBrief) {
-        NSString *brief = [[self dictionaryForBook:bookID] summaryForWord:key][@"brief_zh"];
-        cell.meaning.text = brief.length ? brief : @"暂无简释";
+        NSString *cacheKey = WDVocabBriefCacheKey(bookID, key);
+        NSString *brief = self.briefCache[cacheKey];
+        if (brief) {
+            cell.meaning.text = brief.length ? brief : @"暂无简释";
+        } else {
+            cell.meaning.text = @"…";
+            [self enqueueBriefPrefetchStartingAtRow:(NSUInteger)path.row];
+        }
     }
     cell.accessoryType = !self.quiz.on && bookID.length ? UITableViewCellAccessoryDisclosureIndicator : UITableViewCellAccessoryNone;
     cell.grade.hidden = self.quiz.on;

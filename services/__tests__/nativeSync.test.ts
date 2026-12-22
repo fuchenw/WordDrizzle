@@ -475,7 +475,7 @@ const bookD = 'd'.repeat(64);
 
 function word(word_key: string, rating: string, updated_at = early) {
   return {
-    word_key, rating, context_sentence: null, book_id: null, chapter_index: null,
+    word_key, rating, book_title: null, context_sentence: null, book_id: null, chapter_index: null,
     char_offset: null, updated_at, lookup_count: 0
   };
 }
@@ -907,7 +907,7 @@ test('V1 WDStorage migration SQL keeps populated v1 state and accepts all JSON v
     return [...declaration[1].matchAll(/"([^"]*)"/g)].map(match => match[1]).join('');
   }
   const doc = v2Fixture();
-  const { lookup_count: _, ...baseVocab } = doc.vocab[0];
+  const { lookup_count: _, book_title: _title, ...baseVocab } = doc.vocab[0];
   const upgradedBase = validateNativeSync({
     format_version: 2, source_platform: 'web', exported_at: stamp,
     vocab: [baseVocab],
@@ -922,6 +922,7 @@ test('V1 WDStorage migration SQL keeps populated v1 state and accepts all JSON v
       if (!db.prepare('PRAGMA table_info(vocab)').all().some(row => row.name === 'lookup_count')) {
         db.exec(sql('WDLookupMigration'));
       }
+      if (!db.prepare('PRAGMA table_info(vocab)').all().some(row => row.name === 'book_title')) db.exec(sql('WDTitleMigration'));
       db.exec(sql('WDExtensionSchema'));
       db.exec('COMMIT');
     };
@@ -937,7 +938,17 @@ test('V1 WDStorage migration SQL keeps populated v1 state and accepts all JSON v
     });
     upgrade();
     assert.deepEqual(read(), upgradedBase);
-    db.exec('UPDATE vocab SET lookup_count = 7');
+    const statement=source.match(/"INSERT OR REPLACE INTO vocab \(word_key,rating,context_sentence,[\s\S]*?\)",\s+@\[key, rating/);
+    assert.ok(statement);
+    const insert=db.prepare([...statement[0].matchAll(/"([^"]+)"/g)].map(m=>m[1]).join(''));
+    const original=doc.vocab[0];
+    for(const title of ['Source 来源',null]){
+      insert.run(original.word_key,original.rating,original.context_sentence,bookA,0,2,original.updated_at,title);
+      assert.equal(read().vocab[0].book_title,'Source 来源');
+    }
+    assert.equal(db.prepare('PRAGMA user_version').get()?.user_version,1);
+    db.prepare('UPDATE vocab SET lookup_count=7,book_title=NULL,book_id=?,chapter_index=?,char_offset=?')
+      .run(original.book_id,original.chapter_index,original.char_offset);
     for (const name of ['folders', 'book_meta', 'vocab_events', 'reading_sessions', 'bookmarks'] as const) {
       const values = Object.values(doc[name][0]);
       db.prepare('INSERT INTO ' + name + ' VALUES (' + values.map(() => '?').join(',') + ')').run(...values);
@@ -946,4 +957,15 @@ test('V1 WDStorage migration SQL keeps populated v1 state and accepts all JSON v
     assert.equal(db.prepare('PRAGMA integrity_check').get()?.integrity_check, 'ok');
     assert.deepEqual(parseNativeSync(serializeNativeSync(read())), doc);
   });
+});
+
+test('optional title survives either winner without changing backup', () => {
+  const a = envelope([{...word('tea','2'),book_title:'茶'}]);
+  const b = envelope([word('tea','5',later)]);
+  for (const [x,y] of [[a,b],[b,a]]) {
+    const result = mergeNativeSync(x,y);
+    assert.equal(result.merged.vocab[0].book_title,'茶');
+    assert.equal(result.backup.vocab[0].book_title,x.vocab[0].book_title);
+  }
+  for (const title of ['a\0b','\ud800',42]) assert.throws(()=>envelope([{...word('tea','2'),book_title:title}]));
 });

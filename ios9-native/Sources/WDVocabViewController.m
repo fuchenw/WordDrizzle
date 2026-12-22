@@ -239,6 +239,8 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
 @property (nonatomic, strong) UILabel *briefLabel;
 @property (nonatomic) NSInteger theme;
 @property (nonatomic) BOOL night;
+@property (nonatomic) NSUInteger expandGeneration;
+@property (nonatomic, strong) NSCache<NSString *, NSString *> *answers;
 @property (nonatomic, copy) NSString *expandedKey;
 @property (nonatomic, copy) NSString *definition;
 @property (nonatomic, strong) NSOperationQueue *searchQueue;
@@ -353,6 +355,8 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
     self.briefQueue.qualityOfService = NSQualityOfServiceUserInitiated;
     self.dictionaries = [[NSCache alloc] init];
     self.dictionaries.countLimit = 3;
+    self.answers = [NSCache new];
+    self.answers.countLimit = 32;
     self.briefCache = [NSMutableDictionary dictionary];
     self.pendingBriefKeys = [NSMutableSet set];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(dictionaryCatalogChanged:)
@@ -371,6 +375,8 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
 }
 
 - (void)invalidateBriefCache {
+    [self conceal];
+    [self.answers removeAllObjects];
     ++self.briefGeneration;
     [self.briefQueue cancelAllOperations];
     [self.briefCache removeAllObjects];
@@ -556,6 +562,7 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
 }
 
 - (void)conceal {
+    self.expandGeneration++;
     self.expandedKey = nil;
     self.definition = nil;
 }
@@ -681,20 +688,6 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
             (unsigned long)self.visibleRows.count];
 }
 
-// Main-thread handles only for tap-to-reveal definitions in quiz mode.
-// Scrolling cells read exclusively from the background-populated briefCache.
-- (WDStorage *)dictionaryForBook:(NSString *)bookID {
-    NSString *key = self.catalog[bookID] ? bookID : @"sample";
-    WDStorage *source = [self.dictionaries objectForKey:key];
-    if (!source) {
-        source = [[WDStorage alloc] initWithBookURL:self.catalog[key][@"bookURL"] error:NULL];
-        if (![key isEqualToString:@"sample"] && ![source.bookID isEqualToString:key])
-            return [self dictionaryForBook:@""];
-        if (source) [self.dictionaries setObject:source forKey:key];
-    }
-    return source;
-}
-
 - (void)enqueueBriefPrefetchStartingAtRow:(NSUInteger)startRow {
     if (startRow >= self.visibleRows.count) return;
     NSUInteger endRow = MIN(self.visibleRows.count, startRow + 32u);
@@ -751,7 +744,8 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
     NSString *bookID = [row[@"book_id"] isKindOfClass:[NSString class]] ? row[@"book_id"] : @"";
     BOOL expanded = self.quiz.on && [key isEqualToString:self.expandedKey];
     BOOL showBrief = !self.quiz.on || (self.showBrief.on && !expanded);
-    NSString *title = self.catalog[bookID][@"title"];
+    NSString *title = WDReviewText(row[@"book_title"]);
+    if (!title.length) title = self.catalog[bookID][@"title"];
     NSString *sentence = WDReviewText(row[@"context_sentence"]);
     cell.accessibilityIdentifier = [NSString stringWithFormat:@"wd.vocab.row.%ld", (long)path.row];
     cell.word.text = key;
@@ -868,15 +862,49 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
         return;
     }
     NSString *key = row[@"word_key"];
-    if ([self.expandedKey isEqualToString:key]) {
-        [self conceal];
-    } else {
-        self.expandedKey = key;
-        WDStorage *storage = [self dictionaryForBook:WDReviewText(row[@"book_id"])];
-        self.definition = WDReviewDefinition([storage definitionsForWord:key].firstObject);
+    NSMutableArray *paths = [NSMutableArray arrayWithObject:path];
+    NSString *previous = self.expandedKey;
+    [self conceal];
+    if (previous && ![previous isEqual:key]) {
+        NSUInteger old = [self.visibleRows indexOfObjectPassingTest:^BOOL(NSDictionary *item, NSUInteger i, BOOL *stop) {
+            return [item[@"word_key"] isEqual:previous];
+        }];
+        if (old != NSNotFound) [paths addObject:[NSIndexPath indexPathForRow:old inSection:path.section]];
     }
-    [tableView reloadData];
-    if (self.expandedKey) [tableView scrollToRowAtIndexPath:path atScrollPosition:UITableViewScrollPositionNone animated:YES];
+    NSString *book = WDReviewText(row[@"book_id"]);
+    NSString *cacheKey = WDVocabBriefCacheKey(book, key);
+    NSString *hit = [self.answers objectForKey:cacheKey];
+    if (![previous isEqual:key]) {
+        self.expandedKey = key;
+        self.definition = hit ?: @"正在查词…";
+    }
+    [tableView reloadRowsAtIndexPaths:paths withRowAnimation:UITableViewRowAnimationNone];
+    if (!self.expandedKey || hit) return;
+    NSUInteger generation = self.expandGeneration;
+    NSDictionary *catalog = self.catalog;
+    NSCache *handles = self.dictionaries;
+    __weak typeof(self) weakSelf = self;
+    [self.queue addOperationWithBlock:^{
+        NSString *source = catalog[book] ? book : @"sample";
+        WDStorage *storage = [handles objectForKey:source];
+        if (!storage) {
+            storage = [[WDStorage alloc] initWithBookURL:catalog[source][@"bookURL"] error:NULL];
+            if (![source isEqual:@"sample"] && ![storage.bookID isEqual:source]) {
+                source = @"sample";
+                storage = [[WDStorage alloc] initWithBookURL:nil error:NULL];
+            }
+            if (storage) [handles setObject:storage forKey:source];
+        }
+        NSString *answer = WDReviewDefinition([storage definitionsForWord:key].firstObject);
+        [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+            WDVocabViewController *review = weakSelf;
+            if (!review || generation != review.expandGeneration || ![review.expandedKey isEqual:key] ||
+                (NSUInteger)path.row >= review.visibleRows.count || ![review.visibleRows[path.row][@"word_key"] isEqual:key]) return;
+            [review.answers setObject:answer forKey:cacheKey];
+            review.definition = answer;
+            [review.tableView reloadRowsAtIndexPaths:@[path] withRowAnimation:UITableViewRowAnimationNone];
+        }];
+    }];
 }
 
 - (void)openRow:(NSDictionary *)row {

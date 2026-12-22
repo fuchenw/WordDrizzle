@@ -140,7 +140,9 @@ extern NSString * const WDDictionaryCatalogChangedNotification;
 // Explicit lookup only, never inline decoration. Unrated counts remain local
 // until the word first receives a real rating, including via import.
 - (BOOL)recordLookupForWord:(NSString *)word;
-// Canonical phrase keys in the reader viewport: 1–5, with w/i only on explicit opt-in.
+// Reader-owned index. Refresh after returning from an import or vocabulary review.
+- (NSDictionary<NSString *, NSArray<NSDictionary *> *> *)phraseIndex;
+- (void)invalidatePhraseIndex;
 - (NSDictionary<NSString *, NSString *> *)ratingsForPhraseKeys:(NSArray<NSString *> *)keys includeHiddenRatings:(BOOL)includeHiddenRatings;
 - (BOOL)saveRating:(NSString *)rating
            forWord:(NSString *)word

@@ -22,6 +22,8 @@ NS_ASSUME_NONNULL_BEGIN
                          usingBlock:(void (^)(NSUInteger displayIndex, NSString *assetID, CGRect frame))block;
 
 /// Point is in UITextView's own coordinates, as returned by locationInView:.
+- (NSUInteger)characterIndexClosestToPoint:(CGPoint)point inTextView:(UITextView *)view;
+- (nullable NSString *)normalizedPhraseKeyForRange:(NSRange)range;
 - (NSRange)wordRangeAtPoint:(CGPoint)point inTextView:(UITextView *)textView;
 - (NSRange)wordRangeAtUTF16Index:(NSUInteger)index;
 - (nullable NSString *)wordKeyForRange:(NSRange)range;

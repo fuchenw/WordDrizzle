@@ -151,7 +151,9 @@ static BOOL WDValidRow(NSDictionary *row, NSString *table)
     id null = [NSNull null];
     if ([table isEqualToString:@"vocab"]) {
         id count = row[@"lookup_count"];
-        if (row.count != (count ? 8 : 7) || (count && !WDUnsignedInteger(count)) ||
+        id title = row[@"book_title"];
+        if ((title && title != null && !WDValidText(title)) ||
+            row.count != (count ? 8u : 7u) + (title ? 1u : 0u) || (count && !WDUnsignedInteger(count)) ||
             !WDUnsignedInteger(row[@"updated_at"]) || !WDCanonicalWord(row[@"word_key"]) ||
             !WDRating(row[@"rating"]) ||
             (row[@"context_sentence"] != null && !WDValidText(row[@"context_sentence"]))) return NO;
@@ -469,9 +471,10 @@ static NSArray *WDMergeHistory(NSArray *local, NSArray *incoming)
 
 static NSDictionary *WDWithCount(NSDictionary *row, long long count)
 {
-    if (row[@"lookup_count"] && [row[@"lookup_count"] longLongValue] == count) return row;
+    if (row[@"book_title"] && row[@"lookup_count"] && [row[@"lookup_count"] longLongValue] == count) return row;
     NSMutableDictionary *copy = [row mutableCopy];
     copy[@"lookup_count"] = @(count);
+    copy[@"book_title"] = row[@"book_title"] ?: NSNull.null;
     return [copy copy];
 }
 
@@ -502,7 +505,17 @@ static NSDictionary *WDPlan(NSDictionary *local, NSDictionary *incoming)
                 // differences are not rating/anchor conflicts.
                 long long count = MAX([old[@"lookup_count"] longLongValue], [row[@"lookup_count"] longLongValue]);
                 candidate = WDWithCount(row, count);
-                if (old) old = WDWithCount(old, count);
+                if (old) {
+                    old = WDWithCount(old, count);
+                    if (old[@"book_title"] == NSNull.null || candidate[@"book_title"] == NSNull.null) {
+                        id title = old[@"book_title"] == NSNull.null ? candidate[@"book_title"] : old[@"book_title"];
+                        NSMutableDictionary *a = [old mutableCopy], *b = [candidate mutableCopy];
+                        a[@"book_title"] = title;
+                        b[@"book_title"] = title;
+                        old = a;
+                        candidate = b;
+                    }
+                }
             }
             if (!old || [old isEqualToDictionary:candidate]) { byKey[key] = candidate; continue; }
             long long a = [old[clock] longLongValue], b = [candidate[clock] longLongValue];
@@ -743,8 +756,8 @@ static BOOL WDIsLearningRating(id rating)
             long long lookupCount = [row[@"lookup_count"] longLongValue];
             NSString *brief = [wordKey isKindOfClass:[NSString class]] ? briefs[wordKey] : nil;
             id bid = row[@"book_id"];
-            NSString *bookTitle = @"";
-            if ([bid isKindOfClass:[NSString class]]) {
+            NSString *bookTitle = [row[@"book_title"] isKindOfClass:[NSString class]] ? row[@"book_title"] : @"";
+            if (!bookTitle.length && [bid isKindOfClass:[NSString class]]) {
                 NSString *bookKey = (NSString *)bid;
                 if (bookKey.length) {
                     bookTitle = bookTitles[bookKey] ?: (bookKey.length >= 8 ? [bookKey substringToIndex:8] : bookKey);

@@ -1,7 +1,7 @@
 # T06 [P1]：阅读器、书架、生词本高频体验与健壮性打磨
 
 - **优先级**：P1（高频日常阅读与书库管理体验修复）
-- **状态**：OPEN
+- **状态**：DONE
 - **目标文件**：`ios9-native/Sources/WDReaderViewController.m`、`ios9-native/Sources/WDBookshelfViewController.m`、`ios9-native/Sources/WDStorage.h/.m`、`ios9-native/Sources/WDGlossLayoutManager.m`、`ios9-native/Sources/WDDictionaryUI.m`、`ios9-native/Sources/WDBookInbox.m`、`ios9-native/Sources/WDBookMedia.m`、`ios9-native/Sources/WDVocabViewController.m`、`ios9-native/Sources/WDReaderNavigator.m`
 
 ## 1. 问题描述与源码依据

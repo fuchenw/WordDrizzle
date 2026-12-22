@@ -40,6 +40,9 @@ extern NSString * const WDDictionaryCatalogChangedNotification;
 // A catalog row can also include progressFraction and vocabRate (both 0…1),
 // coverCached, coverAssetID (imported V4 books), and folderID. Missing or unresolved folder IDs belong to the root.
 + (NSArray<NSDictionary<NSString *, id> *> *)bookCatalogWithError:(NSError * _Nullable * _Nullable)error;
+// Scan books/ root and valid direct subdirectories for a verified book with
+// the given 64-char hex bookID. Returns the canonical file URL or nil.
++ (nullable NSURL *)existingBookURLForBookID:(NSString *)bookID;
 
 // Shelf worker only. Fresh, bounded sample per explicit request, never a full-book
 // claim. Returns English token count, candidate count and the durable 0…1 rate.
@@ -61,6 +64,12 @@ extern NSString * const WDDictionaryCatalogChangedNotification;
            bookURL:(nullable NSURL *)bookURL
         toFolderID:(nullable NSString *)folderID
              error:(NSError * _Nullable * _Nullable)error;
+// Permanently remove a verified external book file under books/ root or a valid
+// direct subdirectory, and delete its book_meta row while keeping learned vocab
+// and review history intact. Never deletes the bundled sample book.
++ (BOOL)deleteBookID:(NSString *)bookID
+             bookURL:(NSURL *)bookURL
+               error:(NSError * _Nullable * _Nullable)error;
 
 - (nullable instancetype)initWithBookURL:(nullable NSURL *)bookURL
                                   error:(NSError * _Nullable * _Nullable)error NS_DESIGNATED_INITIALIZER;

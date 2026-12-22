@@ -174,13 +174,13 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
     self.rate.backgroundColor = [WDAccent(night) colorWithAlphaComponent:0.08];
     self.rate.accessibilityIdentifier = [NSString stringWithFormat:@"wd.shelf.estimate.%ld", (long)index];
     self.progress.textColor = self.move.tintColor = WDAccent(night);
-    self.move.hidden = folder || !movable;
+    self.move.hidden = folder || (!movable && !row[@"bookURL"]);
     self.move.accessibilityIdentifier = [NSString stringWithFormat:@"wd.shelf.move.%ld", (long)index];
-    self.move.accessibilityLabel = [NSString stringWithFormat:@"移动《%@》", row[@"title"] ?: @""];
+    self.move.accessibilityLabel = [NSString stringWithFormat:@"移动或删除《%@》", row[@"title"] ?: @""];
     NSMutableArray *actions = [NSMutableArray array];
     if (!folder) [actions addObject:[[UIAccessibilityCustomAction alloc] initWithName:@"抽样预估生词率"
         target:self selector:@selector(estimateFromVoiceOver:)]];
-    if (!self.move.hidden) [actions addObject:[[UIAccessibilityCustomAction alloc] initWithName:@"移动到文件夹"
+    if (!self.move.hidden) [actions addObject:[[UIAccessibilityCustomAction alloc] initWithName:@"移动或删除书籍"
         target:self selector:@selector(moveFromVoiceOver:)]];
     self.accessibilityCustomActions = actions;
     if (folder) {
@@ -208,7 +208,7 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
         self.accessibilityIdentifier = [NSString stringWithFormat:@"wd.shelf.book.%ld", (long)index];
         self.accessibilityLabel = [NSString stringWithFormat:@"打开《%@》，%@，%@，%@",
             self.titleLine.text, self.author.text, self.progress.text, label];
-        self.accessibilityHint = movable ? @"双击阅读，也可使用移动操作" : @"双击阅读";
+        self.accessibilityHint = !self.move.hidden ? @"双击阅读，长按可移动或删除" : @"双击阅读";
     }
 }
 @end
@@ -441,8 +441,8 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
     __weak WDBookshelfViewController *weakSelf = self;
     [self.uiQueryQueue addOperationWithBlock:^{
         NSError *error = nil;
-        NSArray *folders = [WDStorage shelfFoldersWithError:NULL];
         NSArray *rows = [WDStorage bookCatalogWithError:&error] ?: @[];
+        NSArray *folders = [WDStorage shelfFoldersWithError:NULL];
         NSString *note = error.localizedDescription;
         if (!folders) note = @"无法读取文件夹，暂时显示全部书籍。";
         else if (!note && !rows.count) note = @"没有可打开的书，请检查书库后刷新。";
@@ -495,7 +495,7 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
     self.create.hidden = selected != nil;
     self.note.text = self.shelfNote ?: (selected && !books.count ?
         @"此文件夹暂无图书，返回书架后长按一本书即可移入。" :
-        [NSString stringWithFormat:@"%@ 本书 · 长按书籍可移动到文件夹",
+        [NSString stringWithFormat:@"%@ 本书 · 长按书籍可移动或删除",
             @(selected ? books.count : self.books.count)]);
     [self.view setNeedsLayout];
     [self.grid reloadData];
@@ -656,7 +656,8 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
                 shelf.books = books;
                 [shelf reloadFolder:shelf.currentFolder[@"folderID"]];
                 NSString *rule = [result[@"level"] integerValue] ?
-                    [NSString stringWithFormat:@"未评且超出 %@ 或无词频", result[@"level"]] : @"未评均计入（门槛：全部）";
+                    [NSString stringWithFormat:@"未评且超出 %@ 或无词频", result[@"level"]] :
+                    [NSString stringWithFormat:@"门槛为全部，按 %@ 基准并排除基础功能词", result[@"threshold"] ?: @2000];
                 note = [NSString stringWithFormat:@"抽样 %@ 词次，预估生词 %@ 次。计入 1–4 级、%@；不计 5/w/i。",
                     result[@"total"], result[@"candidates"], rule];
             }
@@ -672,32 +673,72 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
     [self offerMoveAtPoint:[sender convertPoint:CGPointMake(27, 22) toView:self.grid]];
 }
 
+- (void)confirmDeleteBook:(NSDictionary *)book {
+    if (self.busy || self.presentedViewController || !book[@"bookID"] || !book[@"bookURL"]) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:
+        [NSString stringWithFormat:@"删除《%@》？", book[@"title"]]
+        message:@"将移除书库文件，已学词条与复习记录保留。"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    __weak WDBookshelfViewController *weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"删除书籍" style:UIAlertActionStyleDestructive
+        handler:^(UIAlertAction *action) {
+            WDBookshelfViewController *shelf = weakSelf;
+            if (!shelf || shelf.busy) return;
+            [shelf setShelfBusy:YES];
+            NSString *bookID = book[@"bookID"];
+            NSURL *bookURL = book[@"bookURL"];
+            [shelf.uiQueryQueue addOperationWithBlock:^{
+                NSError *error = nil;
+                BOOL success = [WDStorage deleteBookID:bookID bookURL:bookURL error:&error];
+                NSString *message = error.localizedDescription ?: @"未能删除书籍，请刷新书架后重试。";
+                [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+                    WDBookshelfViewController *owner = weakSelf;
+                    if (!owner) return;
+                    [owner setShelfBusy:NO];
+                    [owner refreshShelf];
+                    if (!success) [owner showNotice:@"未能删除书籍" message:message];
+                }];
+            }];
+        }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
 - (void)offerMoveAtPoint:(CGPoint)point {
-    if (self.busy || !self.foldersAvailable || self.presentedViewController ||
+    if (self.busy || self.presentedViewController ||
         self.navigationController.topViewController != self) return;
     NSIndexPath *index = [self.grid indexPathForItemAtPoint:point];
     if (!index || (NSUInteger)index.item >= self.rows.count) return;
     NSDictionary *book = self.rows[index.item];
     if (!book[@"bookID"]) return;
-    if (!self.folders.count) {
-        [self showNotice:@"还没有文件夹" message:@"请先点右上角「新建文件夹」，再选择要移动的书。"];
+    if (!book[@"bookURL"]) {
+        [self showNotice:@"内置示例书无法移动或删除"
+                 message:@"内置示例书没有独立文件，无法移入书架子目录或删除。请先导入本地书籍后再管理。"];
         return;
     }
+    BOOL canMove = self.foldersAvailable && (self.folders.count || self.currentFolder);
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:
-        [NSString stringWithFormat:@"移动《%@》", book[@"title"]] message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+        [NSString stringWithFormat:@"%@《%@》", canMove ? @"管理" : @"", book[@"title"]]
+        message:nil preferredStyle:UIAlertControllerStyleActionSheet];
     __weak WDBookshelfViewController *weakSelf = self;
-    void (^addDestination)(NSString *, NSString *) = ^(NSString *title, NSString *key) {
-        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            [weakSelf performFolderChange:^BOOL(NSError **error) {
-                return [WDStorage moveBookID:book[@"bookID"] bookURL:book[@"bookURL"] toFolderID:key error:error];
-            }];
-        }]];
-    };
-    if (self.currentFolder) addDestination(@"移回书架", nil);
-    for (NSDictionary *folder in self.folders) {
-        if (![folder[@"folderID"] isEqualToString:self.currentFolder[@"folderID"]])
-            addDestination([@"移入 · " stringByAppendingString:folder[@"name"]], folder[@"folderID"]);
+    if (canMove) {
+        void (^addDestination)(NSString *, NSString *) = ^(NSString *title, NSString *key) {
+            [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                [weakSelf performFolderChange:^BOOL(NSError **error) {
+                    return [WDStorage moveBookID:book[@"bookID"] bookURL:book[@"bookURL"] toFolderID:key error:error];
+                }];
+            }]];
+        };
+        if (self.currentFolder) addDestination(@"移回书架", nil);
+        for (NSDictionary *folder in self.folders) {
+            if (![folder[@"folderID"] isEqualToString:self.currentFolder[@"folderID"]])
+                addDestination([@"移入 · " stringByAppendingString:folder[@"name"]], folder[@"folderID"]);
+        }
     }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"删除书籍" style:UIAlertActionStyleDestructive
+        handler:^(UIAlertAction *action) {
+            [weakSelf confirmDeleteBook:book];
+        }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     sheet.popoverPresentationController.sourceView = self.grid;
     sheet.popoverPresentationController.sourceRect = CGRectMake(point.x, point.y, 1, 1);

@@ -3,6 +3,10 @@
 
 NSString * const WDGlossAttributeName = @"WordDrizzle.Gloss";
 
+@interface WDGlossLayoutManager ()
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSValue *> *sizeCache;
+@end
+
 @implementation WDGlossLayoutManager
 
 - (instancetype)init {
@@ -11,6 +15,7 @@ NSString * const WDGlossAttributeName = @"WordDrizzle.Gloss";
         _showsGloss = YES;
         _glossFont = [UIFont systemFontOfSize:12];
         _glossColor = [UIColor darkGrayColor];
+        _sizeCache = [NSMutableDictionary dictionary];
     }
     return self;
 }
@@ -29,6 +34,7 @@ NSString * const WDGlossAttributeName = @"WordDrizzle.Gloss";
 - (void)setGlossFont:(UIFont *)glossFont {
     if (!glossFont || [_glossFont isEqual:glossFont]) return;
     _glossFont = glossFont;
+    [self.sizeCache removeAllObjects];
     [self refreshGlossDisplay];
 }
 
@@ -103,9 +109,18 @@ NSString * const WDGlossAttributeName = @"WordDrizzle.Gloss";
             if (!font) continue;
             CGFloat baseline = CGRectGetMinY(fragment) + [self locationForGlyphAtIndex:glyphs.location].y;
             CGFloat y = ceil(baseline - font.descender + 1);
-            CGSize size = [label sizeWithAttributes:style];
+            CGSize size;
+            NSValue *cachedSize = self.sizeCache[label];
+            if (cachedSize) {
+                size = [cachedSize CGSizeValue];
+            } else {
+                size = [label sizeWithAttributes:style];
+                if (self.sizeCache.count >= 1024) [self.sizeCache removeAllObjects];
+                self.sizeCache[label] = [NSValue valueWithCGSize:size];
+            }
             CGFloat width = ceil(size.width), height = ceil(size.height);
             CGFloat x = CGRectGetMidX(bounds) - width * 0.5;
+            if (x < minX && nextX == minX) x = minX;
             if (width <= 0 || height <= 0 || x < nextX || x + width > maxX) continue;
             // The last fragment can omit trailing spacing; its inset is reserved
             // by the reader. Otherwise never intrude into the following line.

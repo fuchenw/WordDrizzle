@@ -103,6 +103,15 @@ static void WDRemember(NSString *key, UIImage *image)
 + (void)clearThumbnails:(NSNotification *)notification
 {
     [WDThumbnails removeAllObjects];
+    // Mutate WDRecency solely on WDImageQueue to preserve single-thread access.
+    [WDImageQueue addOperationWithBlock:^{
+        for (NSUInteger index = WDRecency.count; index > 0; --index) {
+            NSString *key = WDRecency[index - 1];
+            if (![WDThumbnails objectForKey:key]) {
+                [WDRecency removeObjectAtIndex:index - 1];
+            }
+        }
+    }];
 }
 
 + (NSArray<NSDictionary *> *)placementsInStorage:(WDStorage *)storage chapter:(NSInteger)chapter
@@ -139,7 +148,7 @@ static void WDRemember(NSString *key, UIImage *image)
                 }
             }
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (!task.cancelled) completion(image);
+                if (!task.cancelled && completion) completion(image);
             });
         }
     }];

@@ -1669,13 +1669,16 @@ static NSString *WDDefinition(NSDictionary *entry) {
     if (!key) {
         // A real word always wins, even inside the 15% edge zones.
         BOOL hadLookup = !self.lookupCard.hidden;
-        if (hadLookup) [self hideLookup];
+        if (hadLookup) {
+            [self hideLookup];
+            return;
+        }
         CGRect bounds = self.reader.bounds;
         CGFloat x = point.x - CGRectGetMinX(bounds);
         CGFloat width = CGRectGetWidth(bounds);
         if (self.tapPaging && width > 0 && (x <= width * 0.15 || x >= width * 0.85))
             [self turnPageForward:x >= width * 0.85];
-        else if (!hadLookup)
+        else
             [self showImmersiveReader:!self.immersive];
         return;
     }

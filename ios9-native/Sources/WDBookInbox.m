@@ -107,17 +107,58 @@ static BOOL WDInboxInstalled(NSURL *books, NSString *name) {
     NSString *problem = nil;
     NSUInteger failures = 0;
     // Bound each serial pass so shelf actions are not starved by a large
-    // incoming batch. Rotate past failed files on the next refresh.
-    NSString *cursor = @"wd.inbox.pendingOffset";
-    NSUInteger attempts = MIN(incoming.count, 16u);
-    NSUInteger offset = !url && incoming.count ? [defaults integerForKey:cursor] % incoming.count : 0;
+    // incoming batch. Track failed file stamps instead of a shifting array
+    // index so new or edited files are prioritized deterministically.
+    NSString *failedKey = @"wd.inbox.failedStamps";
+    NSUInteger maxFailedStamps = 512;
+    NSMutableOrderedSet<NSString *> *failedStamps = [NSMutableOrderedSet orderedSet];
+    NSArray *savedFailed = url ? nil : [defaults arrayForKey:failedKey];
+    for (id item in savedFailed) {
+        if ([item isKindOfClass:[NSString class]] && ((NSString *)item).length && failedStamps.count < maxFailedStamps)
+            [failedStamps addObject:item];
+    }
+    NSMutableOrderedSet<NSString *> *nextFailed = [NSMutableOrderedSet orderedSet];
+    NSArray<NSURL *> *queue = incoming;
+    if (!url && incoming.count) {
+        NSMutableArray<NSDictionary *> *fresh = [NSMutableArray array];
+        NSMutableArray<NSDictionary *> *retrying = [NSMutableArray array];
+        for (NSURL *file in incoming) {
+            NSString *stamp = WDInboxStamp(file);
+            if (!stamp) continue;
+            NSDictionary *entry = @{@"url": file, @"name": file.lastPathComponent ?: @"", @"stamp": stamp};
+            if ([failedStamps containsObject:stamp]) {
+                [nextFailed addObject:stamp];
+                [retrying addObject:entry];
+            } else {
+                [fresh addObject:entry];
+            }
+        }
+        NSComparator byName = ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            NSString *nameA = a[@"name"];
+            NSString *nameB = b[@"name"];
+            NSComparisonResult r = [nameA localizedCaseInsensitiveCompare:nameB];
+            if (r != NSOrderedSame) return r;
+            r = [nameA compare:nameB];
+            if (r != NSOrderedSame) return r;
+            NSString *stampA = a[@"stamp"];
+            NSString *stampB = b[@"stamp"];
+            return [stampA compare:stampB];
+        };
+        [fresh sortUsingComparator:byName];
+        [retrying sortUsingComparator:byName];
+        NSMutableArray<NSURL *> *ordered = [NSMutableArray arrayWithCapacity:fresh.count + retrying.count];
+        for (NSDictionary *entry in fresh) [ordered addObject:entry[@"url"]];
+        for (NSDictionary *entry in retrying) [ordered addObject:entry[@"url"]];
+        queue = ordered;
+    }
+    NSUInteger attempts = MIN(queue.count, 16u);
     for (NSUInteger i = 0; i < attempts; ++i) {
-        NSURL *source = incoming[(offset + i) % incoming.count];
+        NSURL *source = queue[i];
         @autoreleasepool {
             NSString *stamp = WDInboxStamp(source);
             if (!stamp) { ++failures; continue; }
             NSString *name = source.lastPathComponent;
-            progress([@"正在导入 · " stringByAppendingString:name]);
+            if (progress) progress([@"正在导入 · " stringByAppendingString:name]);
             __block NSUInteger last = 0;
             NSError *error = nil;
             NSURL *output = [WDBookImporter importBookAtURL:source progress:^(NSUInteger done, NSUInteger total) {
@@ -126,24 +167,34 @@ static BOOL WDInboxInstalled(NSURL *books, NSString *name) {
                 if (percent < last + 5 && percent != 100) return;
                 if (percent == last) return;
                 last = percent;
-                progress([NSString stringWithFormat:@"正在导入 %@%% · %@", @(percent), name]);
+                if (progress) progress([NSString stringWithFormat:@"正在导入 %@%% · %@", @(percent), name]);
             } error:&error];
             if (!output) {
                 ++failures;
+                if (!url) {
+                    [nextFailed removeObject:stamp];
+                    [nextFailed addObject:stamp];
+                }
                 if (!problem) problem = error.localizedDescription;
             } else {
                 ++*count;
-                if (!url && [stamp isEqualToString:WDInboxStamp(source)] && WDInboxInstalled(books, output.lastPathComponent))
-                    receipts[stamp] = output.lastPathComponent;
+                if (!url) {
+                    [nextFailed removeObject:stamp];
+                    if ([stamp isEqualToString:WDInboxStamp(source)] && WDInboxInstalled(books, output.lastPathComponent))
+                        receipts[stamp] = output.lastPathComponent;
+                }
             }
         }
     }
     if (!url) {
         if (![receipts isEqualToDictionary:saved ?: @{}]) [defaults setObject:receipts forKey:key];
-        [defaults setInteger:(attempts < incoming.count ? offset + failures : 0) forKey:cursor];
+        while (nextFailed.count > maxFailedStamps) [nextFailed removeObjectAtIndex:0];
+        if (nextFailed.count) [defaults setObject:nextFailed.array forKey:failedKey];
+        else [defaults removeObjectForKey:failedKey];
+        [defaults removeObjectForKey:@"wd.inbox.pendingOffset"];
     }
-    if (attempts < incoming.count) return [NSString stringWithFormat:@"已入库 %@ 本，失败 %@ 本；还有 %@ 本待处理，请刷新继续。",
-        @(*count), @(failures), @(incoming.count - attempts)];
+    if (attempts < queue.count) return [NSString stringWithFormat:@"已入库 %@ 本，失败 %@ 本；还有 %@ 本待处理，请刷新继续。",
+        @(*count), @(failures), @(queue.count - attempts)];
     if (failures) return [NSString stringWithFormat:@"已入库 %@ 本，%@ 本未导入：%@",
         @(*count), @(failures), problem ?: @"请检查文件。"];
     if (incomplete) return @"收件箱扫描未完成，请检查目录或分批放入文件。";

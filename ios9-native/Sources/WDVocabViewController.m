@@ -200,6 +200,7 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
 @property (nonatomic, strong) NSMutableSet<NSString *> *pendingBriefKeys;
 @property (nonatomic, copy) NSString *note;
 @property (nonatomic) BOOL busy;
+@property (nonatomic) CGFloat lastHeaderWidth;
 @end
 
 @implementation WDVocabViewController
@@ -258,6 +259,8 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
     self.hint = [[UILabel alloc] init];
     self.hint.font = [UIFont systemFontOfSize:14];
     self.hint.textColor = [UIColor darkGrayColor];
+    self.hint.numberOfLines = 0;
+    self.hint.lineBreakMode = NSLineBreakByWordWrapping;
     self.hint.text = @"点词条返回原文，点右侧调整评级。各组数量为全库统计。";
     UIStackView *tools = [[UIStackView alloc] initWithArrangedSubviews:@[controls, self.filter, self.hint]];
     tools.axis = UILayoutConstraintAxisVertical;
@@ -265,14 +268,22 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
     tools.translatesAutoresizingMaskIntoConstraints = NO;
     UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.tableView.bounds.size.width, 136)];
     [header addSubview:tools];
+    NSLayoutConstraint *controlsHeight = [controls.heightAnchor constraintEqualToConstant:44];
+    controlsHeight.priority = 999;
+    NSLayoutConstraint *filterHeight = [self.filter.heightAnchor constraintEqualToConstant:44];
+    filterHeight.priority = 999;
+    NSLayoutConstraint *toolsBottom = [tools.bottomAnchor constraintEqualToAnchor:header.bottomAnchor constant:-8];
+    toolsBottom.priority = 999;
     [NSLayoutConstraint activateConstraints:@[
         [tools.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:16],
         [tools.trailingAnchor constraintEqualToAnchor:header.trailingAnchor constant:-16],
         [tools.topAnchor constraintEqualToAnchor:header.topAnchor constant:4],
-        [controls.heightAnchor constraintEqualToConstant:44],
-        [self.filter.heightAnchor constraintEqualToConstant:44]
+        toolsBottom,
+        controlsHeight,
+        filterHeight
     ]];
     self.tableView.tableHeaderView = header;
+    [self updateHeaderLayoutForWidth:CGRectGetWidth(self.tableView.bounds) force:YES];
     self.queue = [[NSOperationQueue alloc] init];
     self.queue.maxConcurrentOperationCount = 1;
     self.queue.qualityOfService = NSQualityOfServiceUserInitiated;
@@ -316,6 +327,33 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
     };
     if ([NSThread isMainThread]) apply();
     else dispatch_async(dispatch_get_main_queue(), apply);
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self updateHeaderLayoutForWidth:CGRectGetWidth(self.tableView.bounds) force:NO];
+}
+
+- (void)updateHeaderLayoutForWidth:(CGFloat)width force:(BOOL)force {
+    UIView *header = self.tableView.tableHeaderView;
+    if (!header || width <= 0) return;
+    if (!force && fabs(width - self.lastHeaderWidth) < 0.5) return;
+    self.lastHeaderWidth = width;
+    self.hint.preferredMaxLayoutWidth = MAX(0, width - 32);
+    CGRect frame = header.frame;
+    frame.size.width = width;
+    header.frame = frame;
+    [header setNeedsLayout];
+    [header layoutIfNeeded];
+    CGSize target = CGSizeMake(width, UILayoutFittingCompressedSize.height);
+    CGFloat height = ceil([header systemLayoutSizeFittingSize:target
+                           withHorizontalFittingPriority:UILayoutPriorityRequired
+                                 verticalFittingPriority:UILayoutPriorityFittingSizeLevel].height);
+    if (height < 112) height = 112;
+    if (fabs(CGRectGetHeight(header.frame) - height) > 0.5 || fabs(CGRectGetWidth(header.frame) - width) > 0.5) {
+        header.frame = CGRectMake(0, 0, width, height);
+        self.tableView.tableHeaderView = header;
+    }
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -410,6 +448,7 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
     self.showBrief.enabled = self.quiz.on;
     self.hint.text = self.quiz.on ? @"点词条揭晓或收起答案，可直接改评。各组数量为全库统计。"
                                   : @"点词条返回原文，点右侧调整评级。各组数量为全库统计。";
+    [self updateHeaderLayoutForWidth:CGRectGetWidth(self.tableView.bounds) force:YES];
     [self conceal];
     [self.tableView reloadData];
 }

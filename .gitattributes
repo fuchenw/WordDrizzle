@@ -1,2 +1,3 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+ios9-native/layout/DEBIAN/preinst text eol=lf

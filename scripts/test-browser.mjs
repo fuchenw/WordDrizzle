@@ -31,7 +31,7 @@ try {
   await page.getByLabel('Back to library').click();
   await page.getByText('Data', { exact: true }).click();
   await page.getByText('Entries: 1').waitFor();
-  await page.locator('input[type=file]').setInputFiles({
+  await page.getByLabel('Import YAML/JSON').setInputFiles({
     name: 'words.yaml', mimeType: 'text/yaml', buffer: Buffer.from('words:\n  dogs: w\n  moon: 3')
   });
   await page.getByText('Entries: 2', { exact: true }).waitFor();

@@ -7,7 +7,7 @@
 
 ## 1. 总体架构与三端形态
 
-WordDrizzle 围绕同一套 **词汇评级模型（词频 `0–4` + 个人词书 `1–5 / w / i`）** 与 **跨端数据契约（SQLite + JSON v1/v2）**，演进出三条面向不同硬件与运行环境的客户端形态，共享离线预处理与自动化质检工具链：
+WordDrizzle 围绕同一套 **词汇评级模型（词频 `0–4` + 个人词书 `1–5 / w / i`）** 与 **跨端数据契约（SQLite + JSON v2）**，演进出三条面向不同硬件与运行环境的客户端形态，共享离线预处理与自动化质检工具链：
 
 | 端侧形态 | 对应分支 / 目录 | 目标环境 | 核心技术栈 | 本地持久化 | 典型定位 |
 | --- | --- | --- | --- | --- | --- |
@@ -31,7 +31,7 @@ WordDrizzle 围绕同一套 **词汇评级模型（词频 `0–4` + 个人词书
 │  • HTTP Range StarDict / 内嵌小词典│   │   • dictionaries/*.sqlite       │
 └───────────────────┬───────────────┘   └────────────────┬────────────────┘
                     │                                    │ 传书 / Open In / Wi-Fi HTTP
-                    │   跨端同步协议 JSON v1 / v2         ▼
+                    │   跨端同步协议 JSON v2              ▼
                     │   (services/nativeSync.ts ◄──► WDExchange.m)
                     │   & 个人词书 wordbook.yaml / CSV 导出
                     └────────────────────────► ┌──────────────────────────┐
@@ -89,7 +89,7 @@ WordDrizzle 围绕同一套 **词汇评级模型（词频 `0–4` + 个人词书
 | `dictionary.ts` | 按需拉取可选 `public/data/coca20000.json` 提供词频等级与简释，缺失时静默降级为空对象 |
 | `stardict.ts` | 32 位 StarDict 稀疏块索引解析器（每 128 词保留 1 个锚点，避免数百万词头撑爆内存），二分定位块后线性扫描；通过 HTTP `Range: bytes=...` 请求单条释义（静态服务器不支持 206 时回退全量缓存） |
 | `wordbook.ts` / `export.ts` | 简易 YAML（支持 `#` 注释）与 JSON 词书导入导出；单书生词 CSV（Anki 兼容）导出 |
-| `nativeSync.ts` | 跨端同步协议 JSON v1 / v2 的严格校验、重复键拦截、版本转换、快照冻结备份与无损合并引擎 |
+| `nativeSync.ts` | 跨端同步协议 JSON v2 的严格校验、重复键拦截、快照冻结备份与无损合并引擎（已废弃 JSON v1） |
 
 ### 3.3 核心阅读渲染与交互流
 
@@ -136,7 +136,7 @@ WordDrizzle 围绕同一套 **词汇评级模型（词频 `0–4` + 个人词书
 | **阅读器核心** | `WDReaderViewController.h/.m`, `WDTextLayout.h/.m`, `WDGlossLayoutManager.h/.m`, `WDReaderNavigator.h/.m` | TextKit 阅读引擎；`WDTextLayout` 负责纯文本视图、UTF-16 偏移映射（隔离图片附件占位符与真实正文偏移）、触点反查词边界、点击翻页偏移计算；`WDGlossLayoutManager` 继承 `NSLayoutManager`，在 `drawGlyphsForGlyphRange:atPoint:` 中按词基线绘制单行行间中文释义并做水平防重叠裁剪，**不向文本流插入任何字符**；`WDReaderNavigator` 负责目录、全文搜索（最多 100 命中）与书签跳转 |
 | **词典与查词** | `WDDictionaryUI.h/.m`, `WDOfflineSpeech.h/.m` | 双轨词典 UI：`WDDictionaryTabs` 展示多词典命中标签页，`WDStyledDefinition` 将可信/不可信 HTML 转为惰性 `NSAttributedString`（绝不执行脚本）；`WDOfflineSpeech` 封装单实例 `AVSpeechSynthesizer`，对英文字符做白名单过滤后朗读单词或原句节选 |
 | **生词本与统计** | `WDVocabViewController.h/.m`, `WDStatsViewController.h/.m` | 生词本搜索、按评级/顽固词（`lookup_count`）排序、抽认卡自测与回跳原书语境；`WDStatsViewController` 使用纯 `CoreGraphics` + `CAShapeLayer` 自绘 KPI 概览、7/30/90 天掌握趋势堆叠面积图、评级环形图与 12 周活跃热力图（完整 VoiceOver 无障碍支持） |
-| **设置与同步** | `WDSettingsViewController.h/.m`, `WDSettingsExchange.h/.m`, `WDExchange.h/.m` | 对齐 PC 端设置体系（词频门槛、三层开关、译文字号/颜色、双调色板与自定义 Hex、点击翻页/滚动模式、沉浸全屏）；`WDExchange` 实现严格 JSON v1/v2 导出、备份前置合并导入、PC `wordbook.yaml` 导入与单书/全量 CSV 导出 |
+| **设置与同步** | `WDSettingsViewController.h/.m`, `WDSettingsExchange.h/.m`, `WDExchange.h/.m` | 对齐 PC 端设置体系（词频门槛、三层开关、译文字号/颜色、双调色板与自定义 Hex、点击翻页/滚动模式、沉浸全屏）；`WDExchange` 实现严格 JSON v2 导出/导入（拒绝已废弃的 v1）、备份前置合并、PC `wordbook.yaml` 导入与单书/全量 CSV 导出 |
 | **直导与媒体** | `WDBookInbox.h/.m`, `WDBookImporter.h/.m`, `WDBookImportContent.h/.m`, `WDZipArchive.h/.m`, `WDBookMedia.h/.m`, `WDImagePreviewViewController.h/.m` | 基于 `libz` 的只读 ZIP 解包与分章流式入库（支持 EPUB 图文 / HTML / MD），生成标准 `WDCT` SQLite；`WDBookMedia` 通过单并发 `NSOperationQueue` + `ImageIO` 降采样（最长边上限 2048px）+ 24 MiB / 64 张 `NSCache` LRU 缓存 + SHA-256 资产校验防 OOM 与防污染；`WDImagePreviewViewController` 支持缩略图秒开与异步高清缩放预览 |
 | **局域网传书** | `WDWiFiTransferServer.h/.m`, `WDWiFiTransferInbox.h/.m` | 前台按需启停的纯 POSIX Socket HTTP/1.1 极简上传服务器：仅监听 `en0` 私有 IPv4，使用随机 URL Fragment 口令（`X-WD-Key` 常量时间比对）+ `Host`/`Origin` 校验，10 分钟自动超时；`WDWiFiTransferInbox` 以硬链接原子发布并自动分流：电子书入库、`WDDI` 词典入 `dictionaries/`（上限 16 本）、`wordbook.yaml`/`import.json` 需用户在 iPad 端二次确认后先备份再合并 |
 | **存储与诊断** | `WDStorage.h/.m`, `WDBenchLogger.h/.m` | 全量 SQLite 读写与校验中心（见第 6 节）；`WDBenchLogger` 仅在启动环境变量 `WD_NATIVE_BENCH=1` 时记录 `launch/lookup/page/chapter` 耗时，不输出用户隐私 |
@@ -167,9 +167,9 @@ WordDrizzle 围绕同一套 **词汇评级模型（词频 `0–4` + 个人词书
 - **文本定位锚点**：跨端统一采用 `(book_id, chapter_index, char_offset)`，其中 `char_offset` 按 **UTF-16 代码单元**计算（章节内段落以单个 `\n` 拼接，每章从 0 起算），与 JavaScript 字符串索引及 iOS TextKit `NSRange` 天然对齐。
 - **词条规范化（`word_key`）**：`NFC → trim → lowercase → NFC`，评级严格限定为 `'1' | '2' | '3' | '4' | '5' | 'w' | 'i'`。
 
-### 6.3 跨端交换协议（JSON v1 / v2）
+### 6.3 跨端交换协议（JSON v2，已废弃 JSON v1）
 
-由 `services/nativeSync.ts` 与 `ios9-native/Sources/WDExchange.m` 双向严格实现：
+由 `services/nativeSync.ts` 与 `ios9-native/Sources/WDExchange.m` 双向严格实现（仅接受 `format_version: 2`，明确拒绝 `format_version: 1`；SQLite `PRAGMA user_version = 1` 与 `book_id` `v1` 前缀不变）：
 
 - **确定性校验**：拒绝非法原型、缺失/多余字段、JSON 重复键、孤立 UTF-16 代理单元、NUL 字符、非法时间戳或不完整锚点（`book_id / chapter_index / char_offset` 必须全有或全无）。
 - **合并语义（`mergeNativeSync`）**：
@@ -195,7 +195,7 @@ WordDrizzle 围绕同一套 **词汇评级模型（词频 `0–4` + 个人词书
 | --- | --- |
 | `scripts/smoke-guard.mjs` | 隐私与静态红线守卫：拦截私密目录/个人书/词典/`.env` 入库；强校验 `ios9-native` 23 个模块文件清单、`Info.plist`（禁止权限声明/ATS/文件共享）、`Makefile`、`control`、`sample_content.sqlite` 固定 SHA-256 及 iOS 10+ 禁用 API 黑名单 |
 | `scripts/audit-ios9-deb.mjs` | 支持 `--source-only` 与 `--deb` 双模式：解析 `ar`/`tar`（不解压落盘防路径穿越）、校验 `md5sums`、`Info.plist`、薄 `arm64` Mach-O 头、`LC_VERSION_MIN_IPHONEOS = 9.0.0`、未定义符号/ObjC Selector 黑名单、以及 iOS 9 必需的 `ldid` SHA-1 Ad-hoc `CodeDirectory` 与逐页哈希封签 |
-| `services/__tests__/` | 单元测试：`core.test.ts`（设置事务、词书、词形、StarDict 稀疏索引）、`nativeSync.test.ts`（v1/v2 校验、合并、冲突与 SQLite 制库） |
+| `services/__tests__/` | 单元测试：`core.test.ts`（设置事务、词书、词形、StarDict 稀疏索引）、`nativeSync.test.ts`（JSON v2 校验/合并/冲突、拒绝 v1 与 SQLite 迁移/制库） |
 | `scripts/test-browser.mjs` / `test-ipad.mjs` / `bench-ipad.mjs` | Playwright Chromium / WebKit 端到端回归测试与无头微基准（验证触控状态机、Ghost Click 拦截、局部 DOM 刷新与存储隔离） |
 | `.github/workflows/ci.yml` | 手动全量校验：`smoke-guard` → `typecheck` → `npm test` → `npm run build` → `npm run build:ipad` |
 | `.github/workflows/ios9-native.yml` | 零 WSL 云端编译流水线：先跑 `source-only`（含 CRLF `control` 回归），再在 `ubuntu-latest` 拉取校验固定 SHA-256 的 Theos + LLVM 交叉工具链 + `ldid` + iPhoneOS 9.3 SDK（自动修补 `liblaunch.dylib` 悬空符号），编译 `arm64` `.deb` 并执行 `audit-ios9-deb.mjs` 后仅归档 `.deb`/`.sha256`/`build-audit.md` |
@@ -205,6 +205,6 @@ WordDrizzle 围绕同一套 **词汇评级模型（词频 `0–4` + 个人词书
 
 ## 8. 架构边界与已知限制
 
-1. **三端同步入口差异**：`services/nativeSync.ts` 已完整实现 JSON v1/v2 校验与合并引擎，iOS 9 原生端已内置导出与合并入口，PC Web 端当前通过 `Settings.tsx` 提供 YAML/JSON 词书导入导出，跨端进度合并目前通过离线 Node 脚本执行（详见 `docs/guides/ios9-native-build-and-sync.md`）。
+1. **三端同步入口差异**：`services/nativeSync.ts` 已完整实现 JSON v2 校验与合并引擎，iOS 9 原生端已内置 JSON v2 导出与合并入口，PC Web 端当前通过 `Settings.tsx` 提供 YAML/JSON 词书导入导出，跨端进度合并目前通过离线 Node 脚本执行（详见 `docs/guides/ios9-native-build-and-sync.md`）。
 2. **PC Web 与轻量版遗留存储**：PC Web 端 IndexedDB 沿用 `OpenDialectDB` 名称以兼容早期用户数据；`Library.tsx` 当前书籍去重键为 `${file.name}-${file.size}`，与原生端基于正文内容的 SHA-256 `book_id` 独立。
 3. **隐私与分发边界**：仓库不包含正式 `LICENSE`（对外表述为“源码公开，拟采用非商业许可”），且严禁提交任何个人电子书、大词典、学习状态库或 Apple SDK。

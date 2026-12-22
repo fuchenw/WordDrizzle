@@ -1,6 +1,6 @@
-# WordDrizzle 跨端 SQLite / JSON v1
+# WordDrizzle 跨端 SQLite / JSON v2
 
-N1 在单书内容库和个人状态库之外增加一份可选的共享词典，不改变单书表结构、书籍 ID 算法或 JSON v1。云端只用合成书和合成词条；个人书籍、词典、状态库与导出 JSON 不进入仓库或公开验收附件。以下是离线制库与原生端的接口约定，不代表已在 iPad 上安装或验证。
+N1 在单书内容库和个人状态库之外增加一份可选的共享词典，不改变单书表结构或书籍 ID 算法。自 N05 起，跨端 JSON 交换格式**仅保留 JSON v2（`format_version: 2`）并已废弃 JSON v1**；SQLite 的 `PRAGMA user_version = 1`、表名与 `book_id` 哈希前缀 `worddrizzle.epub-text.v1\n` 保持不变。云端只用合成书和合成词条；个人书籍、词典、状态库与导出 JSON 不进入仓库或公开验收附件。以下是离线制库与原生端的接口约定，不代表已在 iPad 上安装或验证。
 
 ## 原生端目录与读写边界
 
@@ -74,23 +74,25 @@ npm run test:sqlite
 
 `updated_at` 是非负整数 Unix 毫秒。词汇的句子可以为空，书籍、章节和字符偏移三个锚点必须全有或全无。进度另留从 0 开始的 `para_index`，供界面快速定位，不用来取代字符锚点。状态库不外键绑定可替换的内容库；若新内容库的书籍 ID 不匹配，不能误套旧书位置。
 
-## 交换格式 JSON v1
+## 交换格式 JSON v2（JSON v1 已废弃）
 
-顶层固定包含 `format_version: 1`、`exported_at`（UTC ISO 时间，末尾 Z）、`source_platform`（`web`、`ios9-native` 或 `ios9-html`）、`vocab` 和 `reading_progress`。两个数组沿用上表字段名；主键不可重复。书籍 ID 是 64 位小写十六进制。词汇键先 NFC 规范化，再去除首尾空白、转小写并再次 NFC；评级只用字符串 `1`–`5`、`w` 或 `i`。
+> **变更说明（N05）**：旧版跨端交换格式 **JSON v1（`format_version: 1`）已废弃并移除**。`WDExchange` 与 `services/nativeSync.ts` 现仅接受与导出 `format_version: 2`，导入 `format_version: 1` 会被明确拒绝（提示：`仅支持 WordDrizzle JSON v2 格式，不再兼容旧版 v1。`）且不会改写本地数据库。SQLite `PRAGMA user_version = 1`、`book_id` 前缀 `worddrizzle.epub-text.v1\n` 以及本地旧 `user_state.sqlite` 首次打开时的自动补表迁移逻辑保持不变。
 
-`validateNativeSync`、`parseNativeSync` 和 `serializeNativeSync` 服务于格式检查、解析和规范导出。错误格式、无效时间、不成对的 UTF-16 代理单元或不完整的词汇锚点会拒绝导入；不会截断或强制改写输入。
+顶层必填字段：`format_version: 2`、`exported_at`（UTC ISO 时间，末尾 Z）、`source_platform`（`web`、`ios9-native` 或 `ios9-html`）、`vocab` 和 `reading_progress`。`vocab` 与 `reading_progress` 沿用上表字段名；主键不可重复。书籍 ID 是 64 位小写十六进制。词汇键先 NFC 规范化，再去除首尾空白、转小写并再次 NFC；评级只用字符串 `1`–`5`、`w` 或 `i`。
 
-`mergeNativeSync(local, incoming)` 返回 `merged`、`backup`、`conflicts`，不直接写库或改传入对象。合并规则：
+`validateNativeSync`、`parseNativeSync` 和 `serializeNativeSync` 服务于格式检查、解析和规范导出。错误格式、旧版 `format_version: 1`、无效时间、不成对的 UTF-16 代理单元或不完整的词汇锚点会拒绝导入；不会截断或强制改写输入。
+
+`mergeNativeSync(local, incoming)` 返回 `merged`、`backup`、`conflicts`，不直接写库或改传入对象。核心合并规则：
 
 1. 匹配主键，较新的 `updated_at` 胜出。时间相同但记录不同保留本地；完全相同不产生冲突。
 2. 冲突包含表名、主键、原因、胜方和两侧记录。来源中缺失的记录不视为删除。
 3. 导入前的只读快照可用 `restoreNativeSync` 取回校验后的独立副本。接入界面或原生端时，应先持久化备份，再以事务保存合并结果。合并保留本地导出元数据，下一次导出由调用方标记新时间。
 
-## v0.6.0 增量：原生状态库与 JSON v2
+## v0.6.0 增量与 v2 扩展表
 
-这里的版本号指**交换格式**。旧 JSON v1 无需修改即可导入，不会更改词汇键、原句、书籍身份或 UTF-16 偏移口径。书库与词典库不参与个人状态迁移。原生端打开旧状态库时，在事务中补齐缺失的扩展表和 `vocab.lookup_count INTEGER DEFAULT 0`，不从旧评级猜测查词次数或历史事件。WDST 的 `PRAGMA user_version` 仍为 1；离线制书命令的 `--state` 只用于新库或旧版状态库，不要用它替换扩展后的个人库。
+这里的版本号指**交换格式**。书库与词典库不参与个人状态迁移。原生端打开旧本地 `user_state.sqlite` 时，仍在事务中自动补齐缺失的扩展表和 `vocab.lookup_count INTEGER DEFAULT 0`，不从旧评级猜测查词次数或历史事件。WDST 的 `PRAGMA user_version` 仍为 1；离线制书命令的 `--state` 只用于新库或旧版状态库，不要用它替换扩展后的个人库。
 
-JSON v2 保留上述五个顶层字段，将 `format_version` 设为数字 `2`。只有 v2 的 `vocab` 行可加 `lookup_count`（省略为 0）；`reading_progress` 不变。新增以下五个**可选顶层数组**，省略等价于空数组，不接受 `null` 表。每行必须恰好有列出的字段，括号注明的可空列也必须显式提供，数组内主键不得重复。
+JSON v2 的 `vocab` 行可加 `lookup_count`（省略为 0）；`reading_progress` 不变。包含以下五个**可选顶层数组**，省略等价于空数组，不接受 `null` 表。每行必须恰好有列出的字段，括号注明的可空列也必须显式提供，数组内主键不得重复。
 
 | 表 | 完整行，首列为主键 | 约束 |
 | --- | --- | --- |
@@ -100,8 +102,8 @@ JSON v2 保留上述五个顶层字段，将 `format_version` 设为数字 `2`�
 | `reading_sessions` | `id, book_id, date_key, duration_sec, chars_read` | 日期为真实公历日 `YYYY-MM-DD`（0001–9999），直接保存日键，不做时区换算 |
 | `bookmarks` | `bookmark_id, book_id, chapter_id, char_offset, note, created_at` | 书签 ID 为非空白字符串；章号从 0 起，章内 UTF-16 偏移；备注为文本或 null |
 
-评级、词汇键、书籍 ID 和文本沿用 v1 校验。所有计数、序号、偏移与行时间戳（Unix 毫秒）为非负安全整数（上限 `9007199254740991`）；两张历史表的自增 `id` 必须大于 0。不接收布尔值代替数字。书籍、文件夹或原词未同时出现，不删除或迁移已有锚点。
+评级、词汇键、书籍 ID 和文本校验规则保持严格。所有计数、序号、偏移与行时间戳（Unix 毫秒）为非负安全整数（上限 `9007199254740991`）；两张历史表的自增 `id` 必须大于 0。不接收布尔值代替数字。书籍、文件夹或原词未同时出现，不删除或迁移已有锚点。
 
-- **转换与备份**：`convertNativeSync(doc, 2)` 补齐空表与计数；显式 `convertNativeSync(doc, 1)` 仅导出 v1 可表达的字段，并不修改源文档。降级副本不能替代完整备份。合并双方都是 v1 时仍返回 v1，否则返回 v2；导入前的备份保留本地版本及该版本全部数据。
+- **导出与备份**：两端仅导出完整 JSON v2 文档，不再提供 JSON v1 降级导出、`convertNativeSync` 或 v1 合并路径；导入前备份始终保留本地完整 v2 数据。
 - **更新**：词汇与进度仍按 `updated_at` 取新，查词数独立取两端最大值，不求和、不单列为评级冲突。文件夹与书签按 `created_at`、书籍元数据按 `last_opened_at` 取新；时间相同保留本地。缺行不表示删除。
 - **历史**：各设备自增 ID 不全局唯一。逐表按除 ID 外的完整内容匹配，每条本地记录只抵消一条同内容输入；保留两端同内容记录数的较大值。按输入 ID 升序追加未匹配行；若 ID 已被占用，从两侧最大 ID 加 1 起重新编号，超过安全范围则整次拒绝。这样重复导入不会重复计时，同一文件内不同 ID 的同内容记录也不会被压成一条。没有跨设备唯一标识时，无法区分两端独立生成但内容完全相同的记录与同一记录的副本。

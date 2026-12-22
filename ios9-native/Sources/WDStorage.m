@@ -625,20 +625,18 @@ static BOOL WDStateNumber(id value)
 }
 
 // All SQL identifiers come from this fixed internal schema, never a JSON key.
-// The first field is the primary key. Keep the original v1 projection for sync.
-static NSArray *WDStateTables(BOOL v2)
+// The first field is the primary key.
+static NSArray *WDStateTables(void)
 {
-    return v2 ? @[@"vocab", @"reading_progress", @"folders", @"book_meta", @"vocab_events",
-                  @"reading_sessions", @"bookmarks"] : @[@"vocab", @"reading_progress"];
+    return @[@"vocab", @"reading_progress", @"folders", @"book_meta", @"vocab_events",
+             @"reading_sessions", @"bookmarks"];
 }
 
-static NSArray *WDStateFields(NSString *table, BOOL v2)
+static NSArray *WDStateFields(NSString *table)
 {
-    if ([table isEqual:@"vocab"]) {
-        NSArray *fields = @[@"word_key", @"rating", @"context_sentence", @"book_id", @"chapter_index",
-                            @"char_offset", @"updated_at"];
-        return v2 ? [fields arrayByAddingObject:@"lookup_count"] : fields;
-    }
+    if ([table isEqual:@"vocab"])
+        return @[@"word_key", @"rating", @"context_sentence", @"book_id", @"chapter_index",
+                 @"char_offset", @"updated_at", @"lookup_count"];
     if ([table isEqual:@"reading_progress"])
         return @[@"book_id", @"chapter_index", @"para_index", @"char_offset", @"updated_at"];
     if ([table isEqual:@"folders"]) return @[@"folder_id", @"name", @"sort_order", @"created_at"];
@@ -745,11 +743,11 @@ static NSArray *WDStateRows(sqlite3 *db, NSString *table, NSArray *fields)
     return status == SQLITE_DONE ? [rows copy] : nil;
 }
 
-static NSDictionary *WDReadState(sqlite3 *db, BOOL v2)
+static NSDictionary *WDReadState(sqlite3 *db)
 {
     NSMutableDictionary *state = [NSMutableDictionary dictionary];
-    for (NSString *table in WDStateTables(v2)) {
-        NSArray *rows = WDStateRows(db, table, WDStateFields(table, v2));
+    for (NSString *table in WDStateTables()) {
+        NSArray *rows = WDStateRows(db, table, WDStateFields(table));
         if (!rows) return nil;
         state[table] = rows;
     }
@@ -1264,18 +1262,14 @@ static NSUInteger WDCurrentLevel(void)
     return ok;
 }
 
-+ (nullable NSDictionary *)snapshotV2:(BOOL)v2 error:(NSError **)error
++ (nullable NSDictionary *)stateSnapshotWithError:(NSError **)error
 {
     if (error) *error = nil;
     NSURL *folder = WDLibrary();
-    sqlite3 *db = WDOpenState(folder, v2);
-    // No reader has opened yet on a fresh installation. Only the existing
-    // checked creation/migration path may initialize a missing learning DB.
-    if (!v2 && !db && WDKind([folder URLByAppendingPathComponent:@"user_state.sqlite"]) == WDMissing)
-        db = WDOpenState(folder, YES);
+    sqlite3 *db = WDOpenState(folder, YES);
     NSDictionary *state = nil;
     if (db && sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) == SQLITE_OK) {
-        state = WDReadState(db, v2);
+        state = WDReadState(db);
         if (!state || sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
             sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
             state = nil;
@@ -1286,21 +1280,11 @@ static NSUInteger WDCurrentLevel(void)
     return state;
 }
 
-+ (nullable NSDictionary *)stateSnapshotWithError:(NSError **)error
-{
-    return [self snapshotV2:NO error:error];
-}
-
-+ (nullable NSDictionary *)stateSnapshotV2WithError:(NSError **)error
-{
-    return [self snapshotV2:YES error:error];
-}
-
 + (NSArray<NSDictionary *> *)vocabularyWithError:(NSError **)error
 {
     if (error) *error = nil;
     sqlite3 *db = WDOpenState(WDLibrary(), YES);
-    NSArray *rows = db ? WDStateRows(db, @"vocab", WDStateFields(@"vocab", YES)) : nil;
+    NSArray *rows = db ? WDStateRows(db, @"vocab", WDStateFields(@"vocab")) : nil;
     sqlite3_close(db);
     if (!rows) WDStateError(error, 3, @"暂时无法读取生词本，请刷新后重试。");
     return rows;
@@ -1332,14 +1316,13 @@ static NSUInteger WDCurrentLevel(void)
         sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK) {
         // A reader may have saved between backup creation and the write lock.
         // Compare the raw snapshot from this storage layer, not a re-sorted wire document.
-        BOOL v2 = baseline[@"folders"] != nil;
-        NSDictionary *current = WDReadState(db, v2);
+        NSDictionary *current = WDReadState(db);
         if (![current isEqualToDictionary:baseline]) {
             WDStateError(error, 4, @"学习记录已变化或无法读取，请重新导入。");
         } else {
             ok = YES;
-            for (NSString *table in WDStateTables(v2)) {
-                ok = WDApplyRows(db, table, WDStateFields(table, v2), current[table], merged[table]);
+            for (NSString *table in WDStateTables()) {
+                ok = WDApplyRows(db, table, WDStateFields(table), current[table], merged[table]);
                 if (!ok) break;
             }
             // Imported ratings can make local-only counters eligible for v2.
@@ -1378,7 +1361,7 @@ static NSUInteger WDCurrentLevel(void)
         sqlite3_close(db);
         return @[];
     }
-    NSArray *folders = db ? WDStateRows(db, @"folders", WDStateFields(@"folders", YES)) : nil;
+    NSArray *folders = db ? WDStateRows(db, @"folders", WDStateFields(@"folders")) : nil;
     sqlite3_close(db);
     if (!folders) {
         WDStateError(error, 9, @"无法读取文件夹，暂时显示所有书籍。");

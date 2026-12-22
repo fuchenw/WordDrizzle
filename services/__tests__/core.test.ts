@@ -1,7 +1,16 @@
 import 'fake-indexeddb/auto';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { db, getUserSettings, setWordStatus, updateUserSettings } from '../db';
+import {
+  applyNativeSyncVocab,
+  db,
+  getLearningWordsByBook,
+  getUserSettings,
+  setWordStatus,
+  syncWordVocabStatus,
+  updateUserSettings
+} from '../db';
+import { WordStatus } from '../../types';
 import { normalizeSettings } from '../settings';
 import { parseWordbookFile, formatWordbookYaml } from '../wordbook';
 import { getLemma, truncateDefinition } from '../textProcessor';
@@ -74,4 +83,119 @@ test('simultaneous lookups share the index and request only the matching bytes',
   await Promise.all([loadStarDict(entry), loadStarDict(entry)]);
   assert.equal(await lookupStarDictDefinition(entry, 'A128', { allowFallback: false }), '词');
   assert.equal(requests, 2);
+});
+
+test('wordbook handles prototype keys, top-level words entry, and reserved YAML characters', () => {
+  const protoYaml = 'words:\n  constructor: 3\n  toString: w\n  valueOf: 2\n';
+  const parsedProto = parseWordbookFile(protoYaml);
+  assert.equal(Object.hasOwn(parsedProto, 'constructor'), true);
+  assert.equal(parsedProto.constructor, '3');
+  const toStringKey = getLemma('toString');
+  const valueOfKey = getLemma('valueOf');
+  assert.equal(Object.hasOwn(parsedProto, toStringKey), true);
+  assert.equal(parsedProto[toStringKey], 'w');
+  assert.equal(Object.hasOwn(parsedProto, valueOfKey), true);
+  assert.equal(parsedProto[valueOfKey], '2');
+  assert.deepEqual(parseWordbookFile(formatWordbookYaml(parsedProto)), parsedProto);
+
+  // Confirm phrase-style prototype keys survive without Object.prototype collisions.
+  const protoPhrases = parseWordbookFile('words:\n  "constructor ": 3\n  "toString ": w\n  "valueOf ": 2\n');
+  assert.deepEqual(protoPhrases, { constructor: '3', [toStringKey]: 'w', [valueOfKey]: '2' });
+
+  const topLevelWords = parseWordbookFile('words: 3\ncat: 2\n');
+  assert.deepEqual(topLevelWords, { word: '3', cat: '2' });
+  const annotatedHeader = parseWordbookFile('words: # block header\n  dog: 4 # ok\n');
+  assert.deepEqual(annotatedHeader, { dog: '4' });
+
+  const special = {
+    'foo: bar': '1',
+    'hash # tag': '2',
+    'quote "it"': '3',
+    "single 'it'": '4',
+    'bracket [a]{b}': '5',
+    'sym !&*|>?-@`': 'w'
+  } as const;
+  const serialized = formatWordbookYaml(special);
+  assert.match(serialized, /"foo: bar": 1/);
+  assert.match(serialized, /"hash # tag": 2/);
+  assert.deepEqual(parseWordbookFile(serialized), special);
+});
+
+test('StarDict full-file cache guards out-of-bounds offset and size without throwing RangeError', async t => {
+  const entry = { id: 'test-oob', label: '', folder: 'test', baseName: 'oob' };
+  const idx = new ArrayBuffer(2 * 13);
+  const view = new DataView(idx);
+  const enc = new TextEncoder();
+  // bad1 points beyond fullDictionary length; good sits within bounds.
+  new Uint8Array(idx, 0, 4).set(enc.encode('bad1'));
+  view.setUint32(5, 10);
+  view.setUint32(9, 8);
+  new Uint8Array(idx, 13, 4).set(enc.encode('good'));
+  view.setUint32(18, 0);
+  view.setUint32(22, 2);
+
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url.endsWith('.idx')) return new Response(idx);
+    return new Response('ok', { status: 200 });
+  });
+
+  await loadStarDict(entry);
+  assert.equal(await lookupStarDictDefinition(entry, 'bad1', { allowFallback: false }), null);
+  assert.equal(await lookupStarDictDefinition(entry, 'good', { allowFallback: false }), 'ok');
+});
+
+test('vocab status sync populates per-book learning exports and updates known/ignored state', async t => {
+  await db.open();
+  t.after(() => db.close());
+  await db.vocab.clear();
+  await syncWordVocabStatus('ephemeral', '2', {
+    translation: '短暂的，瞬息的',
+    context: 'Fame is ephemeral.',
+    bookId: 42
+  });
+  let learning = await getLearningWordsByBook(42);
+  assert.equal(learning.length, 1);
+  assert.equal(learning[0].word, 'ephemeral');
+  assert.equal(learning[0].contextSentence, 'Fame is ephemeral.');
+
+  await syncWordVocabStatus('ephemeral', '3', { translation: '', context: '', bookId: 42 });
+  learning = await getLearningWordsByBook(42);
+  assert.equal(learning.length, 1);
+  assert.equal(learning[0].level, 3);
+  assert.equal(learning[0].contextSentence, 'Fame is ephemeral.');
+
+  await syncWordVocabStatus('ephemeral', 'w', { bookId: 42 });
+  learning = await getLearningWordsByBook(42);
+  assert.equal(learning.length, 0);
+  const stored = await db.vocab.where('word').equals('ephemeral').first();
+  assert.equal(stored?.status, WordStatus.Known);
+
+  await applyNativeSyncVocab([
+    {
+      word_key: 'ephemeral',
+      lookup_count: 1,
+      rating: 'i',
+      context_sentence: 'Updated context.',
+      book_id: null,
+      chapter_index: null,
+      char_offset: null,
+      updated_at: 1_760_000_000_000
+    },
+    {
+      word_key: 'brand-new',
+      lookup_count: 0,
+      rating: '1',
+      context_sentence: 'A brand-new word.',
+      book_id: null,
+      chapter_index: null,
+      char_offset: null,
+      updated_at: 1_760_000_001_000
+    }
+  ]);
+  const updated = await db.vocab.where('word').equals('ephemeral').first();
+  assert.equal(updated?.status, WordStatus.Ignored);
+  assert.equal(updated?.contextSentence, 'Updated context.');
+  const settings = await getUserSettings();
+  assert.equal(settings.knownWords.ephemeral, 'i');
+  assert.equal(settings.knownWords['brand-new'], '1');
 });

@@ -10,13 +10,11 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly, copy, nullable) NSURL *bookURL;
 @property(nonatomic, readonly) BOOL canSaveState;
 
-// Detached v1 or v2 rows for the whole library, not just the current book. Each call
-// opens and closes its own state connection. Missing records never mean delete.
+// Detached full v2 rows for the whole library (including lookup_count and all five
+// extension arrays, even when empty), not just the current book. Each call opens and
+// closes its own state connection. Missing records never mean delete.
 // Keep this exact snapshot for the compare-and-apply step, after saving its backup.
 + (nullable NSDictionary *)stateSnapshotWithError:(NSError * _Nullable * _Nullable)error;
-// Full sync projection: also includes lookup_count and all five v2 arrays,
-// even when empty. The original selector still returns just the v1 fields.
-+ (nullable NSDictionary *)stateSnapshotV2WithError:(NSError * _Nullable * _Nullable)error;
 // Same v2 vocabulary rows without loading unrelated history into the review UI.
 + (nullable NSArray<NSDictionary *> *)vocabularyWithError:(NSError * _Nullable * _Nullable)error;
 + (BOOL)applyState:(NSDictionary *)merged

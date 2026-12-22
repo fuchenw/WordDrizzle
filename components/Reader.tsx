@@ -8,11 +8,12 @@ import {
   getLearningWordsByBook,
   getUserSettings,
   setWordStatus,
+  syncWordVocabStatus,
   updateBookProgress,
   updateUserSettings
 } from '../services/db';
 import { exportVocabCsv } from '../services/export';
-import { applyWordDecoration, processNode } from '../services/textProcessor';
+import { applyWordDecoration, processNode, truncateDefinition } from '../services/textProcessor';
 import { loadDictionary } from '../services/dictionary';
 import { getStarDictStatus, loadStarDict, lookupStarDictDefinition } from '../services/stardict';
 import { ArrowLeft, Bookmark, Download, Highlighter, Languages, X } from 'lucide-react';
@@ -55,6 +56,7 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
   const [dictionary, setDictionary] = useState<Record<string, DictEntry> | null>(null);
   const dictionaryRef = useRef<Record<string, DictEntry> | null>(null);
   const renditionRef = useRef<any>(null);
+  const bookIdRef = useRef<number | undefined>(book.id);
   const currentSectionIndexRef = useRef<number | null>(null);
   const [isDictionaryLoading, setIsDictionaryLoading] = useState(true);
   const [sectionPageInfo, setSectionPageInfo] = useState<{ page: number; total: number } | null>(null);
@@ -90,6 +92,10 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
   useEffect(() => {
     renditionRef.current = rendition;
   }, [rendition]);
+
+  useEffect(() => {
+    bookIdRef.current = book.id;
+  }, [book.id]);
 
   useEffect(() => {
     if (!rendition || !rendition.on) return;
@@ -348,8 +354,38 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
     return { page: Math.min(locIndex + 1, total), total };
   };
 
-  const updateKnownWordStatus = async (word: string, status: KnownWordStatus) => {
+  const extractHoveredContext = (word: string) => {
+    const contentsList = renditionRef.current?.getContents ? renditionRef.current.getContents() : [];
+    for (const contents of contentsList) {
+      const doc: Document | undefined = contents?.document;
+      if (!doc) continue;
+      const hovered = doc.querySelector('.dialect-word:hover') as HTMLElement | null;
+      if (!hovered) continue;
+      if (hovered.dataset.word && hovered.dataset.word !== word) continue;
+      const block = hovered.closest('p, li, blockquote') || hovered.closest('div') || doc.body;
+      if (!block) continue;
+      const clone = block.cloneNode(true) as HTMLElement;
+      clone.querySelectorAll('.dialect-rt, rt').forEach((rt) => rt.remove());
+      const normalized = (clone.textContent || '').replace(/\s+/g, ' ').trim();
+      if (normalized) return normalized.length > 280 ? `${normalized.slice(0, 277)}...` : normalized;
+    }
+    return '';
+  };
+
+  const updateKnownWordStatus = async (
+    word: string,
+    status: KnownWordStatus,
+    meta?: { translation?: string; context?: string }
+  ) => {
     await setWordStatus(word, status);
+    const rawDefinition = meta?.translation ?? dictionaryRef.current?.[word]?.definition ?? '';
+    const translation = truncateDefinition(rawDefinition).replace(/,/g, '，');
+    const context = (meta?.context ?? extractHoveredContext(word)).trim();
+    await syncWordVocabStatus(word, status, {
+      translation,
+      context,
+      bookId: bookIdRef.current
+    });
     showToast(`Marked ${word} -> ${status}`);
   };
 
@@ -714,7 +750,10 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
     if (isPhraseSelection && book.id) {
       await addAnnotation(book.id, selectedPhrase.cfiRange, selectedPhrase.text, status);
     }
-    await updateKnownWordStatus(entry, status);
+    await updateKnownWordStatus(entry, status, {
+      translation: popupDefinition,
+      context: popupContext
+    });
     closePopup();
   };
 

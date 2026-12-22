@@ -1,7 +1,7 @@
 # N05 [P1]：废弃跨端同步 JSON v1 兼容，全仓仅保留 JSON v2
 
 - **优先级**：P1（大幅简化跨端同步代码与设置页冗余选项，降低维护负担）
-- **状态**：OPEN
+- **状态**：DONE
 - **目标文件**：`ios9-native/Sources/WDExchange.h/.m`、`ios9-native/Sources/WDSettingsExchange.m`、`ios9-native/Sources/WDStorage.h/.m`、`services/nativeSync.ts`、`services/__tests__/nativeSync.test.ts`、`docs/specs/cross-platform-schema-v1.md`（及 `docs/ARCHITECTURE.md`）
 
 ## 1. 现状与清理范围

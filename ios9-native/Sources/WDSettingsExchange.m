@@ -57,7 +57,7 @@
 @end
 
 typedef NS_ENUM(NSInteger, WDSyncAction) {
-    WDSyncExportV2 = 1, WDSyncExportV1, WDSyncExportCSV, WDSyncImportJSON, WDSyncImportYAML
+    WDSyncExportV2 = 1, WDSyncExportCSV, WDSyncImportJSON, WDSyncImportYAML
 };
 
 @implementation WDSettingsViewController (Exchange)
@@ -71,10 +71,9 @@ typedef NS_ENUM(NSInteger, WDSyncAction) {
     help.text = @"请把 import.json 或 wordbook.yaml 放入 Documents/WordDrizzle/。导入前先备份，备份失败不会合并。导出和备份在 exports/，含学习原句，请妥善保管。";
     [card addArrangedSubview:help];
     NSArray *actions = @[
-        @[@(WDSyncExportV2), @"导出完整学习记录 · JSON v2", @"export.v2"],
-        @[@(WDSyncExportV1), @"导出旧版兼容副本 · JSON v1", @"export.v1"],
-        @[@(WDSyncExportCSV), @"导出生词 · CSV（全部或按书）", @"export.csv"],
-        @[@(WDSyncImportJSON), @"导入学习记录 · JSON v1 / v2", @"import.json"],
+        @[@(WDSyncExportV2), @"导出学习记录 · JSON v2", @"export.v2"],
+        @[@(WDSyncExportCSV), @"导出生词 · CSV", @"export.csv"],
+        @[@(WDSyncImportJSON), @"导入学习记录 · JSON v2", @"import.json"],
         @[@(WDSyncImportYAML), @"导入词书 · wordbook.yaml", @"import.yaml"]
     ];
     for (NSArray *item in actions) {
@@ -120,8 +119,7 @@ typedef NS_ENUM(NSInteger, WDSyncAction) {
         NSDictionary *result = nil;
         NSURL *file = nil;
         switch (action) {
-            case WDSyncExportV2: file = [WDExchange exportVersion:2 error:&error]; break;
-            case WDSyncExportV1: file = [WDExchange exportVersion:1 error:&error]; break;
+            case WDSyncExportV2: file = [WDExchange exportWithError:&error]; break;
             case WDSyncExportCSV: file = [WDExchange exportCSVForBookID:bookID error:&error]; break;
             case WDSyncImportJSON: result = [WDExchange importWithError:&error]; break;
             case WDSyncImportYAML: result = [WDExchange importWordbookWithError:&error]; break;
@@ -149,7 +147,7 @@ typedef NS_ENUM(NSInteger, WDSyncAction) {
     __weak WDSettingsViewController *weakSelf = self;
     [self.catalogQueue addOperationWithBlock:^{
         NSError *error = nil;
-        NSArray *rows = [WDStorage stateSnapshotWithError:&error][@"vocab"];
+        NSArray *rows = [WDStorage vocabularyWithError:&error];
         NSMutableSet *ids = [NSMutableSet set];
         for (NSDictionary *row in rows) {
             NSString *key = row[@"book_id"];
@@ -194,10 +192,8 @@ typedef NS_ENUM(NSInteger, WDSyncAction) {
     if (action == WDSyncExportCSV) { [self chooseCSVScope]; return; }
     if (action == WDSyncExportV2) { [self runSyncAction:action bookID:nil]; return; }
     NSString *message;
-    if (action == WDSyncExportV1)
-        message = @"旧版副本只含词汇与阅读进度，不含文件夹、书签、查词次数或历史。不会改动原记录。";
-    else if (action == WDSyncImportJSON)
-        message = @"从 import.json 合并。评级与进度取较新的记录，时间相同时保留本地。";
+    if (action == WDSyncImportJSON)
+        message = @"从 import.json 合并（仅支持 JSON v2）。评级与进度取较新的记录，时间相同时保留本地。";
     else if (action == WDSyncImportYAML)
         message = @"从 wordbook.yaml 补入新词，已有评级与原句不变。";
     else return;
@@ -205,7 +201,7 @@ typedef NS_ENUM(NSInteger, WDSyncAction) {
         message:message preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     __weak WDSettingsViewController *weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:(action == WDSyncExportV1 ? @"导出副本" : @"备份并导入")
+    [alert addAction:[UIAlertAction actionWithTitle:@"备份并导入"
         style:UIAlertActionStyleDefault handler:^(UIAlertAction *choice) {
             [weakSelf runSyncAction:action bookID:nil];
         }]];

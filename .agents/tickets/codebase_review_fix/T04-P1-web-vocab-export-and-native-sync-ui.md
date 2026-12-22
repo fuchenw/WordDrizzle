@@ -1,7 +1,7 @@
 # T04 [P1]：PC Web 端生词导出修复、词书/StarDict 边界加固与 JSON v2 同步 UI 接入
 
 - **优先级**：P1（修复 Web 端功能断链并打通 PC ↔ iPad 图形化同步闭环）
-- **状态**：OPEN
+- **状态**：DONE
 - **目标文件**：`components/Reader.tsx`、`components/Settings.tsx`、`services/db.ts`、`services/wordbook.ts`、`services/stardict.ts`、`services/__tests__/core.test.ts`
 
 ## 1. 问题描述与源码依据

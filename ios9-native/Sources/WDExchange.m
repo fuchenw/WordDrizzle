@@ -145,13 +145,13 @@ static NSDictionary *WDTableKeys(void)
 
 // Equal field count and mandatory access to every named field reject missing,
 // renamed and extra fields. NSNull is accepted only in explicitly nullable slots.
-static BOOL WDValidRow(NSDictionary *row, NSString *table, BOOL v2)
+static BOOL WDValidRow(NSDictionary *row, NSString *table)
 {
     if (![row isKindOfClass:[NSDictionary class]]) return NO;
     id null = [NSNull null];
     if ([table isEqualToString:@"vocab"]) {
         id count = row[@"lookup_count"];
-        if (row.count != (count ? 8 : 7) || (count && (!v2 || !WDUnsignedInteger(count))) ||
+        if (row.count != (count ? 8 : 7) || (count && !WDUnsignedInteger(count)) ||
             !WDUnsignedInteger(row[@"updated_at"]) || !WDCanonicalWord(row[@"word_key"]) ||
             !WDRating(row[@"rating"]) ||
             (row[@"context_sentence"] != null && !WDValidText(row[@"context_sentence"]))) return NO;
@@ -201,14 +201,18 @@ static NSArray *WDSortedRows(NSArray *rows, NSString *key)
     }];
 }
 
-static NSDictionary *WDValidate(NSDictionary *input)
+static NSDictionary *WDValidate(NSDictionary *input, BOOL *rejectedV1)
 {
-    if (![input isKindOfClass:[NSDictionary class]] || !WDUnsignedInteger(input[@"format_version"]) ||
+    if (rejectedV1) *rejectedV1 = NO;
+    if (![input isKindOfClass:[NSDictionary class]] || !WDUnsignedInteger(input[@"format_version"])) return nil;
+    if ([input[@"format_version"] integerValue] == 1) {
+        if (rejectedV1) *rejectedV1 = YES;
+        return nil;
+    }
+    if ([input[@"format_version"] integerValue] != 2 ||
         !WDTimestamp(input[@"exported_at"]) || ![input[@"source_platform"] isKindOfClass:[NSString class]] ||
         ![@[@"web", @"ios9-native", @"ios9-html"] containsObject:input[@"source_platform"]] ||
         !input[@"vocab"] || !input[@"reading_progress"]) return nil;
-    BOOL v2 = [input[@"format_version"] integerValue] == 2;
-    if (!v2 && [input[@"format_version"] integerValue] != 1) return nil;
     NSMutableDictionary *output = [input mutableCopy];
     NSDictionary *keys = WDTableKeys();
     NSUInteger fieldCount = 3;
@@ -220,12 +224,12 @@ static NSDictionary *WDValidate(NSDictionary *input)
         fieldCount++;
         NSMutableSet *seen = [NSMutableSet set];
         for (NSDictionary *row in rows) {
-            if (!WDValidRow(row, table, v2) || [seen containsObject:row[key]]) return nil;
+            if (!WDValidRow(row, table) || [seen containsObject:row[key]]) return nil;
             [seen addObject:row[key]];
         }
         output[table] = WDSortedRows(rows, key);
     }
-    if (input.count != fieldCount || (!v2 && fieldCount != 5)) return nil;
+    if (input.count != fieldCount) return nil;
     return [output copy];
 }
 
@@ -270,7 +274,7 @@ static NSUInteger WDJSONFields(const unsigned char *bytes, NSUInteger length)
         if (c == '"') quoted = !quoted;
         if (quoted) continue;
         if (!c) return 0; // No UTF-16/32 auto-detection.
-        // Only envelope -> array -> row object is legal in portable v1/v2.
+        // Only envelope -> array -> row object is legal in portable v2.
         if (c == '{' || c == '[') { if (++depth > 3) return 0; }
         if (c == '}' || c == ']') { if (!depth) return 0; --depth; }
         if (c == ':') fields++;
@@ -280,13 +284,18 @@ static NSUInteger WDJSONFields(const unsigned char *bytes, NSUInteger length)
     return quoted || depth || last != '}' ? 0 : fields;
 }
 
-static NSDictionary *WDParse(NSData *data)
+static NSDictionary *WDParse(NSData *data, BOOL *rejectedV1)
 {
+    if (rejectedV1) *rejectedV1 = NO;
     if (!data.length || data.length > WDExchangeLimit) return nil;
     NSUInteger fields = WDJSONFields(data.bytes, data.length);
     if (!fields) return nil;
-    NSDictionary *document = WDValidate([NSJSONSerialization JSONObjectWithData:data options:0 error:NULL]);
-    if (!document) return nil;
+    BOOL isV1 = NO;
+    NSDictionary *document = WDValidate([NSJSONSerialization JSONObjectWithData:data options:0 error:NULL], &isV1);
+    if (!document) {
+        if (rejectedV1) *rejectedV1 = isV1;
+        return nil;
+    }
     // Count the original shapes before filling any optional fields.
     NSUInteger expected = document.count;
     for (NSString *table in WDTableKeys())
@@ -294,20 +303,17 @@ static NSDictionary *WDParse(NSData *data)
     return fields == expected ? document : nil;
 }
 
-// Storage projects v1 rows without lookup_count; a full v2 backup must
-// include every extension even when importing a legacy document or YAML.
-static NSDictionary *WDDocument(NSDictionary *raw, NSUInteger version)
+// A full v2 document must include all seven tables.
+static NSDictionary *WDDocument(NSDictionary *raw)
 {
     NSDictionary *keys = WDTableKeys();
-    if (version == 2) {
-        if (raw.count != keys.count) return nil;
-        for (NSString *table in keys) if (!raw[table]) return nil;
-    } else if (version != 1 || raw.count != 2) return nil;
+    if (raw.count != keys.count) return nil;
+    for (NSString *table in keys) if (!raw[table]) return nil;
     NSMutableDictionary *document = [raw mutableCopy];
-    document[@"format_version"] = @(version);
+    document[@"format_version"] = @2;
     document[@"source_platform"] = @"ios9-native";
     document[@"exported_at"] = [WDUTCFormatter() stringFromDate:[NSDate date]];
-    return WDValidate(document);
+    return WDValidate(document, NULL);
 }
 
 // Only the Web exporter's flat "words:" map, not general YAML. No tags,
@@ -410,8 +416,12 @@ static NSDictionary *WDParseWordbook(NSData *data)
             while (start < data.length && (bytes[start] == '\r' || bytes[start] == '\n')) start++;
         }
     }
-    // Reuse v1 validation for duplicate normalized keys and malformed text.
-    return rows.count ? WDDocument(@{@"vocab": rows, @"reading_progress": @[]}, 1) : nil;
+    // Reuse v2 validation for duplicate normalized keys and malformed text.
+    return rows.count ? WDDocument(@{
+        @"vocab": rows, @"reading_progress": @[],
+        @"folders": @[], @"book_meta": @[], @"vocab_events": @[],
+        @"reading_sessions": @[], @"bookmarks": @[]
+    }) : nil;
 }
 
 // IDs are local to each SQLite file. Build an unambiguous payload key: only
@@ -488,7 +498,7 @@ static NSDictionary *WDPlan(NSDictionary *local, NSDictionary *incoming)
             NSString *key = row[column];
             NSDictionary *old = byKey[key], *candidate = row;
             if (vocab) {
-                // Missing v1 counters must not reset v2 state. Counter-only
+                // Omitted lookup_count defaults to 0. Counter-only
                 // differences are not rating/anchor conflicts.
                 long long count = MAX([old[@"lookup_count"] longLongValue], [row[@"lookup_count"] longLongValue]);
                 candidate = WDWithCount(row, count);
@@ -626,19 +636,12 @@ static NSString *WDCSVText(id value)
 
 + (NSURL *)exportWithError:(NSError **)error
 {
-    return [self exportVersion:2 error:error];
-}
-
-+ (NSURL *)exportVersion:(NSUInteger)version error:(NSError **)error
-{
     if (error) *error = nil;
-    if (version != 1 && version != 2) return WDFail(error, @"不支持的同步版本。");
     NSString *folder = WDFolderForSync();
     if (!folder) return WDFail(error, @"请检查 WordDrizzle 目录。");
-    NSDictionary *raw = version == 1 ? [WDStorage stateSnapshotWithError:error] :
-        [WDStorage stateSnapshotV2WithError:error];
+    NSDictionary *raw = [WDStorage stateSnapshotWithError:error];
     if (!raw) return nil;
-    NSDictionary *local = WDDocument(raw, version);
+    NSDictionary *local = WDDocument(raw);
     if (!local) return WDFail(error, @"学习记录不符合同步格式，未导出。");
     return WDWriteJSON(folder, local, NO, error);
 }
@@ -663,7 +666,7 @@ static NSString *WDCSVText(id value)
     if (!folder) return WDFail(error, @"请检查 WordDrizzle 目录。");
     NSDictionary *raw = [WDStorage stateSnapshotWithError:error];
     if (!raw) return nil;
-    NSDictionary *local = WDDocument(raw, 1);
+    NSDictionary *local = WDDocument(raw);
     if (!local) return WDFail(error, @"学习记录格式异常，未导出。");
     NSString *header = @"\ufeffword_key,rating,context_sentence,book_id,updated_at\r\n";
     NSMutableData *csv = [[header dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
@@ -694,13 +697,19 @@ static NSString *WDCSVText(id value)
     NSData *data = WDReadExchange([folder stringByAppendingPathComponent:filename], NO);
     if (!data) return WDFail(error, [NSString stringWithFormat:
         @"无法读取 WordDrizzle/%@。请确认是普通文件且不超过 32 MiB。", filename]);
-    NSDictionary *incoming = wordbook ? WDParseWordbook(data) : WDParse(data);
-    if (!incoming) return WDFail(error, wordbook ?
-        @"词书为空、词条重复或格式错误。请使用 Web 导出的 words: 词书，最多 10 万条、每行 4096 字节。" :
-        @"导入文件不是有效的 WordDrizzle JSON v1/v2，未合并。");
-    NSDictionary *raw = [WDStorage stateSnapshotV2WithError:error];
+    BOOL rejectedV1 = NO;
+    NSDictionary *incoming = wordbook ? WDParseWordbook(data) : WDParse(data, &rejectedV1);
+    if (!incoming) {
+        if (wordbook) {
+            return WDFail(error, @"词书为空、词条重复或格式错误。请使用 Web 导出的 words: 词书，最多 10 万条、每行 4096 字节。");
+        }
+        return WDFail(error, rejectedV1 ?
+            @"仅支持 WordDrizzle JSON v2 格式，不再兼容旧版 v1。" :
+            @"导入文件不是有效的 WordDrizzle JSON v2，未合并。");
+    }
+    NSDictionary *raw = [WDStorage stateSnapshotWithError:error];
     if (!raw) return nil;
-    NSDictionary *local = WDDocument(raw, 2);
+    NSDictionary *local = WDDocument(raw);
     if (!local) return WDFail(error, @"本机记录格式异常，未合并。");
     NSDictionary *plan = WDPlan(local, incoming);
     if (!plan) return WDFail(error, @"学习记录编号超出同步范围，未合并。");

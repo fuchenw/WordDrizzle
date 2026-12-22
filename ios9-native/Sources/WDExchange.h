@@ -7,9 +7,7 @@ NS_ASSUME_NONNULL_BEGIN
 @interface WDExchange : NSObject
 // Default export and import backups always include the full v2 state.
 + (nullable NSURL *)exportWithError:(NSError * _Nullable * _Nullable)error;
-// Version 1 is an explicit compatibility projection: no extensions or lookup counts.
-+ (nullable NSURL *)exportVersion:(NSUInteger)version error:(NSError * _Nullable * _Nullable)error;
-// Accepts both strict v1 and v2. Missing rows and tables never imply deletion.
+// Accepts strict JSON v2 only (rejects v1). Missing rows and tables never imply deletion.
 // On success: conflicts, incomingWins, localWins, ties (counts), backup (basename).
 + (nullable NSDictionary *)importWithError:(NSError * _Nullable * _Nullable)error;
 // Fixed basenames only; selection is explicit even when both files exist.

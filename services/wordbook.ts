@@ -21,8 +21,16 @@ const normalizeStatus = (value: unknown): KnownWordStatus | null => {
 const normalizeTerm = (word: string) => /\s/.test(word.trim()) ? word.trim() : getLemma(word);
 
 const parseKnownWords = (data: unknown): KnownWordsMap => {
-  const map: KnownWordsMap = {};
-  if (!data) return map;
+  const map: KnownWordsMap = Object.create(null);
+  if (!data) return {};
+
+  const assign = (rawWord: string, rawStatus: unknown) => {
+    const lemma = normalizeTerm(rawWord);
+    if (!lemma) return;
+    const status = normalizeStatus(rawStatus);
+    if (!status) return;
+    map[lemma] = status;
+  };
 
   if (Array.isArray(data)) {
     data.forEach((item) => {
@@ -31,28 +39,28 @@ const parseKnownWords = (data: unknown): KnownWordsMap => {
       const wordRaw = record.word ?? record.term ?? record.text;
       const statusRaw = record.status ?? record.level ?? record.value;
       if (typeof wordRaw !== 'string') return;
-      const lemma = normalizeTerm(wordRaw);
-      if (!lemma) return;
-      const status = normalizeStatus(statusRaw);
-      if (!status) return;
-      map[lemma] = status;
+      assign(wordRaw, statusRaw);
     });
-    return map;
-  }
-
-  if (typeof data === 'object') {
+  } else if (typeof data === 'object') {
     const root = data as Record<string, unknown>;
-    const entries = typeof root.words === 'object' && root.words ? root.words : root;
+    const entries = typeof root.words === 'object' && root.words && !Array.isArray(root.words)
+      ? root.words
+      : root;
     Object.entries(entries as Record<string, unknown>).forEach(([word, value]) => {
-      const lemma = normalizeTerm(word);
-      if (!lemma) return;
-      const status = normalizeStatus(value);
-      if (!status) return;
-      map[lemma] = status;
+      assign(word, value);
     });
   }
 
-  return map;
+  const result: KnownWordsMap = {};
+  for (const key of Object.keys(map)) {
+    Object.defineProperty(result, key, {
+      value: map[key],
+      enumerable: true,
+      writable: true,
+      configurable: true
+    });
+  }
+  return result;
 };
 
 const stripYamlComments = (line: string) => {
@@ -60,15 +68,35 @@ const stripYamlComments = (line: string) => {
   let inDouble = false;
   for (let i = 0; i < line.length; i += 1) {
     const char = line[i];
-    if (char === '"' && !inSingle) {
-      inDouble = !inDouble;
+    if (inDouble) {
+      if (char === '\\') {
+        i += 1;
+        continue;
+      }
+      if (char === '"') {
+        inDouble = false;
+      }
       continue;
     }
-    if (char === "'" && !inDouble) {
-      inSingle = !inSingle;
+    if (inSingle) {
+      if (char === "'") {
+        if (line[i + 1] === "'") {
+          i += 1;
+        } else {
+          inSingle = false;
+        }
+      }
       continue;
     }
-    if (char === '#' && !inSingle && !inDouble) {
+    if (char === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (char === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (char === '#') {
       return line.slice(0, i);
     }
   }
@@ -78,9 +106,15 @@ const stripYamlComments = (line: string) => {
 const parseYamlScalar = (value: string) => {
   const trimmed = value.trim();
   if (!trimmed) return null;
-  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-      (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
-    return trimmed.slice(1, -1);
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    try {
+      return JSON.parse(trimmed) as string;
+    } catch {
+      return trimmed.slice(1, -1);
+    }
+  }
+  if (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) {
+    return trimmed.slice(1, -1).replace(/''/g, "'");
   }
   if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
     return Number(trimmed);
@@ -88,8 +122,67 @@ const parseYamlScalar = (value: string) => {
   return trimmed;
 };
 
+const splitYamlEntry = (trimmed: string): [string, string] | null => {
+  if (trimmed.startsWith('"')) {
+    let end = -1;
+    for (let i = 1; i < trimmed.length; i += 1) {
+      if (trimmed[i] === '\\') {
+        i += 1;
+        continue;
+      }
+      if (trimmed[i] === '"') {
+        end = i;
+        break;
+      }
+    }
+    if (end === -1) return null;
+    const after = trimmed.slice(end + 1);
+    const colonOffset = after.search(/\S/);
+    if (colonOffset === -1 || after[colonOffset] !== ':') return null;
+    const rawKey = trimmed.slice(0, end + 1);
+    let key: string;
+    try {
+      key = JSON.parse(rawKey) as string;
+    } catch {
+      return null;
+    }
+    const value = after.slice(colonOffset + 1).trim();
+    return [key, value];
+  }
+
+  if (trimmed.startsWith("'")) {
+    let end = -1;
+    for (let i = 1; i < trimmed.length; i += 1) {
+      if (trimmed[i] === "'") {
+        if (trimmed[i + 1] === "'") {
+          i += 1;
+        } else {
+          end = i;
+          break;
+        }
+      }
+    }
+    if (end === -1) return null;
+    const after = trimmed.slice(end + 1);
+    const colonOffset = after.search(/\S/);
+    if (colonOffset === -1 || after[colonOffset] !== ':') return null;
+    const key = trimmed.slice(1, end).replace(/''/g, "'");
+    const value = after.slice(colonOffset + 1).trim();
+    return [key, value];
+  }
+
+  const splitIndex = trimmed.indexOf(':');
+  if (splitIndex === -1) return null;
+  const key = trimmed.slice(0, splitIndex).trim();
+  const value = trimmed.slice(splitIndex + 1).trim();
+  return [key, value];
+};
+
+const isWordsBlockHeader = (trimmed: string) =>
+  trimmed === 'words:' || /^words:\s+#/.test(trimmed);
+
 const parseYamlWordbook = (raw: string) => {
-  const map: Record<string, unknown> = {};
+  const map: Record<string, unknown> = Object.create(null);
   const lines = raw.replace(/\r\n/g, '\n').split('\n');
   let inWordsBlock = false;
   let wordsIndent = 0;
@@ -108,26 +201,24 @@ const parseYamlWordbook = (raw: string) => {
     }
 
     if (inWordsBlock) {
-      const splitIndex = trimmed.indexOf(':');
-      if (splitIndex === -1) continue;
-      const key = trimmed.slice(0, splitIndex).trim();
-      const value = trimmed.slice(splitIndex + 1).trim();
+      const entry = splitYamlEntry(trimmed);
+      if (!entry) continue;
+      const [key, value] = entry;
       if (!key || !value) continue;
       map[key] = parseYamlScalar(value);
       continue;
     }
 
-    if (trimmed === 'words:' || trimmed.startsWith('words:')) {
+    if (isWordsBlockHeader(trimmed)) {
       inWordsBlock = true;
       wordsIndent = indent;
       continue;
     }
 
     if (indent > 0) continue;
-    const splitIndex = trimmed.indexOf(':');
-    if (splitIndex === -1) continue;
-    const key = trimmed.slice(0, splitIndex).trim();
-    const value = trimmed.slice(splitIndex + 1).trim();
+    const entry = splitYamlEntry(trimmed);
+    if (!entry) continue;
+    const [key, value] = entry;
     if (!key || !value) continue;
     map[key] = parseYamlScalar(value);
   }
@@ -147,6 +238,14 @@ export const normalizeWordbookFileName = (fileName?: string) => {
   return `${name}.yaml`;
 };
 
+const formatYamlKey = (key: string) => {
+  const needsQuotes =
+    key.length === 0 ||
+    /^\s|\s$/.test(key) ||
+    /[:#"'\\[\]{},!&*|>?@`%\-\r\n\t\u0000-\u001f\u007f]/.test(key);
+  return needsQuotes ? JSON.stringify(key) : key;
+};
+
 export const formatWordbookYaml = (words: KnownWordsMap) => {
   const entries = Object.entries(words || {}).sort(([a], [b]) => a.localeCompare(b));
   const lines = [
@@ -155,7 +254,7 @@ export const formatWordbookYaml = (words: KnownWordsMap) => {
     'words:'
   ];
   entries.forEach(([word, status]) => {
-    lines.push(`  ${word}: ${status}`);
+    lines.push(`  ${formatYamlKey(word)}: ${status}`);
   });
   return `${lines.join('\n')}\n`;
 };

@@ -1,0 +1,261 @@
+name: iOS 9 native audit
+
+on:
+  pull_request:
+    branches: [ios9-native, ipad-ios9]
+    paths:
+      - 'ios9-native/**'
+      - 'docs/guides/gpt_dot_task_queue.md'
+      - 'scripts/prepare-native-db.mjs'
+      - 'scripts/audit-ios9-deb.mjs'
+      - 'scripts/smoke-guard.mjs'
+      - '.github/workflows/ios9-native.yml'
+  push:
+    branches: [ios9-native, ipad-ios9]
+    paths:
+      - 'ios9-native/**'
+      - 'scripts/prepare-native-db.mjs'
+      - 'scripts/audit-ios9-deb.mjs'
+      - 'scripts/smoke-guard.mjs'
+      - '.github/workflows/ios9-native.yml'
+  workflow_dispatch:
+    inputs:
+      build_package:
+        description: 'Build an audited arm64 .deb on a non-main branch with the pinned Theos SDK'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  source-only:
+    name: Native source audit (no SDK)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout only audit inputs
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /ios9-native/Sources/
+            /ios9-native/layout/DEBIAN/preinst
+            /ios9-native/Makefile
+            /ios9-native/control
+            /ios9-native/Resources/Info.plist
+            /ios9-native/Resources/sample_content.sqlite
+            /scripts/smoke-guard.mjs
+            /scripts/audit-ios9-deb.mjs
+            /scripts/prepare-native-db.mjs
+
+      - name: Setup Node.js 24 without dependency installation
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+
+      - name: Check DB tool syntax, N1–N4 sources, permissions, plist and bundled sample
+        run: |
+          node --check scripts/prepare-native-db.mjs
+          node scripts/smoke-guard.mjs
+          mkdir -p "$RUNNER_TEMP/worddrizzle-source-audit"
+          node scripts/audit-ios9-deb.mjs --source-only --report "$RUNNER_TEMP/worddrizzle-source-audit/build-audit.md"
+          cat "$RUNNER_TEMP/worddrizzle-source-audit/build-audit.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Recheck Debian control with Windows line endings
+        run: |
+          # Exercise the same audit on the same sparse inputs, not the package worktree.
+          fixture=$(mktemp -d "$RUNNER_TEMP/worddrizzle-crlf.XXXXXX")
+          cp -R --parents ios9-native/{Sources,Makefile,control,Resources/Info.plist,Resources/sample_content.sqlite,layout/DEBIAN/preinst} \
+            scripts/audit-ios9-deb.mjs "$fixture/"
+          sed -i 's/\r$//;s/$/\r/' "$fixture/ios9-native/control"
+          node "$fixture/scripts/audit-ios9-deb.mjs" --source-only --report "$fixture/crlf-audit.md"
+          cmp "$RUNNER_TEMP/worddrizzle-source-audit/build-audit.md" "$fixture/crlf-audit.md"
+          echo 'Debian control: CRLF source audit matches the original checkout.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload source-only report (no binary)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: worddrizzle-ios9-source-audit-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/worddrizzle-source-audit/build-audit.md
+          if-no-files-found: error
+          retention-days: 7
+
+  package:
+    name: Build and audit iOS 9 arm64 package
+    needs: source-only
+    if: >-
+      github.repository == 'fuchenw/WordDrizzle' &&
+      ((github.event_name == 'workflow_dispatch' &&
+        inputs.build_package &&
+        startsWith(github.ref, 'refs/heads/') &&
+        github.ref != 'refs/heads/main') ||
+       (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == 'fuchenw/WordDrizzle' &&
+        github.base_ref == 'ios9-native'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Stage the pinned Theos iPhoneOS 9.3 SDK outside the checkout
+        run: |
+          umask 077
+          private="$RUNNER_TEMP/worddrizzle-ios9-private"
+          mkdir -p "$private/sdks"
+          archive="$private/iPhoneOS9.3.sdk.tar.xz"
+          trap 'rm -f -- "$archive"' EXIT
+          curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --max-time 180 \
+            https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS9.3.sdk.tar.xz \
+            -o "$archive"
+          printf '%s  %s\n' '39df195271aadab894e740ae957005b9af8090593399dffc9aa6204008de3cc1' "$archive" |
+            sha256sum --check --status
+          tar --no-same-owner --no-same-permissions -xJf "$archive" -C "$private/sdks"
+          sdk="$private/sdks/iPhoneOS9.3.sdk"
+          [[ -f "$sdk/SDKSettings.plist" || -f "$sdk/SDKSettings.json" ]]
+
+          # The pinned compact SDK omits liblaunch from its stubs but keeps its
+          # re-export in two copies of libSystem (theos/sdks#10 and #18).
+          # Repair only that dangling token in runner staging; keep the linker,
+          # all exported symbols, and the packaged binary audit unchanged.
+          python3 - "$sdk" <<'PY'
+          import hashlib
+          import sys
+          from pathlib import Path
+
+          sdk = Path(sys.argv[1]).resolve(strict=True)
+          lib = sdk / "usr/lib"
+          primary = lib / "libSystem.B.tbd"
+          mirror = sdk / "System/Library/Frameworks/System.framework/System.tbd"
+          aliases = ("libSystem", "libpthread", "libm", "libc", "libdl",
+                     "libproc", "librpcsvc", "libinfo", "libdbm", "libpoll")
+          digest = "80ee8cfb618b915ee64141a6182f04c1153b5d7ae7f3233ab785be54d933206e"
+          missing = b"/usr/lib/system/liblaunch.dylib, "
+
+          for name in aliases:
+              alias = lib / (name + ".tbd")
+              if not alias.is_symlink() or alias.resolve(strict=True) != primary:
+                  sys.exit("Theos SDK libSystem alias changed; review before linking.")
+          if any((lib / "system").glob("liblaunch.*")):
+              sys.exit("Theos SDK already has liblaunch; review before linking.")
+
+          originals = []
+          for path in (primary, mirror):
+              if path.is_symlink() or not path.is_file():
+                  sys.exit("Theos SDK libSystem stub layout changed; review before linking.")
+              data = path.read_bytes()
+              if hashlib.sha256(data).hexdigest() != digest or data.count(missing) != 1:
+                  sys.exit("Theos SDK libSystem stub changed; review before linking.")
+              originals.append((path, data))
+
+          for path, data in originals:
+              path.write_bytes(data.replace(missing, b""))
+          PY
+
+      - name: Checkout the same revision as the source audit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /ios9-native/Sources/
+            /ios9-native/layout/DEBIAN/preinst
+            /ios9-native/Makefile
+            /ios9-native/control
+            /ios9-native/Resources/Info.plist
+            /ios9-native/Resources/sample_content.sqlite
+            /scripts/smoke-guard.mjs
+            /scripts/audit-ios9-deb.mjs
+
+      - name: Setup Node.js 24 for binary audit
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+
+      - name: Install pinned Theos tools (no SDK installer)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends fakeroot libtinfo6 rsync xz-utils zip
+
+          private="$RUNNER_TEMP/worddrizzle-ios9-private"
+          theos="$private/theos"
+          pinned_theos=cdc3404953920f96877a4701ed083f64616d7d4c
+          git init --quiet "$theos"
+          git -C "$theos" fetch --no-tags --depth 1 https://github.com/theos/theos.git "$pinned_theos"
+          git -C "$theos" checkout --quiet --detach FETCH_HEAD
+          test "$(git -C "$theos" rev-parse HEAD)" = "$pinned_theos"
+          git -C "$theos" -c protocol.file.allow=never submodule update --init --recursive --depth 1
+
+          # Pinned Linux toolchain from the maintainer referenced by Theos' Linux installer.
+          curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --max-time 180 \
+            https://github.com/L1ghtmann/llvm-project/releases/download/test-210562a/iOSToolchain-x86_64.tar.xz \
+            -o "$private/toolchain.tar.xz"
+          printf '%s  %s\n' 'a72a7a577e2fbe2838b6b5e9c72034fa7d114af96f0e1d4b016f18730ce4056e' "$private/toolchain.tar.xz" |
+            sha256sum --check --status
+          mkdir -p "$theos/toolchain"
+          tar --no-same-owner --no-same-permissions -xJf "$private/toolchain.tar.xz" -C "$theos/toolchain"
+          test -x "$theos/toolchain/linux/iphone/bin/clang"
+          "$theos/toolchain/linux/iphone/bin/clang" --version
+
+          curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --max-time 60 \
+            https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_linux_x86_64 \
+            -o "$private/ldid"
+          printf '%s  %s\n' 'd7d8c8b06ec913b2778e3e2e0306b5383e83fafe994a3f8acf25f4a525e2a9e9' "$private/ldid" |
+            sha256sum --check --status
+          chmod 0755 "$private/ldid"
+          echo 'Verified Procursus ldid v2.1.5-procursus8.'
+
+      - name: Cross-build and pseudo-sign only the sample app
+        run: |
+          node scripts/smoke-guard.mjs
+          private="$RUNNER_TEMP/worddrizzle-ios9-private"
+          test -d "$private/sdks/iPhoneOS9.3.sdk"
+          printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<plist version="1.0"><dict/></plist>' \
+            > "$private/entitlements.plist"
+          version=$(sed -n 's/\r$//;s/^Version: //p' ios9-native/control)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+
+          # The sample app has no Objective-C exception handlers. The compact
+          # 9.3 stubs lack the generated unwind import; keep ARC enabled.
+          make -C ios9-native -j2 package \
+            THEOS="$private/theos" THEOS_SDKS_PATH="$private/sdks" \
+            THEOS_BUILD_DIR="$private/build" THEOS_PACKAGE_DIR="$private/packages" \
+            ARCHS=arm64 TARGET="iphone:clang:9.3:9.0" \
+            WordDrizzle_CFLAGS="-fobjc-arc -fno-objc-exceptions" \
+            THEOS_PACKAGE_SCHEME= FINALPACKAGE=1 PACKAGE_VERSION="$version" \
+            TARGET_CODESIGN="$private/ldid" WordDrizzle_CODESIGN_FLAGS="-Cadhoc -Hsha1 -S$private/entitlements.plist"
+
+      - name: Audit the exact binary before releasing any package artifact
+        run: |
+          private="$RUNNER_TEMP/worddrizzle-ios9-private"
+          audit="$RUNNER_TEMP/worddrizzle-ios9-audited"
+          mkdir -p "$audit"
+          shopt -s nullglob
+          packages=("$private/packages/"*.deb)
+          [[ "${#packages[@]}" == 1 && -f "${packages[0]}" && ! -L "${packages[0]}" ]]
+          out="$audit/WordDrizzle-ios9-arm64.deb"
+          install -m 0644 "${packages[0]}" "$out"
+          node scripts/audit-ios9-deb.mjs --deb "$out" --report "$audit/build-audit.md"
+          (cd "$audit" && sha256sum WordDrizzle-ios9-arm64.deb > WordDrizzle-ios9-arm64.deb.sha256)
+          cat "$audit/build-audit.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the audited .deb, checksum and report only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: worddrizzle-ios9-arm64-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/worddrizzle-ios9-audited/WordDrizzle-ios9-arm64.deb
+            ${{ runner.temp }}/worddrizzle-ios9-audited/WordDrizzle-ios9-arm64.deb.sha256
+            ${{ runner.temp }}/worddrizzle-ios9-audited/build-audit.md
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Discard temporary SDK and build staging
+        if: always()
+        run: rm -rf -- "${RUNNER_TEMP:?}/worddrizzle-ios9-private"

@@ -15,7 +15,7 @@ NSInteger WDCurrentReaderTheme(void) {
     return theme;
 }
 
-void WDApplyNavigationBarTheme(UINavigationBar *bar, NSInteger theme) {
+void WDApplyNavigationBarTheme(UINavigationBar * _Nullable bar, NSInteger theme) {
     if (!bar) return;
     UIBarStyle style = UIBarStyleDefault;
     UIColor *barTint = nil;

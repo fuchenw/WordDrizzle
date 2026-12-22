@@ -1,5 +1,7 @@
 ARCHS = arm64
 TARGET = iphone:clang:latest:9.0
+# iOS 9 dpkg may not have xz/lzma decompression tools.
+THEOS_PLATFORM_DEB_COMPRESSION_TYPE = gzip
 
 include $(THEOS)/makefiles/common.mk
 

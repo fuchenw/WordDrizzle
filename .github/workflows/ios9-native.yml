@@ -46,6 +46,7 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /ios9-native/Sources/
+            /ios9-native/layout/DEBIAN/preinst
             /ios9-native/Makefile
             /ios9-native/control
             /ios9-native/Resources/Info.plist
@@ -71,7 +72,7 @@ jobs:
         run: |
           # Exercise the same audit on the same sparse inputs, not the package worktree.
           fixture=$(mktemp -d "$RUNNER_TEMP/worddrizzle-crlf.XXXXXX")
-          cp -R --parents ios9-native/{Sources,Makefile,control,Resources/Info.plist,Resources/sample_content.sqlite} \
+          cp -R --parents ios9-native/{Sources,Makefile,control,Resources/Info.plist,Resources/sample_content.sqlite,layout/DEBIAN/preinst} \
             scripts/audit-ios9-deb.mjs "$fixture/"
           sed -i 's/\r$//;s/$/\r/' "$fixture/ios9-native/control"
           node "$fixture/scripts/audit-ios9-deb.mjs" --source-only --report "$fixture/crlf-audit.md"
@@ -164,6 +165,7 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /ios9-native/Sources/
+            /ios9-native/layout/DEBIAN/preinst
             /ios9-native/Makefile
             /ios9-native/control
             /ios9-native/Resources/Info.plist

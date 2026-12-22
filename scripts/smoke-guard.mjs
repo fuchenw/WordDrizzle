@@ -128,7 +128,10 @@ const nativeSources = [
 const samplePath = nativeRoot + '/Resources/sample_content.sqlite';
 // Only the tracked, byte-exact artifact from prepare-native-db.mjs --sample is allowed.
 const sampleSha256 = '23bab7d1c966e3eea0d1ff30258a518697dd7bd68a8418dcd1e9cb3cd1b35c09';
+const upgradePreinst = nativeRoot + '/layout/DEBIAN/preinst';
+const upgradePreinstSha256 = 'ec7862c050c4cb6029e83cd906b01e6607b4722dca04f88869c21d2faff1420a';
 const requiredNative = [
+  upgradePreinst,
   nativeRoot + '/Makefile', nativeRoot + '/control', nativeRoot + '/Resources/Info.plist',
   samplePath, ...nativeSources.map(name => nativeRoot + '/Sources/' + name)
 ];
@@ -330,7 +333,7 @@ async function checkIos9Native(tracked, violations) {
   }
   const available = new Set();
   for (const entry of entries) {
-    if (entry.raw !== entry.path || entry.mode !== '100644' || entry.stage !== '0' || !requiredNative.includes(entry.path)) {
+    if (entry.raw !== entry.path || entry.mode !== (entry.path === upgradePreinst ? '100755' : '100644') || entry.stage !== '0' || !requiredNative.includes(entry.path)) {
       violations.push('Unexpected tracked native file or mode: ' + entry.path);
     } else {
       available.add(entry.path);
@@ -343,6 +346,8 @@ async function checkIos9Native(tracked, violations) {
     try {
       for (const path of requiredNative) plainPath(path);
       verifyNativeMetadata();
+      expect(createHash('sha256').update(readFileSync(upgradePreinst)).digest('hex') === upgradePreinstSha256,
+        'Unexpected WordDrizzle preinst content');
       for (const name of nativeSources) scanSource(nativeRoot + '/Sources/' + name, violations);
       if (!violations.length) await verifySample();
     } catch (error) {

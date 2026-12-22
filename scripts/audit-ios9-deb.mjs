@@ -14,7 +14,8 @@ const appID = 'com.fuchenw.worddrizzle';
 const executable = 'WordDrizzle';
 const prefix = 'Applications/WordDrizzle.app';
 const sampleName = 'sample_content.sqlite';
-const version = '0.8.0';
+const version = '0.8.1';
+const preinstSha256 = 'ec7862c050c4cb6029e83cd906b01e6607b4722dca04f88869c21d2faff1420a';
 const maxArchive = 32 * 1024 * 1024;
 const maxPlist = 128 * 1024;
 const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -112,8 +113,8 @@ function arArchive(bytes) {
   }
   check(members.length === 3 && members[0].name === 'debian-binary' && members[0].size === 4 &&
     bytes.toString('ascii', members[0].start, members[0].start + 4) === '2.0\n' &&
-    /^control\.tar(?:\.(?:gz|xz|zst|bz2|lzma))?$/.test(members[1].name) &&
-    /^data\.tar(?:\.(?:gz|xz|zst|bz2|lzma))?$/.test(members[2].name), 'Unexpected Debian archive layout');
+    members[1].name === 'control.tar.gz' && members[2].name === 'data.tar.gz',
+    'Legacy iOS 9 packages require gzip control and data members');
 }
 
 function tarText(header, start, size) {
@@ -451,9 +452,12 @@ function binaryAudit(bytes, sample) {
     writeFileSync(staged, bytes, { flag: 'wx', mode: 0o600 });
     run('dpkg-deb', ['--info', staged], 128 * 1024);
     const control = tarEntries(run('dpkg-deb', ['--ctrl-tarfile', staged], 256 * 1024),
-      new Set(['control', 'md5sums']), new Set(['']));
+      new Set(['control', 'md5sums', 'preinst']), new Set(['']));
     check(control.has('control') && !(control.get('control').mode & 0o111), 'Missing or executable Debian control');
     debControl(control.get('control').bytes);
+    const preinst = control.get('preinst');
+    check(preinst && (preinst.mode & 0o777) === 0o755 && sha(preinst.bytes) === preinstSha256,
+      'Missing or modified WordDrizzle-only preinst');
     const paths = [executable, 'Info.plist', sampleName].map(file => prefix + '/' + file);
     const files = tarEntries(run('dpkg-deb', ['--fsys-tarfile', staged], maxArchive),
       new Set(paths), new Set(['', 'Applications', prefix]));
@@ -476,6 +480,8 @@ try {
   debControl(limitedFile(join(root, 'ios9-native', 'control'), 16384));
   appPlist(limitedFile(join(root, 'ios9-native', 'Resources', 'Info.plist'), maxPlist));
   verifyNativeSources();
+  const preinst = limitedFile(join(root, 'ios9-native', 'layout', 'DEBIAN', 'preinst'), 8192);
+  check(sha(preinst) === preinstSha256, 'Unexpected source preinst contents');
   const sample = knownSample();
   const lines = [
     '# WordDrizzle iOS 9 static audit', '',
@@ -489,7 +495,7 @@ try {
     const bytes = limitedFile(values.deb, maxArchive);
     const imported = binaryAudit(bytes, sample);
     lines.push('- Mode: packaged artifact (static audit, PASS).',
-      '- Exact payload and control members; no tar extraction or maintainer script execution.',
+      '- Exact payload and control members; only reviewed WordDrizzle preinst accepted by SHA-256; audit does not execute it.',
       '- Thin arm64 MH_EXECUTE and LC_VERSION_MIN_IPHONEOS 9.0.0.',
       '- Known post-iOS-9 blacklist: checked ' + imported + ' undefined external imports and available ObjC names/C strings.',
       '- Ad-hoc signature: SHA-1 code directory plus sealed code pages and empty XML/optional DER entitlements.',

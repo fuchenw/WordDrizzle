@@ -1,3 +1,4 @@
+import {contextNodes} from './context';
 import { getLemma } from './textProcessor';
 
 export const extractSelectionWord = (text: string) => {
@@ -5,6 +6,22 @@ export const extractSelectionWord = (text: string) => {
   if (!match) return '';
   return getLemma(match[0]);
 };
+
+export function selectionText(doc:Document,selection:Selection){
+  if(!selection?.rangeCount)return '';
+  const range=selection.getRangeAt(0);
+  const container=range.commonAncestorContainer;
+  const root=container.nodeType===Node.TEXT_NODE?container.parentElement:container as Element;
+  let result='';
+  for(const {textNode,separator} of contextNodes(doc,root)){
+    if(!range.intersectsNode(textNode))continue;
+    const start=textNode===range.startContainer?range.startOffset:0;
+    const end=textNode===range.endContainer?range.endOffset:textNode.length;
+    result+=separator+textNode.data.slice(start,end);
+    if(result.length>512)break;
+  }
+  return result.trim();
+}
 
 export const extractSelectionContext = (doc: Document, selection: Selection) => {
   if (!selection.rangeCount) return selection.toString().trim();
@@ -18,16 +35,12 @@ export const extractSelectionContext = (doc: Document, selection: Selection) => 
     baseNode.closest?.('div') ||
     doc.body;
 
-  const walker = doc.createTreeWalker(contextRoot, NodeFilter.SHOW_TEXT);
   let fullText = '';
   let startIndex = -1;
   let endIndex = -1;
 
-  while (walker.nextNode()) {
-    const textNode = walker.currentNode as Text;
-    if (textNode.parentElement?.closest('rt')) {
-      continue;
-    }
+  for(const {textNode,separator} of contextNodes(doc,contextRoot)){
+    fullText+=separator;
     const nodeText = textNode.textContent || '';
     if (textNode === range.startContainer) {
       startIndex = fullText.length + range.startOffset;
@@ -82,7 +95,7 @@ export const trimSelectionRange = (range: Range, doc: Document) => {
 
   while (walker.nextNode()) {
     const node = walker.currentNode as Text;
-    if (!range.intersectsNode(node)) continue;
+    if (!range.intersectsNode(node) || node.parentElement?.closest('rt')) continue;
     const text = node.textContent || '';
     let sliceStart = 0;
     let sliceEnd = text.length;

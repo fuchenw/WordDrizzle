@@ -1,4 +1,4 @@
-import { getLemma } from './textProcessor';
+import { generateHeadwordCandidates } from './lemmatizer';
 import { StarDictSource } from '../types';
 
 type StarDictStatus = 'idle' | 'indexing' | 'ready' | 'error';
@@ -71,17 +71,8 @@ const buildLookupKeys = (term: string, allowFallback: boolean) => {
   const lower = trimmed.toLowerCase();
   keys.push(lower);
   if (allowFallback) {
-    const lemma = getLemma(lower);
-    if (lemma && !keys.includes(lemma)) {
-      keys.push(lemma);
-    }
-    const firstToken = lower.split(/\s+/)[0];
-    if (firstToken && !keys.includes(firstToken)) {
-      keys.push(firstToken);
-    }
-    const firstLemma = getLemma(firstToken);
-    if (firstLemma && !keys.includes(firstLemma)) {
-      keys.push(firstLemma);
+    for (const candidate of generateHeadwordCandidates(lower)) {
+      if(!keys.includes(candidate))keys.push(candidate);
     }
   }
   return keys;
@@ -116,7 +107,13 @@ export const loadStarDict = (entry: StarDictSource): Promise<void> => {
   return task;
 };
 
-const readDefinition = async (cache: StarDictCacheEntry, { offset, size }: StarDictIndexEntry) => {
+const readDefinition = async (
+  cache: StarDictCacheEntry,
+  { offset, size }: StarDictIndexEntry
+): Promise<string | null> => {
+  if (!Number.isInteger(offset) || !Number.isInteger(size) || offset < 0 || size < 0) {
+    return null;
+  }
   if (!size) return '';
   if (!cache.fullDictionary) {
     const response = await fetch(cache.dictUrl, {
@@ -132,6 +129,9 @@ const readDefinition = async (cache: StarDictCacheEntry, { offset, size }: StarD
     }
     // Static hosts without byte ranges return the entire file.
     cache.fullDictionary = data;
+  }
+  if (offset > cache.fullDictionary.byteLength || size > cache.fullDictionary.byteLength - offset) {
+    return null;
   }
   return decoder.decode(new Uint8Array(cache.fullDictionary, offset, size));
 };

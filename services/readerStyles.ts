@@ -19,7 +19,13 @@ const hexToRgba = (hex: string, alpha: number) => {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 };
 
+export const themes={white:['#FFFFFF','#111827'],night:['#151B23','#E2E8F0'],paper:['#F6F1E7','#2C261F']};
 export const applyDocumentSettings = (doc: Document, currentSettings: UserSettings) => {
+  const [bg,ink]=themes[currentSettings.readerTheme];
+  const root=doc.documentElement.style;
+  root.setProperty('--page',bg);
+  root.setProperty('--ink',ink);
+  root.setProperty('--link',currentSettings.readerTheme==='night'?'#93c5fd':'#1d4ed8');
   doc.body.classList.toggle('hide-ruby', !currentSettings.showRuby);
   doc.body.classList.toggle('hide-highlights', !currentSettings.showHighlights);
   doc.body.classList.toggle('hide-known-highlights', !currentSettings.showKnownHighlights);
@@ -41,7 +47,7 @@ export const applyDocumentSettings = (doc: Document, currentSettings: UserSettin
     const color = knownHighlightColors[index] || knownHighlightColors[knownHighlightColors.length - 1];
     doc.documentElement.style.setProperty(
       `--known-${status}-bg`,
-      hexToRgba(color, 0.35)
+      hexToRgba(color, currentSettings.readerTheme==='night'?0.22:0.35)
     );
   });
   if (doc.getElementById('worddrizzle-style')) return;
@@ -49,6 +55,9 @@ export const applyDocumentSettings = (doc: Document, currentSettings: UserSettin
   style.id = 'worddrizzle-style';
   doc.head.appendChild(style);
   style.textContent = `
+    html,body { background:var(--page)!important; }
+    body,p,div,h1,h2,h3,li,span { color:var(--ink)!important; }
+    a { color:var(--link)!important; }
     .hide-ruby .dialect-rt { display: none !important; }
     .hide-highlights .dialect-word.level-0 .dialect-rb,
     .hide-highlights .dialect-word.level-1 .dialect-rb,

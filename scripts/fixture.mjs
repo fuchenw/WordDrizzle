@@ -1,6 +1,6 @@
 import JSZip from 'jszip';
 
-export async function sampleBook() {
+export async function sampleBook(firstBody = undefined) {
   const zip = new JSZip();
   zip.file('mimetype', 'application/epub+zip');
   zip.file('META-INF/container.xml', `<?xml version="1.0"?>
@@ -18,7 +18,7 @@ export async function sampleBook() {
     <spine><itemref idref="a"/><itemref idref="b"/></spine>
   </package>`);
   for (const [name, title, body] of [
-    ['one', 'Morning', 'The dogs walk along the river. A small boat moves slowly under the bridge.'],
+    ['one', 'Morning', firstBody ?? 'The dogs walk along the river. A small boat moves slowly under the bridge.'],
     ['two', 'Evening', 'The sky turns dark. We walk home together.']
   ]) {
     zip.file('book/' + name + '.xhtml', `<html xmlns="http://www.w3.org/1999/xhtml"><head><title>${title}</title></head>

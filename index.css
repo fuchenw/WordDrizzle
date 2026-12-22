@@ -1,3 +1,60 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+.study h1 {
+  font:
+    bold 1.8rem Georgia,
+    serif;
+}
+.study h2 {
+  margin: 1.5rem 0 0.75rem;
+  font-weight: 600;
+}
+.study button,
+.study select,
+.study input[type='search'],
+.reader-panel select {
+  border: 1px solid #cbd5e1;
+  border-radius: 0.5rem;
+  padding: 0.4rem 0.7rem;
+  color: #1e293b;
+  background: white;
+}
+.study button:hover,
+.study button[aria-pressed='true'] {
+  color: white;
+  background: #1d4ed8;
+}
+button:disabled {
+  opacity: 0.5;
+}
+summary {
+  cursor: pointer;
+}
+.reader-shell,
+.reader-shell .bg-white,
+.reader-shell [class*='bg-white/'],
+.reader-panel {
+  background: var(--paper) !important;
+  color: var(--ink) !important;
+}
+.reader-shell [class*='text-gray-'] {
+  color: var(--ink) !important;
+}
+.reader-shell button:hover {
+  background: #94a3b844;
+}
+.reader-panel {
+  position: absolute;
+  top: 3.5rem;
+  right: 1rem;
+  z-index: 40;
+  border: 1px solid #94a3b8;
+  padding: 1rem;
+  border-radius: 0.75rem;
+  max-height: 75vh;
+  overflow: auto;
+  width: min(24rem, 92vw);
+  box-shadow: 0 8px 28px #0002;
+}

@@ -1,18 +1,22 @@
+import {useReading} from '../services/reading';
+import {Preferences,Speak} from './Preferences';
+import {themes} from '../services/readerStyles';
+import {normalizeWordKey} from '../services/nativeSync';
 import React, { useEffect, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { ReactReader } from 'react-reader';
 import { Annotation, Book, DictEntry, KnownWordStatus, KnownWordsMap, UserSettings } from '../types';
 import {
-  addAnnotation,
+  recordLookup,
   db,
   getLearningWordsByBook,
   getUserSettings,
-  setWordStatus,
+  syncWordVocabStatus,
   updateBookProgress,
   updateUserSettings
 } from '../services/db';
 import { exportVocabCsv } from '../services/export';
-import { applyWordDecoration, processNode } from '../services/textProcessor';
+import { applyWordDecoration, processNode, truncateDefinition } from '../services/textProcessor';
 import { loadDictionary } from '../services/dictionary';
 import { getStarDictStatus, loadStarDict, lookupStarDictDefinition } from '../services/stardict';
 import { ArrowLeft, Bookmark, Download, Highlighter, Languages, X } from 'lucide-react';
@@ -20,7 +24,7 @@ import { AVAILABLE_STARDICTS, DEFAULT_SETTINGS } from '../constants';
 import Button from './Button';
 import { applyDocumentSettings, KNOWN_STATUS_OPTIONS } from '../services/readerStyles';
 import { scheduleRubyLayout } from '../services/rubyLayout';
-import { extractSelectionWord, extractSelectionContext, trimSelectionRange, getNonWhitespaceRanges } from '../services/selection';
+import { selectionText, extractSelectionWord, extractSelectionContext, trimSelectionRange, getNonWhitespaceRanges } from '../services/selection';
 
 interface ReaderProps {
   book: Book;
@@ -34,14 +38,46 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
   // epubjs works best with 'undefined' or a string CFI for initial location.
   const [location, setLocation] = useState<string | number | undefined>(book.lastCfi || undefined);
   const knownWordsRef = useRef<KnownWordsMap>({});
-  const knownWordsAppliedRef = useRef<{ version: number; level: number; dictionary: Record<string, DictEntry> | null; rendition: any } | null>(null);
+  const knownWordsAppliedRef = useRef<{ map:KnownWordsMap; mode:number; version: number; level: number; dictionary: Record<string, DictEntry> | null; rendition: any } | null>(null);
   const [rendition, setRendition] = useState<any>(null);
   const [selectedWord, setSelectedWord] = useState<{ word: string; rect: DOMRect; context: string } | null>(null);
   const [selectedPhrase, setSelectedPhrase] = useState<{ text: string; cfiRange: string; word: string; context: string } | null>(null);
   const [selectedDefinition, setSelectedDefinition] = useState<string | null>(null);
   const [definitionStatus, setDefinitionStatus] = useState<'idle' | 'loading' | 'ready' | 'empty' | 'error'>('idle');
   const [bookSource, setBookSource] = useState<string | ArrayBuffer | null>(null);
-  const settings = useLiveQuery(getUserSettings, [], DEFAULT_SETTINGS);
+  // Reload the merged wordbook only on open and bulk/settings changes.
+  // The active reader applies individual commits directly to its mounted documents.
+  const snapshot = useLiveQuery(()=>db.settings.get('default').then(row=>row??null),[]);
+  const [settings,loadSettings]=useState<UserSettings>(DEFAULT_SETTINGS);
+  const [ready,setReady]=useState(false);
+  useEffect(()=>{
+    let active=true;
+    if(snapshot!==undefined) getUserSettings().then(value=>{
+      if(!active)return;
+      knownWordsRef.current=value.knownWords;
+      settingsRef.current=value;
+      loadSettings(value);
+      setReady(true);
+    });
+    return ()=>{ active=false; };
+  },[snapshot]);
+  const activity=useReading();
+  const [panel,setPanel]=useState('');
+  const marks=useLiveQuery(()=>db.bookmarks.where('bookId').equals(book.id).toArray(),[book.id],[]);
+  const cfi=typeof location==='string'?location:'';
+  const currentMark=marks.find(m=>m.cfi===cfi);
+  async function toggleMark(){
+    if(currentMark)return db.bookmarks.delete(currentMark.id);
+    const contents=rendition?.getContents()?.[0];
+    const sample:string[]=[];
+    for(const el of contents?.document.querySelectorAll('.dialect-rb')??[]){
+      const rect=el.getBoundingClientRect();
+      if(rect.left>=0&&rect.left<contents.window.innerWidth&&rect.top>=0&&rect.top<contents.window.innerHeight)sample.push(el.textContent);
+      if(sample.length>=12)break;
+    }
+    const title=sample.join(' ').slice(0,40)||book.title;
+    await db.bookmarks.add({bookId:book.id,cfi,title,note:'',createdAt:Date.now()});
+  }
   const settingsRef = useRef(settings);
   const prevSettingsRef = useRef<UserSettings | null>(null);
   const hoveredWordRef = useRef<string | null>(null);
@@ -55,6 +91,7 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
   const [dictionary, setDictionary] = useState<Record<string, DictEntry> | null>(null);
   const dictionaryRef = useRef<Record<string, DictEntry> | null>(null);
   const renditionRef = useRef<any>(null);
+  const bookIdRef = useRef<number | undefined>(book.id);
   const currentSectionIndexRef = useRef<number | null>(null);
   const [isDictionaryLoading, setIsDictionaryLoading] = useState(true);
   const [sectionPageInfo, setSectionPageInfo] = useState<{ page: number; total: number } | null>(null);
@@ -90,6 +127,10 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
   useEffect(() => {
     renditionRef.current = rendition;
   }, [rendition]);
+
+  useEffect(() => {
+    bookIdRef.current = book.id;
+  }, [book.id]);
 
   useEffect(() => {
     if (!rendition || !rendition.on) return;
@@ -153,6 +194,7 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
   }, [book.id]);
 
   useEffect(() => {
+    if(pageMode!=='book')return;
     const locations = rendition?.book?.locations;
     if (!locations) return;
     const total = getLocationsTotal(locations);
@@ -186,7 +228,7 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
     return () => {
       cancelled = true;
     };
-  }, [rendition, book.id]);
+  }, [rendition, book.id,pageMode]);
 
   useEffect(() => {
     let active = true;
@@ -235,6 +277,7 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
   const locationChanged = (epubcifi: string | number) => {
     if (epubcifi === undefined || epubcifi === null) return;
     if (typeof epubcifi === 'string' && epubcifi.trim() === '') return;
+    activity.current(epubcifi===location?0:Math.round(innerWidth*innerHeight/480));
     setLocation(epubcifi);
     if (book.id && typeof epubcifi === 'string') {
       updateBookProgress(book.id, epubcifi);
@@ -243,6 +286,8 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
 
   const handleWordClick = (word: string, rect: DOMRect, context: string) => {
     setSelectedPhrase(null);
+    activity.current();
+    void recordLookup(word);
     setSelectedWord({ word, rect, context });
   };
 
@@ -300,6 +345,8 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
       if (!pending) return;
       selectionPendingRef.current = null;
       setSelectedWord(null);
+      activity.current();
+      void recordLookup(pending.text.replace(/\s+/g,' '));
       setSelectedPhrase({
         text: pending.text,
         cfiRange: pending.cfiRange,
@@ -348,8 +395,54 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
     return { page: Math.min(locIndex + 1, total), total };
   };
 
-  const updateKnownWordStatus = async (word: string, status: KnownWordStatus) => {
-    await setWordStatus(word, status);
+  const extractHoveredContext = (word: string) => {
+    const contentsList = renditionRef.current?.getContents ? renditionRef.current.getContents() : [];
+    for (const contents of contentsList) {
+      const doc: Document | undefined = contents?.document;
+      if (!doc) continue;
+      const hovered = doc.querySelector('.dialect-word:hover') as HTMLElement | null;
+      if (!hovered) continue;
+      if (hovered.dataset.word && hovered.dataset.word !== word) continue;
+      const block = hovered.closest('p, li, blockquote') || hovered.closest('div') || doc.body;
+      if (!block) continue;
+      const clone = block.cloneNode(true) as HTMLElement;
+      clone.querySelectorAll('.dialect-rt, rt').forEach((rt) => rt.remove());
+      const normalized = (clone.textContent || '').replace(/\s+/g, ' ').trim();
+      if (normalized) return normalized.length > 280 ? `${normalized.slice(0, 277)}...` : normalized;
+    }
+    return '';
+  };
+
+  const updateKnownWordStatus = async (
+    word: string,
+    status: KnownWordStatus,
+    meta?: { translation?: string; context?: string; cfi?: string }
+  ) => {
+    activity.current();
+    const raw=word;
+    word=normalizeWordKey(word.replace(/\s+/g,' '));
+    const rawDefinition = meta?.translation ?? dictionaryRef.current?.[word]?.definition ?? '';
+    const translation = truncateDefinition(rawDefinition).replace(/,/g, '，');
+    const context = (meta?.context ?? extractHoveredContext(word)).trim();
+    await syncWordVocabStatus(raw, status, {
+      cfi:meta?.cfi,bookTitle:book.title,
+      translation,
+      context,
+      bookId: bookIdRef.current
+    });
+    Object.defineProperty(knownWordsRef.current,word,{value:status,enumerable:true,writable:true,configurable:true});
+    if(meta?.cfi) applyPhraseAnnotations();
+    else for(const contents of renditionRef.current?.getContents()??[]){
+      const doc:Document=contents.document;
+      let resize=false;
+      doc.querySelectorAll<HTMLElement>('.dialect-word[data-word="'+CSS.escape(word)+'"]').forEach(ruby=>{
+        const before=ruby.childElementCount;
+        const current=settingsRef.current;
+        applyWordDecoration(ruby,status,dictionaryRef.current?.[word],current.userLevel,current.glossHideMode);
+        resize ||= before!==ruby.childElementCount;
+      });
+      if(resize)scheduleOverlapUpdate(doc);
+    }
     showToast(`Marked ${word} -> ${status}`);
   };
 
@@ -448,7 +541,7 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
     const list = annotationsRef.current;
     if (!currentRendition || !contents || !list?.length) return;
     list.forEach((annotation) => {
-      const status = annotation.status || knownWordsRef.current[annotation.text];
+      const status = knownWordsRef.current[normalizeWordKey(annotation.text.replace(/\s+/g,' '))] || annotation.status;
       const existing = phraseHighlightMapRef.current.get(annotation.cfiRange);
       if (!status) {
         if (existing && currentRendition.annotations?.remove) {
@@ -460,6 +553,10 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
         }
         return;
       }
+      if(!options?.force && existing?.status===status)return;
+      const spine = getContentsSectionIndex(contents);
+      const step = annotation.cfiRange.match(/^epubcfi\(\/6\/(\d+)/);
+      if(step && spine!==null && Number(step[1])!==2*(spine+1)) return;
       let range: Range | null = null;
       try {
         range = contents.range(annotation.cfiRange);
@@ -521,13 +618,14 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
     const body = doc.body;
     applyDocumentSettings(doc, settingsRef.current);
     const dictionaryMap = dictionaryRef.current;
-    if (!dictionaryMap) return;
+    if (!dictionaryMap || body.dataset.decorating) return;
+    body.dataset.decorating="1";
     processingCountRef.current += 1;
     setIsProcessing(true);
-    window.requestAnimationFrame(() => {
+    window.requestAnimationFrame(async () => {
       try {
         if (!doc.defaultView) return;
-        processNode(
+        await processNode(
           body,
           knownWordsRef.current,
           settingsRef.current.userLevel,
@@ -535,8 +633,9 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
           dictionaryMap,
           (w, r, c) => {
             handleWordClick(w, r, c);
-          }
+          }, settingsRef.current.glossHideMode
         );
+        if(!doc.defaultView)return;
         scheduleOverlapUpdate(doc);
         applyPhraseAnnotationsToContents(contents, { force: true });
       } finally {
@@ -566,7 +665,8 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
 
     const handleSelected = (cfiRange: string, contents: any) => {
       const selection = contents.window.getSelection();
-      const text = selection?.toString().trim();
+      const text = selectionText(contents.document,selection).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g,'').trim();
+      if(text?.length>512){showToast('Select up to 512 characters');return;}
       if (!text) return;
       const word = extractSelectionWord(text);
       if (!word) return;
@@ -606,25 +706,27 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
     if (!dictionary || !rendition) return;
     const version = settings.knownWordsUpdatedAt ?? 0;
     const applied = knownWordsAppliedRef.current;
-    if (applied && applied.version === version && applied.level === settings.userLevel && applied.dictionary === dictionary && applied.rendition === rendition) {
+    if (applied && applied.mode===settings.glossHideMode && applied.version === version && applied.level === settings.userLevel && applied.dictionary === dictionary && applied.rendition === rendition) {
       return;
     }
-    knownWordsAppliedRef.current = { version, level: settings.userLevel, dictionary, rendition };
-    const knownMap = settings.knownWords || {};
-    const contentsList = rendition.getContents ? rendition.getContents() : [];
-    const nearbyContents = getNearbyContents(contentsList);
-    nearbyContents.forEach((contents: any) => {
-      const doc: Document = contents.document;
-      doc.querySelectorAll<HTMLElement>('.dialect-word').forEach(ruby => {
-        const word = ruby.dataset.word || '';
-        const status = Object.hasOwn(knownMap, word) ? knownMap[word] : undefined;
-        if (ruby.dataset.knownStatus !== (status || '') || applied?.level !== settings.userLevel) {
-          applyWordDecoration(ruby, status, dictionary[word], settings.userLevel);
-        }
+    knownWordsAppliedRef.current = { map:settings.knownWords,mode:settings.glossHideMode,version, level: settings.userLevel, dictionary, rendition };
+    const knownMap = settings.knownWords;
+    const full=!applied||applied.mode!==settings.glossHideMode||applied.level!==settings.userLevel||applied.dictionary!==dictionary||applied.rendition!==rendition;
+    const changed=full?[]:[...new Set([...Object.keys(knownMap),...Object.keys(applied.map)])].filter(k=>knownMap[k]!==applied.map[k]);
+    if(!full&&!changed.length)return;
+    const selector=full||changed.length>10?'.dialect-word':changed.map(k=>'.dialect-word[data-word="'+CSS.escape(k)+'"]').join(',');
+    for(const contents of rendition.getContents()){
+      const doc:Document=contents.document;
+      let resize=false;
+      doc.querySelectorAll<HTMLElement>(selector).forEach(ruby=>{
+        const word=ruby.dataset.word;
+        const before=ruby.childElementCount;
+        applyWordDecoration(ruby,Object.hasOwn(knownMap,word)?knownMap[word]:undefined,dictionary[word],settings.userLevel,settings.glossHideMode);
+        resize ||= before!==ruby.childElementCount;
       });
-      scheduleOverlapUpdate(contents.document);
-    });
-  }, [dictionary, rendition, settings.knownWordsUpdatedAt, settings.userLevel]);
+      if(resize)scheduleOverlapUpdate(doc);
+    }
+  }, [dictionary, rendition, settings.knownWordsUpdatedAt, settings.userLevel,settings.glossHideMode]);
 
   useEffect(() => {
     const lookupWord = selectedWord?.word || selectedPhrase?.text;
@@ -700,7 +802,8 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
         scheduleOverlapUpdate(doc);
       }
     });
-  }, [rendition, settings]);
+  }, [rendition,settings.readerTheme,settings.showRuby,settings.showHighlights,settings.showKnownHighlights,
+    settings.translationFontSize,settings.translationColor,settings.highlightColors.join(),settings.knownHighlightColors.join()]);
 
   const closePopup = () => {
     setSelectedWord(null);
@@ -710,11 +813,11 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
   const handleSetKnownStatus = async (status: KnownWordStatus) => {
     const entry = selectedWord?.word || selectedPhrase?.text;
     if (!entry) return;
-    const isPhraseSelection = Boolean(selectedPhrase && !selectedWord);
-    if (isPhraseSelection && book.id) {
-      await addAnnotation(book.id, selectedPhrase.cfiRange, selectedPhrase.text, status);
-    }
-    await updateKnownWordStatus(entry, status);
+    await updateKnownWordStatus(entry, status, {
+      cfi:selectedPhrase?.cfiRange,
+      translation: popupDefinition,
+      context: popupContext
+    });
     closePopup();
   };
 
@@ -727,7 +830,7 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
     }
     const safeTitle = book.title.replace(/[^a-z0-9]+/gi, '_').replace(/^_+|_+$/g, '') || `book_${book.id}`;
     const fileName = `worddrizzle_${safeTitle.toLowerCase()}_${new Date().toISOString().slice(0, 10)}.csv`;
-    exportVocabCsv(words, fileName);
+    exportVocabCsv(words.map(w=>({...w,bookTitle:w.bookTitle||book.title})), fileName);
   };
 
   const toggleSetting = async (key: 'showRuby' | 'showHighlights' | 'showKnownHighlights') => {
@@ -746,7 +849,7 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
   const pageDisplay = activePageInfo ? `${activePageInfo.page} / ${activePageInfo.total}` : '-- / --';
   const shouldShowPageInfo = Boolean(sectionPageInfo || bookPageInfo);
 
-  if (!bookSource) {
+  if (!bookSource || !ready) {
     return (
       <div className="h-screen flex items-center justify-center bg-white">
         <div className="animate-pulse flex flex-col items-center">
@@ -758,7 +861,17 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
   }
 
   return (
-    <div className="h-screen flex flex-col bg-white">
+    <div className="reader-shell h-screen flex flex-col bg-white" style={{'--paper':themes[settings.readerTheme][0],'--ink':themes[settings.readerTheme][1]} as React.CSSProperties}>
+      {panel&&<aside className="reader-panel">
+        <button className="float-right" onClick={()=>setPanel('')}>Close</button>
+        {panel==='theme'?<Preferences settings={settings}/>:<>
+          <h3 className="font-bold">Bookmarks</h3>
+          {marks.map(m=><div key={m.id} className="border-t py-3">
+            <button onClick={()=>{rendition.display(m.cfi);setPanel('')}}>{m.title} ↗</button>
+            <input className="block text-slate-800 border my-1" placeholder="Note" defaultValue={m.note} onBlur={e=>db.bookmarks.update(m.id,{note:e.target.value})}/>
+            <small>{new Date(m.createdAt).toLocaleString()}</small> <button onClick={()=>db.bookmarks.delete(m.id)}>Delete</button>
+          </div>)}</>}
+      </aside>}
       {/* Header */}
       <div className="h-14 border-b border-gray-200 flex items-center justify-between px-4 bg-white z-10">
         <button onClick={onBack} aria-label="Back to library" className="p-2 hover:bg-gray-100 rounded-full text-gray-600">
@@ -766,6 +879,10 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
         </button>
         <h2 className="font-serif font-medium text-gray-800 truncate max-w-md">{book.title}</h2>
         <div className="flex gap-2">
+          <button
+            onClick={()=>setPanel(panel==='theme'?'':'theme')}>Aa</button>
+          <button disabled={!cfi} onClick={toggleMark} title="Toggle bookmark">{currentMark?'★':'☆'}</button>
+          <button onClick={()=>setPanel(panel==='marks'?'':'marks')}>Bookmarks</button>
           <button
             onClick={() => toggleSetting('showRuby')}
             className={`p-2 rounded-full transition-colors ${settings.showRuby ? 'bg-blue-50 text-blue-700' : 'text-gray-600 hover:bg-gray-100'}`}
@@ -853,10 +970,12 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
         <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center pointer-events-none">
           <div className="absolute inset-0 bg-black/20 pointer-events-auto" onClick={closePopup}></div>
 
-          <div className="bg-white p-6 rounded-t-xl sm:rounded-xl shadow-xl w-full max-w-md pointer-events-auto transform transition-all m-4">
+          <div className="bg-white max-h-[85vh] overflow-auto break-words p-6 rounded-t-xl sm:rounded-xl shadow-xl w-full max-w-md pointer-events-auto transform transition-all m-4">
             <div className="flex justify-between items-start mb-4">
               <div>
                 <h3 className="text-2xl font-serif font-bold text-gray-900 capitalize">{popupWord}</h3>
+                <button onClick={()=>updateUserSettings({lookupFontSize:settings.lookupFontSize-1})}>A−</button> · <button onClick={()=>updateUserSettings({lookupFontSize:settings.lookupFontSize+1})}>A+</button>
+                <Speak settings={settings} word={popupWord} context={popupContext}/>
                 {popupContext && (
                   <p className="text-sm text-gray-500 mt-2 line-clamp-3">{popupContext}</p>
                 )}
@@ -871,7 +990,7 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
                     <p className="text-xs text-gray-400 mt-1">No definition found.</p>
                   )}
                   {popupDefinition && (
-                    <p className="text-gray-500 italic mt-2 whitespace-pre-wrap">{popupDefinition}</p>
+                    <p style={{fontSize:settings.lookupFontSize}} className="text-gray-500 italic mt-2 whitespace-pre-wrap">{popupDefinition}</p>
                   )}
                 </div>
               </div>

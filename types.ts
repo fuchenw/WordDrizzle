@@ -43,6 +43,13 @@ export enum WordStatus {
 
 export interface VocabWord {
   id?: number;
+  rating?: KnownWordStatus;
+  lookupCount?: number;
+  updatedAt?: number;
+  bookTitle?: string;
+  sourceHash?: string;
+  chapterIndex?: number;
+  charOffset?: number;
   word: string; // The lemma (root form)
   level: WordLevel;
   status: WordStatus;
@@ -53,6 +60,12 @@ export interface VocabWord {
 }
 
 export interface UserSettings {
+  readerTheme: 'paper' | 'white' | 'night';
+  lookupFontSize: number;
+  glossHideMode: 0 | 1 | 2;
+  speechAccent: 'en-US' | 'en-GB';
+  speechRate: number;
+  lastCsvExportAt: number;
   userLevel: WordLevel; // User ignores words below this level
   showRuby: boolean;
   showHighlights: boolean;

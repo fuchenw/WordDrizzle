@@ -3,12 +3,18 @@ import { LayoutGrid, Settings as SettingsIcon } from 'lucide-react';
 import Library from './components/Library';
 import { Book } from './types';
 
+import {useLiveQuery} from 'dexie-react-hooks';
+import {db} from './services/db';
+import {overdue} from './services/srs';
+const Vocab=lazy(()=>import('./components/Vocab'));
+const Stats=lazy(()=>import('./components/Stats'));
 const Reader = lazy(() => import('./components/Reader'));
 const Settings = lazy(() => import('./components/Settings'));
-type View = 'library' | 'settings' | Book;
+type View = 'library' | 'settings' | 'vocab' | 'stats' | Book;
 
 const App: React.FC = () => {
   const [view, setView] = useState<View>('library');
+  const due=useLiveQuery(()=>typeof view==='object'?Promise.resolve(0):db.vocab.filter(w=>overdue(w)>=0).count(),[view],0);
   if (typeof view === 'object') {
     return <Reader book={view} onBack={() => setView('library')} />;
   }
@@ -32,6 +38,8 @@ const App: React.FC = () => {
                 <LayoutGrid size={18} className="mr-2" />
                 Library
               </button>
+              <button onClick={()=>setView('vocab')}>Vocab <b className="text-blue-700">{due}</b></button>
+              <button onClick={()=>setView('stats')}>Stats</button>
               <button
                 onClick={() => setView('settings')}
                 className={`flex items-center px-3 py-2 rounded-md text-sm font-medium transition-colors ${view === 'settings' ? 'bg-blue-50 text-blue-700' : 'text-gray-600 hover:text-gray-900 hover:bg-gray-100'}`}
@@ -46,6 +54,8 @@ const App: React.FC = () => {
 
       {/* Main Content */}
       <main>
+        {view==='stats'&&<Stats/>}
+        {view==='vocab'&&<Vocab/>}
         {view === 'library' && <Library onOpenBook={setView} />}
         {view === 'settings' && <Settings />}
       </main>

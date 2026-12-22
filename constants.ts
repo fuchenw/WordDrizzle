@@ -1,6 +1,8 @@
 import { WordLevel, UserSettings, HighlightPalette } from './types';
 
 export const DEFAULT_SETTINGS: UserSettings = {
+  readerTheme: 'white', lookupFontSize: 16, glossHideMode: 1,
+  speechAccent: 'en-US', speechRate: 1, lastCsvExportAt: 0,
   userLevel: WordLevel.Foundational,
   showRuby: true,
   showHighlights: true,

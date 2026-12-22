@@ -1,19 +1,8 @@
-import nlp from 'compromise';
+import { contextNodes } from './context';
+import { resolveLemma } from './lemmatizer';
 import { DictEntry, KnownWordsMap, KnownWordStatus, WordLevel } from '../types';
 
-const lemmaCache = new Map<string, string>();
-
-export const getLemma = (text: string): string => {
-  const cleaned = text.toLowerCase().replace(/[^a-z]/g, '');
-  if (!cleaned) return '';
-  const cached = lemmaCache.get(cleaned);
-  if (cached) return cached;
-  const doc = nlp(cleaned);
-  const root = doc.verbs().toInfinitive().text() || doc.nouns().toSingular().text() || cleaned;
-  if (lemmaCache.size >= 20000) lemmaCache.clear();
-  lemmaCache.set(cleaned, root);
-  return root;
-};
+export const getLemma = resolveLemma;
 
 export const truncateDefinition = (definition: string, maxSegments = 2): string => {
   const text = definition.replace(/\s+/g, ' ').trim();
@@ -30,26 +19,22 @@ export const truncateDefinition = (definition: string, maxSegments = 2): string 
       }
     }
   }
-  const trimmed = compact.slice(0, cutIndex).replace(/[;,\uFF1B\uFF0C\s]+$/g, '').trim();
+  const trimmed = compact
+    .slice(0, cutIndex)
+    .replace(/[;,\uFF1B\uFF0C\s]+$/g, '')
+    .trim();
   return trimmed.replace(/;/g, '\uFF1B');
 };
 
 const extractSentenceContext = (doc: Document, ruby: HTMLElement, rb: HTMLElement) => {
-  const contextRoot =
-    ruby.closest('p, li, blockquote') ||
-    ruby.closest('div') ||
-    doc.body;
+  const contextRoot = ruby.closest('p, li, blockquote') || ruby.closest('div') || doc.body;
 
-  const walker = doc.createTreeWalker(contextRoot, NodeFilter.SHOW_TEXT);
   let fullText = '';
   let wordStart = -1;
   const wordLength = rb.textContent?.length || 0;
 
-  while (walker.nextNode()) {
-    const textNode = walker.currentNode as Text;
-    if (textNode.parentElement?.closest('rt')) {
-      continue;
-    }
+  for (const { textNode, separator } of contextNodes(doc, contextRoot)) {
+    fullText += separator;
     const nodeText = textNode.textContent || '';
     if (rb.contains(textNode)) {
       wordStart = fullText.length;
@@ -83,14 +68,25 @@ const extractSentenceContext = (doc: Document, ruby: HTMLElement, rb: HTMLElemen
 };
 
 export const applyWordDecoration = (
-  ruby: HTMLElement, status: KnownWordStatus | undefined, entry: DictEntry | undefined, userLevel: WordLevel
+  ruby: HTMLElement,
+  status: KnownWordStatus | undefined,
+  entry: DictEntry | undefined,
+  userLevel: WordLevel,
+  mode = 1
 ) => {
   const level = !status && entry && entry.level > userLevel ? String(entry.level) : '';
   ruby.className = 'dialect-word' + (status ? ' known-' + status : level ? ' level-' + level : '');
   ruby.dataset.level = level;
   ruby.dataset.knownStatus = status || '';
   const existing = ruby.querySelector<HTMLElement>('.dialect-rt');
-  if ((!level && !status) || status === 'w' || status === 'i' || !entry?.definition) {
+  if (
+    (!level && !status) ||
+    status === 'w' ||
+    status === 'i' ||
+    (mode >= 1 && status === '5') ||
+    (mode === 2 && (status === '3' || status === '4')) ||
+    !entry?.definition
+  ) {
     existing?.remove();
     return;
   }
@@ -103,13 +99,14 @@ export const applyWordDecoration = (
 
 // The core dialectic rendering logic
 // This runs inside the iframe context usually, or on the DOM nodes passed to it
-export const processNode = (
+export const processNode = async (
   node: Node,
   knownWords: KnownWordsMap,
   userLevel: WordLevel,
   doc: Document,
   dictionary: Record<string, DictEntry>,
-  onWordClick: (word: string, rect: DOMRect, context: string) => void
+  onWordClick: (word: string, rect: DOMRect, context: string) => void,
+  mode = 1
 ) => {
   const treeWalker = doc.createTreeWalker(node, NodeFilter.SHOW_TEXT);
   const nodesToReplace: { textNode: Text; words: string[] }[] = [];
@@ -128,45 +125,49 @@ export const processNode = (
   }
 
   // Replace nodes (must be done after traversal to avoid infinite loops)
-  nodesToReplace.forEach(({ textNode, words }) => {
+  node.addEventListener('click', (event) => {
+    const ruby = (event.target as Element)?.closest<HTMLElement>('.dialect-word');
+    if (!ruby || !doc.getSelection()?.isCollapsed) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const rb = ruby.firstElementChild as HTMLElement;
+    onWordClick(ruby.dataset.word, ruby.getBoundingClientRect(), extractSentenceContext(doc, ruby, rb));
+  });
+  let start = performance.now();
+  for (const { textNode, words } of nodesToReplace) {
     const fragment = doc.createDocumentFragment();
 
-    words.forEach((segment) => {
-      const cleanWord = getLemma(segment);
+    for (const segment of words) {
+      if (performance.now() - start > 12) {
+        await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+        if (!doc.defaultView) return;
+        start = performance.now();
+      }
+      if (!/^[a-zA-Z]/.test(segment)) {
+        if (segment) fragment.appendChild(doc.createTextNode(segment));
+        continue;
+      }
+      const cleanWord = getLemma(segment, dictionary, knownWords);
       const dictEntry = Object.hasOwn(dictionary, cleanWord) ? dictionary[cleanWord] : undefined;
       const knownStatus = Object.hasOwn(knownWords, cleanWord) ? knownWords[cleanWord] : undefined;
-      const isWord = /^[a-zA-Z]/.test(segment);
-      if (isWord) {
-        const ruby = doc.createElement('ruby');
-        ruby.dataset.word = cleanWord;
-        ruby.style.cursor = 'pointer';
-        ruby.style.transition = 'all 0.2s';
 
-        const rb = doc.createElement('rb');
-        rb.className = 'dialect-rb';
-        rb.textContent = segment;
+      const ruby = doc.createElement('ruby');
+      ruby.dataset.word = cleanWord;
+      ruby.style.cursor = 'pointer';
+      ruby.style.transition = 'all 0.2s';
 
-        ruby.appendChild(rb);
+      const rb = doc.createElement('rb');
+      rb.className = 'dialect-rb';
+      rb.textContent = segment;
 
-        applyWordDecoration(ruby, knownStatus, dictEntry, userLevel);
+      ruby.appendChild(rb);
 
-        // Interaction
-        ruby.onclick = (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          const rect = ruby.getBoundingClientRect();
-          const context = extractSentenceContext(doc, ruby, rb);
-          onWordClick(cleanWord, rect, context);
-        };
+      applyWordDecoration(ruby, knownStatus, dictEntry, userLevel, mode);
 
-        fragment.appendChild(ruby);
-      } else {
-        fragment.appendChild(doc.createTextNode(segment));
-      }
-    });
-
+      fragment.appendChild(ruby);
+    }
     if (textNode.parentNode) {
       textNode.parentNode.replaceChild(fragment, textNode);
     }
-  });
+  }
 };

@@ -20,6 +20,11 @@ export const normalizePaletteColors = (colors: string[] | undefined, fallback: s
 
 export const normalizeSettings = (record?: Partial<UserSettingsRecord>): UserSettingsRecord => {
   const merged = { ...DEFAULT_SETTINGS, ...record, id: SETTINGS_ID };
+  if (!['white','paper','night'].includes(merged.readerTheme)) merged.readerTheme = 'white';
+  if (![0,1,2].includes(merged.glossHideMode)) merged.glossHideMode = 1;
+  merged.lookupFontSize = Math.min(24, Math.max(12, Number(merged.lookupFontSize) || 16));
+  merged.speechRate = Math.min(1.3, Math.max(.7, Number(merged.speechRate) || 1));
+  if (merged.speechAccent !== 'en-GB') merged.speechAccent = 'en-US';
   const words = merged.knownWords;
   merged.knownWords = words && typeof words === 'object' && !Array.isArray(words) ? { ...words } : {};
   if (!Number.isFinite(merged.knownWordsUpdatedAt)) merged.knownWordsUpdatedAt = 0;

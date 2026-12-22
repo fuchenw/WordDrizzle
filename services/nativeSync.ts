@@ -3,7 +3,7 @@ export type Rating = '1' | '2' | '3' | '4' | '5' | 'w' | 'i';
 
 export interface VocabRow {
   word_key: string;
-  lookup_count?: number; // v2 only; omitted on legacy input.
+  lookup_count?: number; // optional on wire JSON v2; defaults to 0 on validation.
   rating: Rating;
   context_sentence: string | null;
   book_id: string | null;
@@ -18,14 +18,6 @@ export interface ProgressRow {
   para_index: number;
   char_offset: number;
   updated_at: number;
-}
-
-export interface NativeSyncV1 {
-  format_version: 1;
-  exported_at: string;
-  source_platform: SourcePlatform;
-  vocab: VocabRow[];
-  reading_progress: ProgressRow[];
 }
 
 export interface FolderRow {
@@ -49,19 +41,23 @@ export interface BookmarkRow {
 
 // The wire may omit any extension array. Validation materializes empty arrays
 // so callers can iterate a complete, detached v2 document without special cases.
-export interface NativeSyncV2 extends Omit<NativeSyncV1, 'format_version'> {
+export interface NativeSyncV2 {
   format_version: 2;
+  exported_at: string;
+  source_platform: SourcePlatform;
+  vocab: VocabRow[];
+  reading_progress: ProgressRow[];
   folders: FolderRow[];
   book_meta: BookMetaRow[];
   vocab_events: VocabEventRow[];
   reading_sessions: ReadingSessionRow[];
   bookmarks: BookmarkRow[];
 }
-export type NativeSyncDocument = NativeSyncV1 | NativeSyncV2;
+export type NativeSyncDocument = NativeSyncV2;
 type Snapshot<T> = {
   readonly [K in keyof T]: T[K] extends (infer Row)[] ? readonly Readonly<Row>[] : T[K]
 };
-export type NativeSyncBackup = Snapshot<NativeSyncV1> | Snapshot<NativeSyncV2>;
+export type NativeSyncBackup = Snapshot<NativeSyncV2>;
 
 type ConflictReason = 'newer-incoming' | 'newer-local' | 'same-timestamp';
 type RowConflict<Table, Row> = {
@@ -151,10 +147,10 @@ function checkedRating(value: unknown, path: string): Rating {
   return value;
 }
 
-function vocabRow(value: unknown, path: string, version: 1 | 2): VocabRow {
+function vocabRow(value: unknown, path: string): VocabRow {
   const row = record(value, path, [
     'word_key', 'rating', 'context_sentence', 'book_id', 'chapter_index', 'char_offset', 'updated_at'
-  ], version === 2 ? ['lookup_count'] : []);
+  ], ['lookup_count']);
   const hasBook = row.book_id !== null;
   if (!hasBook && (row.chapter_index !== null || row.char_offset !== null)) {
     return invalid(path, 'anchor fields must be all present or all null');
@@ -167,8 +163,8 @@ function vocabRow(value: unknown, path: string, version: 1 | 2): VocabRow {
     chapter_index: hasBook ? safeInteger(row.chapter_index, path + '.chapter_index') : null,
     char_offset: hasBook ? safeInteger(row.char_offset, path + '.char_offset') : null,
     updated_at: safeInteger(row.updated_at, path + '.updated_at'),
-    ...(version === 2 ? { lookup_count: Object.hasOwn(row, 'lookup_count')
-      ? safeInteger(row.lookup_count, path + '.lookup_count') : 0 } : {})
+    lookup_count: Object.hasOwn(row, 'lookup_count')
+      ? safeInteger(row.lookup_count, path + '.lookup_count') : 0
   };
 }
 
@@ -286,24 +282,21 @@ function rows<Row>(
 export function validateNativeSync(value: unknown): NativeSyncDocument {
   const version: unknown = value && typeof value === 'object'
     ? Object.getOwnPropertyDescriptor(value, 'format_version')?.value : undefined;
-  if (version !== 1 && version !== 2) return invalid('format_version', 'unsupported version');
+  if (version === 1) return invalid('format_version', '仅支持 WordDrizzle JSON v2 格式，不再兼容旧版 v1。');
+  if (version !== 2) return invalid('format_version', 'unsupported version');
   const top = record(value, '$', ['format_version', 'exported_at', 'source_platform', 'vocab', 'reading_progress'],
-    version === 2 ? ['folders', 'book_meta', 'vocab_events', 'reading_sessions', 'bookmarks'] : []);
+    ['folders', 'book_meta', 'vocab_events', 'reading_sessions', 'bookmarks']);
   const platform = top.source_platform;
   if (platform !== 'web' && platform !== 'ios9-native' && platform !== 'ios9-html') {
     return invalid('source_platform', 'unsupported platform');
   }
-  const base: NativeSyncV1 = {
-    format_version: 1,
-    exported_at: utcTimestamp(top.exported_at),
-    source_platform: platform,
-    vocab: rows(top.vocab, 'vocab', (r, path) => vocabRow(r, path, version), wordKey),
-    reading_progress: rows(top.reading_progress, 'reading_progress', progressRow, progressKey)
-  };
-  if (version === 1) return base;
   const optional = (key: string) => Object.hasOwn(top, key) ? top[key] : [];
   return {
-    ...base, format_version: 2,
+    format_version: 2,
+    exported_at: utcTimestamp(top.exported_at),
+    source_platform: platform,
+    vocab: rows(top.vocab, 'vocab', vocabRow, wordKey),
+    reading_progress: rows(top.reading_progress, 'reading_progress', progressRow, progressKey),
     folders: rows(optional('folders'), 'folders', folderRow, r => r.folder_id),
     book_meta: rows(optional('book_meta'), 'book_meta', bookMetaRow, r => r.book_id),
     vocab_events: rows(optional('vocab_events'), 'vocab_events', eventRow, r => r.id),
@@ -339,24 +332,6 @@ export function parseNativeSync(raw: string): NativeSyncDocument {
 /** Serializes a detached, validated document in deterministic key and row order. */
 export function serializeNativeSync(document: NativeSyncBackup): string {
   return JSON.stringify(validateNativeSync(document), null, 2) + '\n';
-}
-
-// Only an explicit legacy export discards v2-only fields; merge never downgrades.
-export function convertNativeSync(document: NativeSyncBackup, version: 1): NativeSyncV1;
-export function convertNativeSync(document: NativeSyncBackup, version: 2): NativeSyncV2;
-export function convertNativeSync(document: NativeSyncBackup, version: 1 | 2): NativeSyncDocument {
-  const checked = validateNativeSync(document);
-  if (version === 2) return upgrade(checked);
-  if (version !== 1) return invalid('format_version', 'unsupported version');
-  const { exported_at, source_platform, vocab, reading_progress } = checked;
-  return { format_version: 1, exported_at, source_platform,
-    vocab: vocab.map(({ lookup_count, ...row }) => row), reading_progress };
-}
-
-function upgrade(document: NativeSyncDocument): NativeSyncV2 {
-  if (document.format_version === 2) return document;
-  return { ...document, format_version: 2, vocab: document.vocab.map(row => ({ ...row, lookup_count: 0 })),
-    folders: [], book_meta: [], vocab_events: [], reading_sessions: [], bookmarks: [] };
 }
 
 function mergeRows<Table extends string, Row>(
@@ -433,29 +408,23 @@ export function mergeNativeSync(local: NativeSyncBackup, incoming: NativeSyncBac
   const backup = backupOf(current);
   const progress = mergeRows('reading_progress', current.reading_progress, remote.reading_progress,
     progressKey, r => r.updated_at);
-  if (current.format_version === 1 && remote.format_version === 1) {
-    const vocab = mergeRows('vocab', current.vocab, remote.vocab, wordKey, r => r.updated_at);
-    return { merged: { ...current, vocab: vocab.rows, reading_progress: progress.rows }, backup,
-      conflicts: [...vocab.conflicts, ...progress.conflicts] };
-  }
-  const left = upgrade(current), right = upgrade(remote);
   // Counters have no timestamp; take a monotone maximum independently of
-  // the winning rating (including imports from old clients with no counter).
-  const localWords = new Map(left.vocab.map(row => [row.word_key, row]));
-  for (const incoming of right.vocab) {
-    const existing = localWords.get(incoming.word_key);
-    if (existing) existing.lookup_count = incoming.lookup_count =
-      Math.max(existing.lookup_count ?? 0, incoming.lookup_count ?? 0);
+  // the winning rating.
+  const localWords = new Map(current.vocab.map(row => [row.word_key, row]));
+  for (const incomingRow of remote.vocab) {
+    const existing = localWords.get(incomingRow.word_key);
+    if (existing) existing.lookup_count = incomingRow.lookup_count =
+      Math.max(existing.lookup_count ?? 0, incomingRow.lookup_count ?? 0);
   }
-  const vocab = mergeRows('vocab', left.vocab, right.vocab, wordKey, r => r.updated_at);
-  const folders = mergeRows('folders', left.folders, right.folders, r => r.folder_id, r => r.created_at);
-  const meta = mergeRows('book_meta', left.book_meta, right.book_meta, r => r.book_id, r => r.last_opened_at);
-  const marks = mergeRows('bookmarks', left.bookmarks, right.bookmarks, r => r.bookmark_id, r => r.created_at);
+  const vocab = mergeRows('vocab', current.vocab, remote.vocab, wordKey, r => r.updated_at);
+  const folders = mergeRows('folders', current.folders, remote.folders, r => r.folder_id, r => r.created_at);
+  const meta = mergeRows('book_meta', current.book_meta, remote.book_meta, r => r.book_id, r => r.last_opened_at);
+  const marks = mergeRows('bookmarks', current.bookmarks, remote.bookmarks, r => r.bookmark_id, r => r.created_at);
   return {
-    merged: { ...left, vocab: vocab.rows, reading_progress: progress.rows,
+    merged: { ...current, vocab: vocab.rows, reading_progress: progress.rows,
       folders: folders.rows, book_meta: meta.rows, bookmarks: marks.rows,
-      vocab_events: mergeHistory(left.vocab_events, right.vocab_events),
-      reading_sessions: mergeHistory(left.reading_sessions, right.reading_sessions) },
+      vocab_events: mergeHistory(current.vocab_events, remote.vocab_events),
+      reading_sessions: mergeHistory(current.reading_sessions, remote.reading_sessions) },
     backup, conflicts: [...vocab.conflicts, ...progress.conflicts, ...folders.conflicts, ...meta.conflicts, ...marks.conflicts]
   };
 }

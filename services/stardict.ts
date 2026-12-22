@@ -116,7 +116,13 @@ export const loadStarDict = (entry: StarDictSource): Promise<void> => {
   return task;
 };
 
-const readDefinition = async (cache: StarDictCacheEntry, { offset, size }: StarDictIndexEntry) => {
+const readDefinition = async (
+  cache: StarDictCacheEntry,
+  { offset, size }: StarDictIndexEntry
+): Promise<string | null> => {
+  if (!Number.isInteger(offset) || !Number.isInteger(size) || offset < 0 || size < 0) {
+    return null;
+  }
   if (!size) return '';
   if (!cache.fullDictionary) {
     const response = await fetch(cache.dictUrl, {
@@ -132,6 +138,9 @@ const readDefinition = async (cache: StarDictCacheEntry, { offset, size }: StarD
     }
     // Static hosts without byte ranges return the entire file.
     cache.fullDictionary = data;
+  }
+  if (offset > cache.fullDictionary.byteLength || size > cache.fullDictionary.byteLength - offset) {
+    return null;
   }
   return decoder.decode(new Uint8Array(cache.fullDictionary, offset, size));
 };

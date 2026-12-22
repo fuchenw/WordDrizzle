@@ -10,7 +10,7 @@ import { deflateSync } from 'node:zlib';
 import JSZip from 'jszip';
 import { formatWordbookYaml, parseWordbookFile } from '../wordbook';
 import {
-  convertNativeSync, mergeNativeSync, normalizeWordKey, parseNativeSync, restoreNativeSync,
+  mergeNativeSync, normalizeWordKey, parseNativeSync, restoreNativeSync,
   serializeNativeSync, validateNativeSync, type NativeSyncDocument
 } from '../nativeSync';
 
@@ -474,20 +474,23 @@ const bookC = 'c'.repeat(64);
 const bookD = 'd'.repeat(64);
 
 function word(word_key: string, rating: string, updated_at = early) {
-  return { word_key, rating, context_sentence: null, book_id: null, chapter_index: null, char_offset: null, updated_at };
+  return {
+    word_key, rating, context_sentence: null, book_id: null, chapter_index: null,
+    char_offset: null, updated_at, lookup_count: 0
+  };
 }
 function anchor(book_id: string, chapter_index: number, para_index: number, char_offset: number, updated_at = early) {
   return { book_id, chapter_index, para_index, char_offset, updated_at };
 }
 function envelope(vocab: unknown[] = [], reading_progress: unknown[] = []): NativeSyncDocument {
-  return validateNativeSync({ format_version: 1, exported_at: stamp, source_platform: 'web', vocab, reading_progress });
+  return validateNativeSync({ format_version: 2, exported_at: stamp, source_platform: 'web', vocab, reading_progress });
 }
 
-test('JSON v1 round-trips Unicode, UTC metadata and anchored/standalone entries without mutable aliases', () => {
+test('JSON v2 round-trips Unicode, UTC metadata and anchored/standalone entries without mutable aliases', () => {
   const anchored = {
     ...word(normalizeWordKey('  CAFE\u0301 '), '5'), context_sentence: paragraph, book_id: bookA, chapter_index: 0, char_offset: 3
   };
-  const raw = { format_version: 1, exported_at: stamp, source_platform: 'ios9-native',
+  const raw = { format_version: 2, exported_at: stamp, source_platform: 'ios9-native',
     vocab: [word('tea', 'w'), anchored], reading_progress: [anchor(bookA, 1, 2, 0)] };
   const doc = validateNativeSync(raw);
   assert.equal(normalizeWordKey('  CAFE\u0301 '), 'café');
@@ -502,7 +505,7 @@ test('JSON v1 round-trips Unicode, UTC metadata and anchored/standalone entries 
   assert.equal(doc.reading_progress[0].char_offset, 0);
 });
 
-test('JSON v1 merges by key and updated_at; newer wins, ties preserve local, omissions do not delete', () => {
+test('JSON v2 merges by key and updated_at; newer wins, ties preserve local, omissions do not delete', () => {
   const local = envelope([
     word('cat', '2'), word('dog', '4', later), word('crow', 'i'), word('keep', 'w'), word('same', '3')
   ], [
@@ -553,13 +556,14 @@ test('JSON v1 merges by key and updated_at; newer wins, ties preserve local, omi
   assert.deepEqual(repeated.merged, merged);
 });
 
-test('malformed JSON v1 fails closed without altering local progress', () => {
+test('malformed JSON v2 fails closed without altering local progress', () => {
   const local = envelope([word('valid', '3')], [anchor(bookA, 0, 1, 0)]);
   const snapshot = structuredClone(local);
   const invalid = [
     null,
+    { ...local, format_version: 1 },
     { ...local, format_version: 3 },
-    { ...local, format_version: '1' },
+    { ...local, format_version: '2' },
     { ...local, exported_at: '2025-02-30T00:00:00Z' },
     { ...local, exported_at: '2025-10-09T08:53:21+01:00' },
     { ...local, source_platform: 'desktop' },
@@ -585,17 +589,17 @@ test('malformed JSON v1 fails closed without altering local progress', () => {
     assert.deepEqual(local, snapshot);
   }
   const validJson = serializeNativeSync(local);
-  const duplicateVersion = validJson.replace('"format_version":', '"format_version": 1, "format_version":');
+  const duplicateVersion = validJson.replace('"format_version":', '"format_version": 2, "format_version":');
   const duplicateRating = validJson.replace('"rating":', () =>
     '"rati\\u006eg": "5", "rating":');
   assert.throws(() => parseNativeSync(duplicateVersion));
   assert.throws(() => parseNativeSync(duplicateRating));
-  assert.throws(() => parseNativeSync('{"format_version":1,'));
+  assert.throws(() => parseNativeSync('{"format_version":2,'));
   assert.throws(() => mergeNativeSync(local, 'broken'));
   assert.deepEqual(local, snapshot);
 });
 
-// Golden exchange data uses the exact Objective-C v1 field names, arbitrary
+// Golden exchange data uses the exact Objective-C v2 field names, arbitrary
 // NSJSONSerialization key order, seconds-only UTC and real integer millisecond stamps.
 test('N4 golden native → web → native exchange keeps all context, UTF-16 anchors and progress winners', t => {
   const path = sandbox(t);
@@ -609,7 +613,7 @@ test('N4 golden native → web → native exchange keeps all context, UTF-16 anc
       {"updated_at":${early},"char_offset":${offset},"chapter_index":0,"book_id":"${bookA}","context_sentence":"A \\ud83d\\ude00 caf\\u00e9 opens at dawn.","rating":"2","word_key":"caf\\u00e9"},
       {"updated_at":${later},"char_offset":null,"chapter_index":null,"book_id":null,"context_sentence":"Path C:\\/sample","rating":"i","word_key":"skip"}
     ],
-    "source_platform":"ios9-native","exported_at":"2025-10-09T08:53:21Z","format_version":1
+    "source_platform":"ios9-native","exported_at":"2025-10-09T08:53:21Z","format_version":2
   }`;
   const local = parseNativeSync(wire);
   assert.equal(local.vocab[0].context_sentence, sentence);
@@ -641,7 +645,7 @@ test('N4 golden native → web → native exchange keeps all context, UTF-16 anc
       progress.run(row.book_id, row.chapter_index, row.para_index, row.char_offset, row.updated_at);
     }
     const reread = validateNativeSync({
-      format_version: 1, source_platform: 'ios9-native', exported_at: local.exported_at,
+      format_version: 2, source_platform: 'ios9-native', exported_at: local.exported_at,
       vocab: db.prepare('SELECT * FROM vocab').all(),
       reading_progress: db.prepare('SELECT * FROM reading_progress').all()
     });
@@ -653,7 +657,7 @@ test('N4 golden native → web → native exchange keeps all context, UTF-16 anc
   });
 });
 
-test('U5 v1 keeps overlapping words and phrases distinct across SQLite → Web → native', t => {
+test('U5 v2 keeps overlapping words and phrases distinct across SQLite → Web → native', t => {
   const path = sandbox(t);
   run(path, ['--sample']);
   const sentence = '😀 Try a cup of Cafe\u0301 Noir.';
@@ -670,12 +674,12 @@ test('U5 v1 keeps overlapping words and phrases distinct across SQLite → Web �
     insert.run('café', 'w', null, null, null, null, early);
     db.prepare('INSERT INTO reading_progress VALUES (?,?,?,?,?)').run(bookA, 3, 0, offset, early);
     return validateNativeSync({
-      format_version: 1, source_platform: 'ios9-native', exported_at: stamp,
+      format_version: 2, source_platform: 'ios9-native', exported_at: stamp,
       vocab: db.prepare('SELECT * FROM vocab').all(),
       reading_progress: db.prepare('SELECT * FROM reading_progress').all()
     });
   });
-  // The reader's 2–5 word selection limit must not truncate older v1 entries.
+  // The reader's 2–5 word selection limit must not truncate older entries.
   const legacy = word('a cup of café noir at dawn', 'i');
   const web = envelope([word('café noir', '1'), legacy]);
   const received = mergeNativeSync(web, serializeNativeSync(native)).merged;
@@ -748,7 +752,7 @@ test('U7 timestamp-free YAML only fills gaps and preserves UTF-16 context, progr
     word('take off', 'i', 0), word('tea', 'i', later)]);
   assert.deepEqual(mergeNativeSync(merged, incoming).merged, merged);
 
-  const snapshot = path('backup-v1.json');
+  const snapshot = path('backup-v2.json');
   writeFileSync(snapshot, serializeNativeSync(backup), { flag: 'wx', mode: 0o400 });
   assert.deepEqual(parseNativeSync(readFileSync(snapshot, 'utf8')), local);
   withDb(path('user_state.sqlite'), db => {
@@ -761,7 +765,7 @@ test('U7 timestamp-free YAML only fills gaps and preserves UTF-16 context, progr
     const rows = db.prepare('SELECT * FROM vocab').all();
     assert.deepEqual(validateNativeSync({ ...merged, vocab: rows }), merged);
   });
-  // A later timestamped v1 document can still upgrade a YAML-only entry.
+  // A later timestamped v2 document can still upgrade a YAML-only entry.
   const upgrade = mergeNativeSync(merged, envelope([word('river', '5', later)]));
   assert.equal(upgrade.merged.vocab.find(row => row.word_key === 'river')?.rating, '5');
   assert.deepEqual(restoreNativeSync(backup), local);
@@ -770,9 +774,9 @@ test('U7 timestamp-free YAML only fills gaps and preserves UTF-16 context, progr
 function v2Fixture() {
   const sentence = '😀 A café by the river.';
   const offset = sentence.indexOf('café');
-  const doc = convertNativeSync(envelope([{
+  const doc = envelope([{
     ...word('café', '3'), context_sentence: sentence, book_id: bookA, chapter_index: 2, char_offset: offset
-  }], [anchor(bookA, 2, 0, offset)]), 2);
+  }], [anchor(bookA, 2, 0, offset)]);
   doc.vocab[0].lookup_count = 7;
   doc.folders.push({ folder_id: 'shelf', name: '短篇', sort_order: 0, created_at: early });
   doc.book_meta.push({ book_id: bookA, folder_id: 'shelf', cover_cached: 1, last_opened_at: early, vocab_rate: 0.25 });
@@ -782,21 +786,33 @@ function v2Fixture() {
   return doc;
 }
 
-test('V1 queue: JSON v1 ↔ v2 preserves every v1 field, v2 extensions are optional and downgrade is explicit', () => {
+test('JSON v2 explicitly rejects format_version: 1 and defaults omitted optional extensions', () => {
   const full = v2Fixture();
-  const v1 = convertNativeSync(full, 1);
   assert.equal(full.vocab[0].char_offset, 5);
   assert.equal(full.bookmarks[0].char_offset, 5);
-  assert.equal(Object.hasOwn(v1.vocab[0], 'lookup_count'), false);
   assert.deepEqual(parseNativeSync(serializeNativeSync(full)), full);
-  const upgraded = parseNativeSync(JSON.stringify({ ...v1, format_version: 2 }));
-  assert.deepEqual(upgraded, convertNativeSync(v1, 2));
-  assert.equal(upgraded.vocab[0].lookup_count, 0);
-  assert.deepEqual(convertNativeSync(upgraded, 1), v1);
-  assert.deepEqual(mergeNativeSync(v1, full).merged, full);
-  assert.deepEqual(mergeNativeSync(full, v1).merged, full);
-  assert.throws(() => validateNativeSync({ ...v1, folders: [] }));
-  assert.throws(() => validateNativeSync({ ...v1, vocab: full.vocab }));
+  const { lookup_count: _, ...vocabWithoutCount } = full.vocab[0];
+  const minimalWire = {
+    format_version: 2,
+    exported_at: full.exported_at,
+    source_platform: full.source_platform,
+    vocab: [vocabWithoutCount],
+    reading_progress: full.reading_progress
+  };
+  const parsed = parseNativeSync(JSON.stringify(minimalWire));
+  assert.equal(parsed.vocab[0].lookup_count, 0);
+  assert.deepEqual(parsed.folders, []);
+  assert.deepEqual(parsed.book_meta, []);
+  assert.deepEqual(parsed.vocab_events, []);
+  assert.deepEqual(parsed.reading_sessions, []);
+  assert.deepEqual(parsed.bookmarks, []);
+
+  const v1 = { ...minimalWire, format_version: 1 };
+  const rejectMsg = /仅支持 WordDrizzle JSON v2 格式，不再兼容旧版 v1。/;
+  assert.throws(() => validateNativeSync(v1), rejectMsg);
+  assert.throws(() => parseNativeSync(JSON.stringify(v1)), rejectMsg);
+  assert.throws(() => mergeNativeSync(full, JSON.stringify(v1)), rejectMsg);
+  assert.throws(() => restoreNativeSync(v1 as unknown as NativeSyncDocument), rejectMsg);
 });
 
 test('v2 merges newer metadata, keeps local ties, never downgrades lookup totals or loses omitted tables', () => {
@@ -825,11 +841,16 @@ test('v2 merges newer metadata, keeps local ties, never downgrades lookup totals
   merged.bookmarks[0].note = 'different';
   assert.deepEqual(restoreNativeSync(backup), original);
   assert.deepEqual(local, original);
-  const legacy = convertNativeSync(local, 1);
-  legacy.vocab[0].rating = '5';
-  legacy.vocab[0].updated_at = later;
-  const updated = mergeNativeSync(merged, legacy).merged;
-  assert.deepEqual(updated, { ...merged, vocab: [{ ...legacy.vocab[0], lookup_count: 11 }] });
+  const { lookup_count: _, ...vocabWithoutCount } = local.vocab[0];
+  const minimalUpdate = JSON.stringify({
+    format_version: 2,
+    exported_at: local.exported_at,
+    source_platform: local.source_platform,
+    vocab: [{ ...vocabWithoutCount, rating: '5', updated_at: later }],
+    reading_progress: local.reading_progress
+  });
+  const updated = mergeNativeSync(merged, minimalUpdate).merged;
+  assert.deepEqual(updated, { ...merged, vocab: [{ ...local.vocab[0], rating: '5', updated_at: later, lookup_count: 11 }] });
 });
 
 test('v2 history preserves same-device repeats and remaps cross-device collisions exactly once', () => {
@@ -886,11 +907,16 @@ test('V1 WDStorage migration SQL keeps populated v1 state and accepts all JSON v
     return [...declaration[1].matchAll(/"([^"]*)"/g)].map(match => match[1]).join('');
   }
   const doc = v2Fixture();
+  const { lookup_count: _, ...baseVocab } = doc.vocab[0];
+  const upgradedBase = validateNativeSync({
+    format_version: 2, source_platform: 'web', exported_at: stamp,
+    vocab: [baseVocab],
+    reading_progress: doc.reading_progress
+  });
   withDb(':memory:', db => {
     db.exec(sql('WDStateSchema'));
-    const v1 = convertNativeSync(doc, 1);
-    db.prepare('INSERT INTO vocab VALUES (?,?,?,?,?,?,?)').run(...Object.values(v1.vocab[0]));
-    db.prepare('INSERT INTO reading_progress VALUES (?,?,?,?,?)').run(...Object.values(v1.reading_progress[0]));
+    db.prepare('INSERT INTO vocab VALUES (?,?,?,?,?,?,?)').run(...Object.values(baseVocab));
+    db.prepare('INSERT INTO reading_progress VALUES (?,?,?,?,?)').run(...Object.values(doc.reading_progress[0]));
     const upgrade = () => {
       db.exec('BEGIN IMMEDIATE');
       if (!db.prepare('PRAGMA table_info(vocab)').all().some(row => row.name === 'lookup_count')) {
@@ -910,7 +936,7 @@ test('V1 WDStorage migration SQL keeps populated v1 state and accepts all JSON v
       bookmarks: db.prepare('SELECT * FROM bookmarks').all()
     });
     upgrade();
-    assert.deepEqual(read(), convertNativeSync(v1, 2));
+    assert.deepEqual(read(), upgradedBase);
     db.exec('UPDATE vocab SET lookup_count = 7');
     for (const name of ['folders', 'book_meta', 'vocab_events', 'reading_sessions', 'bookmarks'] as const) {
       const values = Object.values(doc[name][0]);

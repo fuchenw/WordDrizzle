@@ -1,0 +1,53 @@
+#!/bin/sh
+set -eu
+
+# Stop the previous native executable before dpkg overwrites it.
+# Do not touch application data, SpringBoard or any other process.
+case "${1:-}" in
+    install|upgrade) ;;
+    *) exit 0 ;;
+esac
+
+scan() {
+    processes=$(ps -axww -o comm=) || {
+        echo "WordDrizzle: cannot inspect processes; refusing unsafe upgrade." >&2
+        exit 1
+    }
+    running=0
+    while read -r process; do
+        case "$process" in
+            WordDrizzle|*/WordDrizzle.app/WordDrizzle) running=1 ;;
+        esac
+    done <<EOF
+$processes
+EOF
+}
+
+wait_for_exit() {
+    attempts=0
+    while [ "$attempts" -lt 3 ]; do
+        scan
+        [ "$running" -eq 0 ] && return 0
+        sleep 1
+        attempts=$((attempts + 1))
+    done
+    scan
+    [ "$running" -eq 0 ]
+}
+
+scan
+[ "$running" -eq 1 ] || exit 0
+command -v killall >/dev/null 2>&1 || {
+    echo "WordDrizzle: killall is unavailable; close WordDrizzle before retrying." >&2
+    exit 1
+}
+
+killall -TERM WordDrizzle 2>/dev/null || :
+if wait_for_exit; then exit 0; fi
+
+# iOS may suspend a background application; TERM may not be delivered.
+killall -KILL WordDrizzle 2>/dev/null || :
+if wait_for_exit; then exit 0; fi
+
+echo "WordDrizzle: old process is still running; upgrade aborted." >&2
+exit 1

@@ -1120,7 +1120,7 @@ static NSArray<NSString *> *WDHeadwords(NSString *key)
     if ([irregular isKindOfClass:[NSString class]]) {
         [words addObject:irregular];
     } else if ([irregular isKindOfClass:[NSArray class]]) {
-        [words addObjectsInArray:irregular];
+        [words addObjectsFromArray:irregular];
     }
     if (key.length < 3) return words.array;
 

@@ -1,7 +1,7 @@
 # T07 [P2]：离线间隔重复（SRS）复习调度与语音朗读增强
 
 - **优先级**：P2（作为长期英语学习工具的核心记忆闭环增强）
-- **状态**：OPEN
+- **状态**：DONE
 - **目标文件**：`ios9-native/Sources/WDStorage.h/.m`、`ios9-native/Sources/WDVocabViewController.m`、`ios9-native/Sources/WDOfflineSpeech.h/.m`、`ios9-native/Sources/WDSettingsViewController.m`
 
 ## 1. 背景与动机

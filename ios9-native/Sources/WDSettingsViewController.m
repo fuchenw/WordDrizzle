@@ -198,8 +198,9 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
     ]];
     [[NSUserDefaults standardUserDefaults] registerDefaults:@{
         @"wd.reader.gloss": @YES, @"wd.reader.freq": @YES, @"wd.reader.vocab": @YES,
-        @"wd.reader.glossSize": @1, @"wd.lookup.fontSize": @17,
-        @"wd.wifi.passwordless": @NO
+        @"wd.reader.glossSize": @1, @"wd.reader.glossHideMode": @1, @"wd.lookup.fontSize": @17,
+        @"wd.wifi.passwordless": @NO,
+        @"wd.speech.rate": @(0.48f), @"wd.speech.accent": @"en-US"
     }];
     UIStackView *reading = [self addCard:@"阅读偏好" toStack:stack];
     [self addChoice:@"词频门槛" key:@"wd.reader.userLevel" choices:@[@"全部", @"2k+", @"5k+", @"9k+", @"15k+"] to:reading];
@@ -208,6 +209,7 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
     [self addSwitch:@"词 · 生词底色" key:@"wd.reader.vocab" to:reading];
     [self addChoice:@"阅读方式" key:@"wd.reader.tapPaging" choices:@[@"连续滚动", @"点击翻页"] to:reading];
     [self addChoice:@"译文字号" key:@"wd.reader.glossSize" choices:@[@"小", @"中", @"大"] to:reading];
+    [self addChoice:@"隐藏行间译文" key:@"wd.reader.glossHideMode" choices:@[@"仅 w / i", @"5 / w / i", @"3–5 / w / i"] to:reading];
     [self addLookupFontSizeTo:reading];
     self.glossColorButton = [UIButton buttonWithType:UIButtonTypeSystem];
     self.glossColorButton.accessibilityIdentifier = @"wd.reader.glossColor";
@@ -215,6 +217,8 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
     [self.glossColorButton.heightAnchor constraintEqualToConstant:44].active = YES;
     [reading addArrangedSubview:self.glossColorButton];
     [self refreshGlossButton];
+    [self addChoice:@"朗读语速" key:@"wd.speech.rate" choices:@[@"慢速", @"标准", @"较快"] to:reading];
+    [self addChoice:@"朗读口音" key:@"wd.speech.accent" choices:@[@"美式", @"英式"] to:reading];
     self.selectors = [NSMutableArray array];
     self.previews = [NSMutableArray array];
     [self addPalette:NO toStack:stack];
@@ -721,6 +725,14 @@ static NSArray<NSNumber *> *WDLevels(void) {
     return @[@0, @2000, @5000, @9000, @15000];
 }
 
+static NSArray<NSNumber *> *WDSpeechRates(void) {
+    return @[@(0.40f), @(0.48f), @(0.55f)];
+}
+
+static NSArray<NSString *> *WDSpeechAccents(void) {
+    return @[@"en-US", @"en-GB"];
+}
+
 - (void)addLookupFontSizeTo:(UIStackView *)items {
     UILabel *caption = [self label:@"查词字号" size:16];
     caption.isAccessibilityElement = NO;
@@ -820,7 +832,30 @@ static NSArray<NSNumber *> *WDLevels(void) {
     control.accessibilityIdentifier = key;
     control.accessibilityLabel = title;
     NSInteger index = [[NSUserDefaults standardUserDefaults] integerForKey:key];
-    if ([key isEqualToString:@"wd.reader.userLevel"]) index = (NSInteger)[WDLevels() indexOfObject:@(index)];
+    if ([key isEqualToString:@"wd.reader.userLevel"]) {
+        index = (NSInteger)[WDLevels() indexOfObject:@(index)];
+    } else if ([key isEqualToString:@"wd.reader.glossHideMode"]) {
+        id stored = [[NSUserDefaults standardUserDefaults] objectForKey:key];
+        index = [stored isKindOfClass:[NSNumber class]] ? [stored integerValue] : 1;
+        if (index < 0 || index > 2) index = 1;
+    } else if ([key isEqualToString:@"wd.speech.rate"]) {
+        id stored = [[NSUserDefaults standardUserDefaults] objectForKey:key];
+        float rate = [stored isKindOfClass:[NSNumber class]] ? [stored floatValue] : 0.48f;
+        NSArray<NSNumber *> *rates = WDSpeechRates();
+        NSInteger best = 1;
+        float bestDiff = fabsf(rate - rates[1].floatValue);
+        for (NSUInteger i = 0; i < rates.count; ++i) {
+            float diff = fabsf(rate - rates[i].floatValue);
+            if (diff < bestDiff) {
+                bestDiff = diff;
+                best = (NSInteger)i;
+            }
+        }
+        index = best;
+    } else if ([key isEqualToString:@"wd.speech.accent"]) {
+        NSString *accent = [[NSUserDefaults standardUserDefaults] stringForKey:key];
+        index = [accent caseInsensitiveCompare:@"en-GB"] == NSOrderedSame ? 1 : 0;
+    }
     if (index < 0 || index >= (NSInteger)choices.count) index = [key isEqualToString:@"wd.reader.glossSize"] ? 1 : 0;
     control.selectedSegmentIndex = index;
     [control.heightAnchor constraintEqualToConstant:44].active = YES;
@@ -838,8 +873,12 @@ static NSArray<NSNumber *> *WDLevels(void) {
         [defaults setBool:index == 1 forKey:key];
     } else if ([key isEqualToString:@"wd.reader.userLevel"]) {
         [defaults setObject:WDLevels()[index] forKey:key];
-    } else if ([key isEqualToString:@"wd.reader.glossSize"]) {
+    } else if ([key isEqualToString:@"wd.reader.glossSize"] || [key isEqualToString:@"wd.reader.glossHideMode"]) {
         [defaults setInteger:index forKey:key];
+    } else if ([key isEqualToString:@"wd.speech.rate"]) {
+        [defaults setFloat:WDSpeechRates()[index].floatValue forKey:key];
+    } else if ([key isEqualToString:@"wd.speech.accent"]) {
+        [defaults setObject:WDSpeechAccents()[index] forKey:key];
     } else {
         BOOL vocab = [key isEqualToString:WDPaletteKey(YES)];
         if (index == 3 && !WDSettingsCustomPalette(vocab)) {

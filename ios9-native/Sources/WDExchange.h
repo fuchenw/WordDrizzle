@@ -15,6 +15,12 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable NSDictionary *)importWordbookWithError:(NSError * _Nullable * _Nullable)error;
 // nil exports the entire vocabulary, including entries with no source book.
 + (nullable NSURL *)exportCSVForBookID:(nullable NSString *)bookID error:(NSError * _Nullable * _Nullable)error;
+// Anki-friendly filtered CSV export. incremental uses Unix ms stored in wd.export.lastCsvAt.
++ (nullable NSURL *)exportCSVForBookID:(nullable NSString *)bookID
+                          learningOnly:(BOOL)learningOnly
+                          stubbornOnly:(BOOL)stubbornOnly
+                           incremental:(BOOL)incremental
+                                 error:(NSError * _Nullable * _Nullable)error;
 @end
 
 NS_ASSUME_NONNULL_END

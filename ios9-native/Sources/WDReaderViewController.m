@@ -196,6 +196,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
 @property (nonatomic) NSInteger pointSize;
 @property (nonatomic) NSInteger userLevel;
 @property (nonatomic) NSInteger glossSize;
+@property (nonatomic) NSInteger glossHideMode;
 @property (nonatomic) NSInteger frequencyPalette;
 @property (nonatomic) NSInteger vocabPalette;
 @property (nonatomic, copy) NSArray<UIColor *> *frequencyColors;
@@ -249,12 +250,20 @@ static NSString *WDDefinition(NSDictionary *entry) {
     return self;
 }
 
+static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
+    id stored = [defaults objectForKey:@"wd.reader.glossHideMode"];
+    if (![stored isKindOfClass:[NSNumber class]]) return 1;
+    NSInteger mode = [stored integerValue];
+    return (mode >= 0 && mode <= 2) ? mode : 1;
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.automaticallyAdjustsScrollViewInsets = NO;
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     [defaults registerDefaults:@{@"wd.reader.theme": @0, @"wd.reader.size": @19,
         @"wd.reader.tapPaging": @NO, @"wd.reader.userLevel": @0, @"wd.reader.glossSize": @1,
+        @"wd.reader.glossHideMode": @1,
         @"wd.reader.frequencyPalette": @0, @"wd.reader.vocabPalette": @0,
         @"wd.reader.gloss": @YES, @"wd.reader.freq": @YES, @"wd.reader.vocab": @YES,
         @"wd.vocab.saveByForm": @NO, @"wd.lookup.fontSize": @17}];
@@ -266,6 +275,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.userLevel = [WDWordLevels() containsObject:@(level)] ? level : 0;
     NSInteger size = [defaults integerForKey:@"wd.reader.glossSize"];
     self.glossSize = size >= 0 && size <= 2 ? size : 1;
+    self.glossHideMode = WDNormalizedGlossHideMode(defaults);
     NSInteger freq = [defaults integerForKey:@"wd.reader.frequencyPalette"];
     NSInteger vocab = [defaults integerForKey:@"wd.reader.vocabPalette"];
     self.frequencyPalette = (freq >= 0 && freq <= 2) || (freq == 3 && WDSettingsCustomPalette(NO)) ? freq : 0;
@@ -1629,6 +1639,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
             [self presentDefinitionAtIndex:self.lookupTabIndex preservingOffset:YES offset:self.lookupDefinition.contentOffset];
         }
     }
+    self.glossHideMode = WDNormalizedGlossHideMode([NSUserDefaults standardUserDefaults]);
     // A rating can change outside this reader (e.g. a vocabulary review).
     self.phraseHighlights = nil;
     self.preparedRange = NSMakeRange(0, 0);
@@ -1716,10 +1727,14 @@ static NSString *WDDefinition(NSDictionary *entry) {
     NSString *rating = item[@"rating"];
     NSString *gloss = item[@"gloss"];
     NSInteger rank = [item[@"freq_rank"] integerValue];
-    BOOL rated = rating.integerValue >= 1 && rating.integerValue <= 5;
+    NSInteger grade = rating.integerValue;
+    BOOL rated = grade >= 1 && grade <= 5;
     BOOL hidden = [rating isEqualToString:@"w"] || [rating isEqualToString:@"i"] ||
                   (!rated && rank > 0 && rank <= self.userLevel);
-    if (!hidden && gloss.length) [self.body addAttribute:WDGlossAttributeName value:gloss range:range];
+    BOOL hideGloss = hidden ||
+                     (self.glossHideMode == 1 && grade == 5) ||
+                     (self.glossHideMode == 2 && grade >= 3 && grade <= 5);
+    if (!hideGloss && gloss.length) [self.body addAttribute:WDGlossAttributeName value:gloss range:range];
     else [self.body removeAttribute:WDGlossAttributeName range:range];
 
     // Custom w/i backgrounds are opt-in only. Neither rank nor translation

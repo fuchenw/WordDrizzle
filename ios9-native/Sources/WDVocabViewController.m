@@ -16,6 +16,20 @@ static NSArray<NSString *> *WDReviewFilters(void) {
     return @[@"全部", @"1", @"2", @"3", @"4", @"5", @"w", @"i"];
 }
 
+typedef NS_ENUM(NSInteger, WDVocabSortMode) {
+    WDVocabSortDue = 0,
+    WDVocabSortAlphabetical = 1,
+    WDVocabSortLookup = 2
+};
+
+static NSString *WDSRSBadgeText(NSDictionary *row, NSTimeInterval now) {
+    NSTimeInterval overdue = [WDStorage srsOverdueSecondsForVocabRow:row now:now];
+    if (overdue < 0) return nil;
+    if (overdue < 3600.0) return @"待复习";
+    if (overdue < 86400.0) return [NSString stringWithFormat:@"已逾期 %ld 小时", (long)(overdue / 3600.0)];
+    return [NSString stringWithFormat:@"已逾期 %ld 天", (long)(overdue / 86400.0)];
+}
+
 static NSString *WDReviewText(id value) {
     return [value isKindOfClass:[NSString class]] ? value : @"";
 }
@@ -243,6 +257,8 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
 @property (nonatomic, copy) NSString *note;
 @property (nonatomic) BOOL busy;
 @property (nonatomic) CGFloat lastHeaderWidth;
+@property (nonatomic) NSUInteger dueCount;
+@property (nonatomic) NSTimeInterval srsNow;
 @end
 
 @implementation WDVocabViewController
@@ -252,9 +268,9 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
     self.title = @"生词本";
     self.tableView.accessibilityIdentifier = @"wd.vocab";
     self.tableView.accessibilityLabel = @"生词本";
-    self.sortOrder = [[UISegmentedControl alloc] initWithItems:@[@"按词序", @"顽固词（查词最多）"]];
+    self.sortOrder = [[UISegmentedControl alloc] initWithItems:@[@"待复习", @"按词序", @"顽固词"]];
     self.sortOrder.apportionsSegmentWidthsByContent = YES;
-    self.sortOrder.selectedSegmentIndex = 0;
+    self.sortOrder.selectedSegmentIndex = WDVocabSortAlphabetical;
     self.sortOrder.accessibilityLabel = @"生词排序";
     self.sortOrder.accessibilityIdentifier = @"wd.vocab.sort";
     [self.sortOrder addTarget:self action:@selector(applyFilter) forControlEvents:UIControlEventValueChanged];
@@ -467,6 +483,7 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
     if (self.busy) return;
     self.busy = YES;
     self.filter.enabled = NO;
+    self.sortOrder.enabled = NO;
     self.navigationItem.prompt = key ? @"正在保存评级…" : @"正在读取生词本…";
     NSArray *current = self.allRows;
     NSUInteger briefGeneration = self.briefGeneration;
@@ -475,6 +492,7 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
         // Update by primary key only: rerating must not replace the original
         // sentence/anchor, even when the source book is currently unavailable.
         BOOL saved = !key || [WDStorage updateRating:rating forWord:key error:NULL];
+        NSTimeInterval nowSec = [[NSDate date] timeIntervalSince1970];
         NSArray *rows = current;
         NSMutableDictionary *catalog = [NSMutableDictionary dictionary];
         NSDictionary<NSString *, NSString *> *prefetchedBriefs = nil;
@@ -485,11 +503,16 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
             prefetchedBriefs = WDVocabPrefetchBriefs(initialItems, catalog, nil);
         } else if (saved) {
             // A single grade change does not need another full SQLite snapshot.
+            long long nowMS = nowSec > 0 ? (long long)(nowSec * 1000.0) : 0;
             NSMutableArray *next = [current mutableCopy];
             for (NSUInteger i = 0; i < next.count; i++) {
                 if (![next[i][@"word_key"] isEqual:key]) continue;
                 NSMutableDictionary *updated = [next[i] mutableCopy];
+                NSNumber *oldUpdated = [updated[@"updated_at"] isKindOfClass:[NSNumber class]] ? updated[@"updated_at"] : nil;
+                long long prevMS = oldUpdated ? oldUpdated.longLongValue : 0;
+                long long nextMS = MAX(nowMS, prevMS + 1);
                 updated[@"rating"] = rating;
+                updated[@"updated_at"] = @(nextMS);
                 next[i] = [updated copy];
                 break;
             }
@@ -497,7 +520,11 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
         }
         NSDictionary *books = [catalog copy];
         NSCountedSet *counts = [[NSCountedSet alloc] init];
-        for (NSDictionary *row in rows) [counts addObject:row[@"rating"]];
+        NSUInteger dueCount = 0;
+        for (NSDictionary *row in rows) {
+            [counts addObject:row[@"rating"]];
+            if ([WDStorage isVocabRowDueForReview:row now:nowSec]) ++dueCount;
+        }
         [[NSOperationQueue mainQueue] addOperationWithBlock:^{
             WDVocabViewController *review = weakSelf;
             if (!review) return;
@@ -510,7 +537,11 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
             review.navigationItem.prompt = nil;
             review.busy = NO;
             review.filter.enabled = YES;
+            review.sortOrder.enabled = YES;
             review.allRows = rows ?: @[];
+            review.dueCount = dueCount;
+            review.srsNow = nowSec;
+            review.title = rows ? [NSString stringWithFormat:@"生词本 · 待复习 %lu", (unsigned long)dueCount] : @"生词本";
             review.note = rows ? nil : @"未能读取学习记录，请返回书架后重试。";
             NSArray *filters = WDReviewFilters();
             for (NSUInteger i = 0; i < filters.count; i++) {
@@ -561,8 +592,10 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
     NSInteger choice = self.filter.selectedSegmentIndex;
     NSString *rating = choice > 0 ? WDReviewFilters()[choice] : nil;
     NSArray *rows = self.allRows;
-    BOOL byLookup = self.sortOrder.selectedSegmentIndex == 1;
-    if (!query.length && !rating && !byLookup) {
+    WDVocabSortMode sortMode = (WDVocabSortMode)self.sortOrder.selectedSegmentIndex;
+    NSTimeInterval nowSec = [[NSDate date] timeIntervalSince1970];
+    self.srsNow = nowSec;
+    if (!query.length && !rating && sortMode == WDVocabSortAlphabetical) {
         self.visibleRows = rows;
         [self.tableView reloadData];
         return;
@@ -571,19 +604,39 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
     [self.searchQueue addOperationWithBlock:^{
         NSSet<NSString *> *queryCandidates = (query.length && [query rangeOfCharacterFromSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].location == NSNotFound) ?
             [NSSet setWithArray:[WDStorage headwordCandidatesForWord:query]] : nil;
+        NSUInteger dueCount = 0;
         NSMutableArray *group = [NSMutableArray array];
+        NSMutableArray<NSDictionary *> *dueEntries = (sortMode == WDVocabSortDue) ? [NSMutableArray array] : nil;
         for (NSDictionary *row in rows) {
+            NSTimeInterval overdue = [WDStorage srsOverdueSecondsForVocabRow:row now:nowSec];
+            if (overdue >= 0.0) ++dueCount;
             if (rating && ![row[@"rating"] isEqual:rating]) continue;
             NSString *wordKey = row[@"word_key"];
             if (query.length && [wordKey rangeOfString:query options:NSCaseInsensitiveSearch].location == NSNotFound &&
                 ![queryCandidates containsObject:wordKey] &&
                 [WDReviewText(row[@"context_sentence"]) rangeOfString:query options:NSCaseInsensitiveSearch].location == NSNotFound)
                 continue;
-            [group addObject:row];
+            if (sortMode == WDVocabSortDue) {
+                if (overdue < 0.0) continue;
+                [dueEntries addObject:@{@"row": row, @"overdue": @(overdue)}];
+            } else {
+                [group addObject:row];
+            }
         }
         // Input rows are ordered by word key. Preserve that order for ties,
         // including records migrated from v1 with a zero lookup count.
-        if (byLookup) {
+        if (sortMode == WDVocabSortDue) {
+            [dueEntries sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+                double oa = [a[@"overdue"] doubleValue];
+                double ob = [b[@"overdue"] doubleValue];
+                if (oa > ob) return NSOrderedAscending;
+                if (oa < ob) return NSOrderedDescending;
+                NSNumber *la = [a[@"row"][@"lookup_count"] isKindOfClass:[NSNumber class]] ? a[@"row"][@"lookup_count"] : @0;
+                NSNumber *lb = [b[@"row"][@"lookup_count"] isKindOfClass:[NSNumber class]] ? b[@"row"][@"lookup_count"] : @0;
+                return [lb compare:la];
+            }];
+            for (NSDictionary *entry in dueEntries) [group addObject:entry[@"row"]];
+        } else if (sortMode == WDVocabSortLookup) {
             [group sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
                 return [b[@"lookup_count"] compare:a[@"lookup_count"]];
             }];
@@ -592,6 +645,11 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
             WDVocabViewController *review = weakSelf;
             if (!review || revision != review.revision) return;
             [review conceal];
+            review.dueCount = dueCount;
+            review.srsNow = nowSec;
+            if (!review.note.length && rows) {
+                review.title = [NSString stringWithFormat:@"生词本 · 待复习 %lu", (unsigned long)dueCount];
+            }
             review.visibleRows = group;
             [review.tableView reloadData];
         }];
@@ -605,7 +663,20 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (self.note.length) return self.note;
     if (!self.allRows.count) return self.busy ? nil : @"阅读时点词并标记评级，即可在此复习。";
-    if (!self.visibleRows.count) return @"没有匹配的词条，请调整搜索或评级筛选。";
+    if (!self.visibleRows.count) {
+        if (self.sortOrder.selectedSegmentIndex == WDVocabSortDue) {
+            NSString *query = [self.search.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (!query.length && self.filter.selectedSegmentIndex <= 0) {
+                return @"当前没有到期的待复习词条，可切换「按词序」或「顽固词」浏览全部。";
+            }
+            return @"没有匹配的待复习词条，请调整搜索、评级筛选或切换排序模式。";
+        }
+        return @"没有匹配的词条，请调整搜索或评级筛选。";
+    }
+    if (self.sortOrder.selectedSegmentIndex == WDVocabSortDue) {
+        return [NSString stringWithFormat:@"待复习 %lu 个词条（按逾期时长与查词次数排序）。",
+                (unsigned long)self.visibleRows.count];
+    }
     return [NSString stringWithFormat:@"当前显示 %lu 个词条。",
             (unsigned long)self.visibleRows.count];
 }
@@ -686,7 +757,12 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
     cell.word.text = key;
     cell.word.accessibilityLabel = [@"词条：" stringByAppendingString:key];
     NSString *source = title.length ? title : (bookID.length ? @"原书不在书架" : @"未关联书籍");
-    cell.book.text = [NSString stringWithFormat:@"查词 %@ 次 · %@", row[@"lookup_count"] ?: @0, source];
+    NSString *srsBadge = WDSRSBadgeText(row, self.srsNow > 0 ? self.srsNow : [[NSDate date] timeIntervalSince1970]);
+    if (srsBadge.length) {
+        cell.book.text = [NSString stringWithFormat:@"%@ · 查词 %@ 次 · %@", srsBadge, row[@"lookup_count"] ?: @0, source];
+    } else {
+        cell.book.text = [NSString stringWithFormat:@"查词 %@ 次 · %@", row[@"lookup_count"] ?: @0, source];
+    }
     [cell.speech identifyVocabularyRow:path.row];
     [cell.speech setWord:key sentence:sentence];
     cell.sentence.text = sentence.length ? sentence : @"暂无原句";

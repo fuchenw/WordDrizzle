@@ -7,7 +7,11 @@
 @interface WDCSVScopeController : UITableViewController
 @property (nonatomic, copy) NSArray<NSString *> *bookIDs;
 @property (nonatomic, copy) NSDictionary<NSString *, NSDictionary *> *catalog;
-@property (nonatomic, copy) void (^choose)(NSString *);
+@property (nonatomic) BOOL learningOnly;
+@property (nonatomic) BOOL stubbornOnly;
+@property (nonatomic) BOOL incremental;
+@property (nonatomic) long long lastCsvAtMs;
+@property (nonatomic, copy) void (^choose)(NSString *, BOOL, BOOL, BOOL);
 @end
 
 @implementation WDCSVScopeController
@@ -15,8 +19,12 @@
     [super viewDidLoad];
     self.title = @"导出 CSV";
     self.tableView.accessibilityIdentifier = @"wd.settings.csv.scope";
-    self.tableView.accessibilityLabel = @"选择生词导出范围";
+    self.tableView.accessibilityLabel = @"选择生词导出筛选与范围";
     self.tableView.rowHeight = 56;
+    id stored = [[NSUserDefaults standardUserDefaults] objectForKey:@"wd.export.lastCsvAt"];
+    if ([stored isKindOfClass:[NSNumber class]] && [stored longLongValue] > 0) {
+        self.lastCsvAtMs = [stored longLongValue];
+    }
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
         target:self action:@selector(cancelExport)];
     self.navigationItem.leftBarButtonItem.accessibilityIdentifier = @"wd.settings.csv.cancel";
@@ -26,33 +34,88 @@
     self.choose = nil;
     [self dismissViewControllerAnimated:YES completion:nil];
 }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return 2;
+}
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    return @"含原句，不受搜索和评级筛选影响。";
+    return section == 0 ? @"导出筛选（可选，可叠加）" : @"导出范围（点击即导出 Anki 友好 CSV）";
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    return @"疑似公式的文本会加前导单引号，不改学习记录。";
+    return section == 0 ? @"包含 Word、Rating、LookupCount、Brief、ContextSentence、BookTitle、UpdatedAt。" :
+                          @"疑似公式的文本会加前导单引号，不改学习记录。";
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return 1 + self.bookIDs.count;
+    return section == 0 ? 3 : (1 + self.bookIDs.count);
+}
+- (NSString *)formattedLastExportTime {
+    if (self.lastCsvAtMs <= 0) return @"尚无导出记录，本次将导出全部匹配词条";
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    formatter.calendar = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
+    formatter.timeZone = [NSTimeZone localTimeZone];
+    formatter.dateFormat = @"yyyy-MM-dd HH:mm";
+    NSString *text = [formatter stringFromDate:[NSDate dateWithTimeIntervalSince1970:self.lastCsvAtMs / 1000.0]];
+    return text.length ? [@"上次导出：" stringByAppendingString:text] : @"仅保留上次导出后新增或变动的词条";
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)path {
+    if (path.section == 0) {
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"filter"];
+        if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"filter"];
+        BOOL selected = NO;
+        NSString *title = @"";
+        NSString *subtitle = @"";
+        NSString *identifier = @"";
+        if (path.row == 0) {
+            title = @"仅学习中生词（1–4 级）";
+            subtitle = @"排除已掌握的 5 / w / i";
+            identifier = @"wd.settings.csv.filter.learning";
+            selected = self.learningOnly;
+        } else if (path.row == 1) {
+            title = @"仅顽固词（查词 ≥ 2 次）";
+            subtitle = @"仅导出多次查词仍未熟的词条";
+            identifier = @"wd.settings.csv.filter.stubborn";
+            selected = self.stubbornOnly;
+        } else {
+            title = @"仅上次导出后增量";
+            subtitle = [self formattedLastExportTime];
+            identifier = @"wd.settings.csv.filter.incremental";
+            selected = self.incremental;
+        }
+        cell.textLabel.text = title;
+        cell.detailTextLabel.text = subtitle;
+        cell.detailTextLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        cell.accessoryType = selected ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+        cell.accessibilityIdentifier = identifier;
+        cell.accessibilityLabel = [NSString stringWithFormat:@"%@，%@", title, subtitle];
+        cell.accessibilityTraits = selected ? (UIAccessibilityTraitButton | UIAccessibilityTraitSelected) : UIAccessibilityTraitButton;
+        return cell;
+    }
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"scope"];
     if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"scope"];
     NSString *key = path.row ? self.bookIDs[path.row - 1] : nil;
     cell.textLabel.text = key ? (self.catalog[key][@"title"] ?: @"原书不在书架") : @"导出全部生词";
     cell.detailTextLabel.text = key ?: @"包括未关联书籍的词条";
     cell.detailTextLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     cell.accessibilityIdentifier = key ? [NSString stringWithFormat:@"wd.settings.csv.book.%ld", (long)path.row] : @"wd.settings.csv.all";
     cell.accessibilityLabel = key ? [NSString stringWithFormat:@"导出第 %ld 本书的生词，%@", (long)path.row, cell.textLabel.text]
                                   : @"导出全部生词，包括未关联书籍的词条";
     return cell;
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)path {
+    if (path.section == 0) {
+        if (path.row == 0) self.learningOnly = !self.learningOnly;
+        else if (path.row == 1) self.stubbornOnly = !self.stubbornOnly;
+        else self.incremental = !self.incremental;
+        [tableView deselectRowAtIndexPath:path animated:YES];
+        [tableView reloadRowsAtIndexPaths:@[path] withRowAnimation:UITableViewRowAnimationNone];
+        return;
+    }
     if (!self.choose) return;
-    void (^action)(NSString *) = self.choose;
+    void (^action)(NSString *, BOOL, BOOL, BOOL) = self.choose;
     self.choose = nil;
     NSString *key = path.row ? self.bookIDs[path.row - 1] : nil;
-    action(key);
+    action(key, self.learningOnly, self.stubbornOnly, self.incremental);
 }
 @end
 
@@ -105,7 +168,11 @@ typedef NS_ENUM(NSInteger, WDSyncAction) {
         UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, message);
 }
 
-- (void)runSyncAction:(WDSyncAction)action bookID:(NSString *)bookID {
+- (void)runSyncAction:(WDSyncAction)action
+               bookID:(NSString *)bookID
+         learningOnly:(BOOL)learningOnly
+         stubbornOnly:(BOOL)stubbornOnly
+          incremental:(BOOL)incremental {
     if (self.exchangeBusy || self.navigationController.topViewController != self) return;
     self.exchangeBusy = YES;
     BOOL importing = action == WDSyncImportJSON || action == WDSyncImportYAML;
@@ -120,7 +187,11 @@ typedef NS_ENUM(NSInteger, WDSyncAction) {
         NSURL *file = nil;
         switch (action) {
             case WDSyncExportV2: file = [WDExchange exportWithError:&error]; break;
-            case WDSyncExportCSV: file = [WDExchange exportCSVForBookID:bookID error:&error]; break;
+            case WDSyncExportCSV: file = [WDExchange exportCSVForBookID:bookID
+                                                         learningOnly:learningOnly
+                                                         stubbornOnly:stubbornOnly
+                                                          incremental:incremental
+                                                                error:&error]; break;
             case WDSyncImportJSON: result = [WDExchange importWithError:&error]; break;
             case WDSyncImportYAML: result = [WDExchange importWordbookWithError:&error]; break;
         }
@@ -131,6 +202,15 @@ typedef NS_ENUM(NSInteger, WDSyncAction) {
                 result[@"conflicts"], result[@"incomingWins"], result[@"localWins"], result[@"backup"]];
         } else if (file) {
             message = [@"已导出到 Documents/WordDrizzle/exports/" stringByAppendingString:file.lastPathComponent];
+            if (action == WDSyncExportCSV) {
+                NSMutableArray<NSString *> *filters = [NSMutableArray array];
+                if (learningOnly) [filters addObject:@"学习中 1–4 级"];
+                if (stubbornOnly) [filters addObject:@"顽固词≥2次"];
+                if (incremental) [filters addObject:@"增量"];
+                if (filters.count) {
+                    message = [message stringByAppendingFormat:@"\n筛选：%@", [filters componentsJoinedByString:@" · "]];
+                }
+            }
         } else {
             message = error.localizedDescription ?: @"操作未完成，请检查文件与可用空间。";
         }
@@ -171,12 +251,16 @@ typedef NS_ENUM(NSInteger, WDSyncAction) {
             if (!settings) return;
             [settings finishExchange:hasWords ? @"请先选择导出范围。" : problem];
             if (!hasWords || settings.presentedViewController || settings.navigationController.topViewController != settings) return;
-            WDCSVScopeController *scope = [[WDCSVScopeController alloc] initWithStyle:UITableViewStylePlain];
+            WDCSVScopeController *scope = [[WDCSVScopeController alloc] initWithStyle:UITableViewStyleGrouped];
             scope.bookIDs = bookIDs;
             scope.catalog = titles;
-            scope.choose = ^(NSString *bookID) {
+            scope.choose = ^(NSString *bookID, BOOL learningOnly, BOOL stubbornOnly, BOOL incremental) {
                 [weakSelf dismissViewControllerAnimated:YES completion:^{
-                    [weakSelf runSyncAction:WDSyncExportCSV bookID:bookID];
+                    [weakSelf runSyncAction:WDSyncExportCSV
+                                     bookID:bookID
+                               learningOnly:learningOnly
+                               stubbornOnly:stubbornOnly
+                                incremental:incremental];
                 }];
             };
             UINavigationController *picker = [[UINavigationController alloc] initWithRootViewController:scope];
@@ -190,7 +274,10 @@ typedef NS_ENUM(NSInteger, WDSyncAction) {
     if (self.exchangeBusy || self.presentedViewController || self.navigationController.topViewController != self) return;
     WDSyncAction action = button.tag;
     if (action == WDSyncExportCSV) { [self chooseCSVScope]; return; }
-    if (action == WDSyncExportV2) { [self runSyncAction:action bookID:nil]; return; }
+    if (action == WDSyncExportV2) {
+        [self runSyncAction:action bookID:nil learningOnly:NO stubbornOnly:NO incremental:NO];
+        return;
+    }
     NSString *message;
     if (action == WDSyncImportJSON)
         message = @"从 import.json 合并（仅支持 JSON v2）。评级与进度取较新的记录，时间相同时保留本地。";
@@ -203,7 +290,7 @@ typedef NS_ENUM(NSInteger, WDSyncAction) {
     __weak WDSettingsViewController *weakSelf = self;
     [alert addAction:[UIAlertAction actionWithTitle:@"备份并导入"
         style:UIAlertActionStyleDefault handler:^(UIAlertAction *choice) {
-            [weakSelf runSyncAction:action bookID:nil];
+            [weakSelf runSyncAction:action bookID:nil learningOnly:NO stubbornOnly:NO incremental:NO];
         }]];
     [self presentViewController:alert animated:YES completion:nil];
 }

@@ -202,6 +202,29 @@ static CGRect WDPageLine(UITextView *view, CGFloat y, BOOL last) {
     return self;
 }
 
+- (NSUInteger)characterIndexClosestToPoint:(CGPoint)point inTextView:(UITextView *)view {
+    NSLayoutManager *layout = view.layoutManager;
+    if (!self.text.length || layout.textStorage.length != self.text.length + self.pictures.count ||
+        !isfinite(point.x) || !isfinite(point.y)) return NSNotFound;
+    point.x = MAX(0, point.x - view.textContainerInset.left);
+    point.y = MAX(0, point.y - view.textContainerInset.top);
+    NSUInteger glyph = [layout glyphIndexForPoint:point inTextContainer:view.textContainer];
+    if (glyph >= layout.numberOfGlyphs) return NSNotFound;
+    NSRange source = [self sourceRangeForDisplayRange:NSMakeRange([layout characterIndexForGlyphAtIndex:glyph], 1)];
+    return source.length ? source.location : NSNotFound;
+}
+
+- (NSString *)normalizedPhraseKeyForRange:(NSRange)range {
+    if (range.length > 512 || !WDValidRange(self.text, range)) return nil;
+    NSString *raw = [self wordKeyForRange:range];
+    for (NSUInteger i = 0; i < raw.length; i++) if (![raw characterAtIndex:i]) return nil;
+    NSMutableArray *parts = [NSMutableArray array];
+    for (NSString *part in [raw componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]])
+        if (part.length) [parts addObject:part];
+    NSString *key = [parts componentsJoinedByString:@" "];
+    return key.length && key.length <= 512 ? key : nil;
+}
+
 - (NSRange)wordRangeAtPoint:(CGPoint)point inTextView:(UITextView *)textView {
     NSLayoutManager *layout = textView.layoutManager;
     NSTextContainer *container = textView.textContainer;

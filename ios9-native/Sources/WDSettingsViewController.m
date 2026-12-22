@@ -510,6 +510,8 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
             }
             if (freqInfo && settings) [settings showFrequencyStatus:freqInfo];
             if (changed && refresh) refresh();
+            if (!changed && !settings.view.window)
+                [[NSUserDefaults standardUserDefaults] setObject:result forKey:@"wd.transfer.lastError"];
             if (![settings.uploads containsObject:upload]) return;
             [settings.uploads removeObject:upload];
             [settings reportTransfer:[NSString stringWithFormat:@"%@：%@", upload.name, result]];
@@ -532,6 +534,12 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSString *failure = [defaults stringForKey:@"wd.transfer.lastError"];
+    if (failure) {
+        [self reportTransfer:failure];
+        [defaults removeObjectForKey:@"wd.transfer.lastError"];
+    }
     NSInteger theme = WDCurrentReaderTheme();
     WDApplyNavigationBarTheme(self.navigationController.navigationBar, theme);
     [self setNeedsStatusBarAppearanceUpdate];
@@ -540,13 +548,18 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
-    [self stopTransfers:nil];
+    // Leave accepted book conversions on the shelf's serial queue.
+    [self.transferServer stop];
+    for (WDWiFiTransferInbox *file in self.pendingSync) file.cancelled = YES;
+    [self.uploads removeObjectsInArray:self.pendingSync];
+    [self.pendingSync removeAllObjects];
+    [self updateTransferReview];
 }
 
 - (void)dealloc {
     [NSNotificationCenter.defaultCenter removeObserver:self];
     [_transferServer stop];
-    for (WDWiFiTransferInbox *file in _uploads) file.cancelled = YES;
+    for (WDWiFiTransferInbox *file in _pendingSync) file.cancelled = YES;
 }
 
 - (void)showFrequencyStatus:(NSDictionary *)status {

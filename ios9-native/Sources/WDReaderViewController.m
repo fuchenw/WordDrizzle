@@ -11,6 +11,7 @@
 #import "WDBenchLogger.h"
 #import "WDGlossLayoutManager.h"
 #import <math.h>
+#import <QuartzCore/QuartzCore.h>
 
 static NSArray<NSString *> *WDRatings(void) {
     return @[@"1", @"2", @"3", @"4", @"5", @"w", @"i"];
@@ -28,7 +29,7 @@ static BOOL WDHasASCIILetter(NSString *word) {
     return NO;
 }
 
-enum { WDMaxPhraseWords = 5, WDPhraseMargin = 256 };
+enum { WDPhraseMargin = 512 };
 
 // Only horizontal whitespace can join two tokens. Never cross punctuation,
 // a paragraph break, or two touching tokens split by the tokenizer.
@@ -133,6 +134,13 @@ static NSString *WDDefinition(NSDictionary *entry) {
 @property (nonatomic, strong) UIProgressView *chapterMeter;
 @property (nonatomic) NSInteger chapterPercent;
 @property (nonatomic) BOOL tapPaging;
+@property (nonatomic) NSRange dragAnchor;
+@property (nonatomic) NSRange dragRange;
+@property (nonatomic) CGPoint dragPoint;
+@property (nonatomic, strong) CADisplayLink *dragLink;
+@property (nonatomic, strong) CAShapeLayer *dragLayer;
+@property (nonatomic, weak) WDTextLayout *dragLayout;
+@property (nonatomic, strong) NSMutableDictionary *definitionCache;
 @property (nonatomic) BOOL immersive;
 @property (nonatomic) BOOL rotating;
 // Preserve the original character, not a progressively earlier line start after every reflow.
@@ -183,7 +191,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
 @property (nonatomic, strong) UILabel *lookupRating;
 @property (nonatomic, strong) WDGlossLayoutManager *glossLayout;
 @property (nonatomic, strong) NSTextStorage *body;
-@property (nonatomic, strong) NSCache<NSString *, NSDictionary *> *summaries;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *summaries;
 @property (nonatomic, strong) NSArray<UIButton *> *layers;
 @property (nonatomic, strong) UIBarButtonItem *contentsButton;
 @property (nonatomic, strong) UIBarButtonItem *searchButton;
@@ -280,8 +288,7 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
     NSInteger vocab = [defaults integerForKey:@"wd.reader.vocabPalette"];
     self.frequencyPalette = (freq >= 0 && freq <= 2) || (freq == 3 && WDSettingsCustomPalette(NO)) ? freq : 0;
     self.vocabPalette = (vocab >= 0 && vocab <= 2) || (vocab == 3 && WDSettingsCustomPalette(YES)) ? vocab : 0;
-    self.summaries = [[NSCache alloc] init];
-    self.summaries.countLimit = 1500;
+    self.summaries = [NSMutableDictionary dictionary];
     [self buildToolbar];
 
     self.body = [[NSTextStorage alloc] init];
@@ -302,6 +309,12 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(didTapReader:)];
     tap.delegate = self;
     [reader addGestureRecognizer:tap];
+    UILongPressGestureRecognizer *press = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(selectPhrase:)];
+    press.delegate = self;
+    press.minimumPressDuration = 0.35;
+    press.allowableMovement = 12;
+    [reader addGestureRecognizer:press];
+    [tap requireGestureRecognizerToFail:press];
     self.pictureViews = [NSMutableDictionary dictionary];
     [self.view addSubview:reader];
     self.reader = reader;
@@ -998,7 +1011,8 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
 
     UILabel *word = [[UILabel alloc] initWithFrame:CGRectZero];
     word.font = [UIFont boldSystemFontOfSize:20];
-    word.lineBreakMode = NSLineBreakByTruncatingTail;
+    word.numberOfLines = 3;
+    word.lineBreakMode = NSLineBreakByWordWrapping;
     word.accessibilityIdentifier = @"wd.lookup.word";
     [word setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
     [word setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
@@ -1244,6 +1258,7 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
 - (void)updateLookupLayoutForWidth:(CGFloat)width {
     if (!self.lookupCard || width <= 0) return;
     BOOL compact = width < 640.0;
+    self.lookupHeaderHeight.constant = self.lookupWordCount > 1 ? (compact ? 66 : 74) : (compact ? 36 : 40);
     if (self.lookupLayoutInitialized && compact == self.lookupCompactMode) return;
     self.lookupLayoutInitialized = YES;
     self.lookupCompactMode = compact;
@@ -1266,7 +1281,6 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
     }
 
     if (compact) {
-        self.lookupHeaderHeight.constant = 36;
         self.lookupWord.font = [UIFont boldSystemFontOfSize:18];
         [self.lookupCompactSpeechRow addArrangedSubview:self.speech];
         [self.lookupCompactSpeechRow addArrangedSubview:self.lookupSourceBadge];
@@ -1286,7 +1300,6 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
         [self.lookupBottomBar addArrangedSubview:self.lookupExpandRow];
         [self.lookupBottomBar addArrangedSubview:self.lookupRatings];
     } else {
-        self.lookupHeaderHeight.constant = 40;
         self.lookupWord.font = [UIFont boldSystemFontOfSize:20];
         [self.lookupTitleRow addArrangedSubview:self.lookupSourceBadge];
         [self.lookupHeaderControls insertArrangedSubview:self.speech atIndex:0];
@@ -1641,6 +1654,7 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
     }
     self.glossHideMode = WDNormalizedGlossHideMode([NSUserDefaults standardUserDefaults]);
     // A rating can change outside this reader (e.g. a vocabulary review).
+    [self.storage invalidatePhraseIndex];
     self.phraseHighlights = nil;
     self.preparedRange = NSMakeRange(0, 0);
     [self.summaries removeAllObjects];
@@ -1655,6 +1669,7 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    [self finishSelection];
     self.readerVisible = NO;
     [self stopReading];
     [WDOfflineSpeech stop];
@@ -1678,6 +1693,7 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
 }
 
 - (void)finishReadingDrag {
+    [self decorateViewport:NO matchingKey:nil];
     [self finishReadingTurn:self.dragSource];
     self.dragSource = NSMakeRange(0, 0);
     [self persistVisiblePosition];
@@ -1689,11 +1705,12 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
     if (self.refreshQueued || !self.body.length || self.preparing) return;
     self.refreshQueued = YES;
     __weak WDReaderViewController *weakSelf = self;
-    [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+    NSTimeInterval delay = self.reader.decelerating ? 1.0/30.0 : 0;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         WDReaderViewController *reader = weakSelf;
         reader.refreshQueued = NO;
         [reader decorateViewport:NO matchingKey:nil];
-    }];
+    });
 }
 
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
@@ -1714,9 +1731,10 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
     // Skip the English dictionary on non-Latin runs, but keep saved vocabulary colors.
     NSDictionary *entry = WDHasASCIILetter(key) ? [self.storage summaryForWord:key] : nil;
     id rank = entry[@"freq_rank"];
-    item = @{@"rating":[self.storage ratingForWord:key] ?: @"",
+    item = @{@"forms":[WDStorage headwordCandidatesForWord:key], @"lemma":entry[@"lemma"] ?: @"", @"rating":[self.storage ratingForWord:key] ?: @"",
              @"gloss":WDShortGloss(entry[@"brief_zh"] ?: @""),
              @"freq_rank":[rank isKindOfClass:[NSNumber class]] ? rank : @0};
+    if (self.summaries.count >= 1500) [self.summaries removeObjectForKey:self.summaries.keyEnumerator.nextObject];
     [self.summaries setObject:item forKey:key];
     return item;
 }
@@ -1753,35 +1771,31 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
 // or a snapshot of the user's vocabulary. Longer matches win; ties go left.
 - (NSDictionary<NSValue *, NSString *> *)phraseMatches:(NSArray<NSString *> *)keys
                                                 ranges:(NSArray<NSValue *> *)ranges {
-    NSMutableOrderedSet *candidates = [NSMutableOrderedSet orderedSet];
-    NSMutableArray<NSMutableArray *> *buckets = [NSMutableArray array];
-    for (NSUInteger n = 2; n <= WDMaxPhraseWords; n++) [buckets addObject:[NSMutableArray array]];
-    for (NSUInteger i = 0; i < keys.count; ++i) {
-        NSString *phrase = keys[i];
-        NSRange span = ranges[i].rangeValue;
-        for (NSUInteger j = i + 1; j < MIN(i + WDMaxPhraseWords, keys.count); ++j) {
-            NSRange next = ranges[j].rangeValue;
-            if (!WDCanJoin(self.chapterLayout.text, span, next)) break;
-            span = NSUnionRange(span, next);
-            phrase = [NSString stringWithFormat:@"%@ %@", phrase, keys[j]];
-            [candidates addObject:phrase];
-            [buckets[j - i - 1] addObject:@[phrase, [NSValue valueWithRange:span]]];
+    NSDictionary *index = [self.storage phraseIndex];
+    if (!index.count) return @{};
+    NSMutableDictionary *matches = [NSMutableDictionary dictionary];
+    NSMutableArray *hits = [NSMutableArray array];
+    for (NSUInteger i = 0; i < keys.count; i++) {
+        for (NSDictionary *entry in index[keys[i]]) {
+            NSArray *tokens = entry[@"tokens"];
+            if (tokens.count > keys.count - i || !self.vocabColors[entry[@"rating"]]) continue;
+            NSUInteger n = 1;
+            while (n < tokens.count && [tokens[n] isEqual:keys[i+n]]) n++;
+            if (n != tokens.count) continue;
+            NSRange span = NSUnionRange(ranges[i].rangeValue, ranges[i+n-1].rangeValue);
+            if (span.length <= WDPhraseMargin)
+                [hits addObject:@[@(n), [NSValue valueWithRange:span], entry[@"rating"]]];
         }
     }
-    BOOL includeHidden = self.vocabColors[@"w"] || self.vocabColors[@"i"];
-    NSDictionary *ratings = [self.storage ratingsForPhraseKeys:candidates.array includeHiddenRatings:includeHidden];
-    if (!ratings.count) return @{};
-    NSMutableDictionary *matches = [NSMutableDictionary dictionary];
+    [hits sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(NSArray *a, NSArray *b) {
+        return [b[0] compare:a[0]];
+    }];
     NSMutableIndexSet *used = [NSMutableIndexSet indexSet];
-    for (NSArray *bucket in buckets.reverseObjectEnumerator) {
-        for (NSArray *pair in bucket) {
-            NSString *rating = ratings[pair[0]];
-            if (!rating || !self.vocabColors[rating]) continue;
-            NSRange span = [pair[1] rangeValue];
-            if ([used intersectsIndexesInRange:span]) continue;
-            [used addIndexesInRange:span];
-            matches[pair[1]] = rating;
-        }
+    for (NSArray *hit in hits) {
+        NSRange span = [hit[1] rangeValue];
+        if ([used intersectsIndexesInRange:span]) continue;
+        [used addIndexesInRange:span];
+        matches[hit[1]] = hit[2];
     }
     return matches;
 }
@@ -1831,6 +1845,7 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
     limit = MIN(128, text.length - end);
     while (limit && ![space characterIsMember:[text characterAtIndex:end]]) { end++; limit--; }
     NSRange words = [text rangeOfComposedCharacterSequencesForRange:NSMakeRange(start, end - start)];
+    NSMutableSet *dirtyForms = key ? [NSMutableSet setWithObjects:key, self.lookupKey, nil] : nil;
     BOOL collect = self.layers[2].selected && !self.phraseHighlights;
     NSMutableArray *keys = collect ? [NSMutableArray array] : nil;
     NSMutableArray *ranges = collect ? [NSMutableArray array] : nil;
@@ -1849,7 +1864,12 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
                     [keys addObject:word];
                     [ranges addObject:[NSValue valueWithRange:range]];
                 }
-                if (!key || [word isEqualToString:key]) [self decorateWord:word range:range];
+                // Unaffected forms still have a cached summary. Missing ones
+                // include every invalidated inflection and any evicted entry.
+                if (key && !self.summaries[word]) [dirtyForms addObject:word];
+                if (!key || [dirtyForms containsObject:word]) {
+                    [self decorateWord:word range:range];
+                }
             }
         }];
     if (collect) self.phraseHighlights = [self phraseMatches:keys ranges:ranges];
@@ -1863,7 +1883,7 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
     // Decoration never changes typography. Preserve even a partially visible
     // first line instead of snapping to a page or rebuilding the text view.
     if (!CGPointEqualToPoint(offset, self.reader.contentOffset)) [self.reader setContentOffset:offset animated:NO];
-    [self.glossLayout invalidateDisplayForCharacterRange:[self.chapterLayout displayRangeForSourceRange:self.preparedRange]];
+    if (!key) [self.glossLayout invalidateDisplayForCharacterRange:[self.chapterLayout displayRangeForSourceRange:self.preparedRange]];
     self.preparing = NO;
 }
 
@@ -1935,7 +1955,10 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
         return key;
     }
     if ([[NSUserDefaults standardUserDefaults] boolForKey:@"wd.vocab.saveByForm"]) return key;
-    return [self activeLookupLemma] ?: key;
+    NSString *lemma = [self activeLookupLemma];
+    if (lemma.length) return lemma;
+    NSDictionary *summary = [self.storage summaryForWord:key];
+    return [summary[@"lemma"] length] ? summary[@"lemma"] : key;
 }
 
 - (nullable NSString *)currentLookupRating {
@@ -2010,6 +2033,7 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
 }
 
 - (void)rateWord:(UIButton *)sender {
+    NSTimeInterval started = [WDBenchLogger now];
     NSString *key = [self ratingKeyForLookup];
     NSRange range = self.highlightedWord;
     if (!key || !self.storage.canSaveState || self.currentChapter >= self.chapters.count ||
@@ -2025,11 +2049,19 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
         self.lookupRating.hidden = NO;
         return;
     }
-    // Clear cached summaries so all inflected forms sharing this lemma update immediately.
-    [self.summaries removeAllObjects];
-    if (self.lookupWordCount > 1) self.phraseHighlights = nil;
-    [self decorateViewport:YES matchingKey:nil];
+    if (self.lookupWordCount > 1) {
+        self.phraseHighlights = nil;
+        [self decorateViewport:YES matchingKey:nil];
+    } else {
+        for (NSString *form in self.summaries.allKeys) {
+            if ([form isEqual:self.lookupKey] || [self.summaries[form][@"lemma"] isEqual:key] ||
+                [self.summaries[form][@"forms"] containsObject:key])
+                [self.summaries removeObjectForKey:form];
+        }
+        [self decorateViewport:YES matchingKey:key];
+    }
     [self updateRatingLabel:rating];
+    [WDBenchLogger logEvent:@"rating" startedAt:started];
 }
 
 - (void)clearWordHighlight {
@@ -2077,6 +2109,108 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
     [self persistVisiblePosition];
 }
 
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)a shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)b {
+    return NO;
+}
+
+- (void)finishSelection {
+    if (!self.dragLayer) return;
+    [self.dragLink invalidate];
+    self.dragLink = nil;
+    [self.dragLayer removeFromSuperlayer];
+    self.dragLayer = nil;
+    self.dragLayout = nil;
+    self.reader.scrollEnabled = YES;
+    [self applyTapPaging:self.tapPaging];
+}
+
+- (void)updateSelection {
+    if (self.rotating || self.pendingRestore || !self.dragLayout || self.dragLayout != self.chapterLayout) { [self finishSelection]; return; }
+    CGPoint point = [self.view convertPoint:self.dragPoint toView:self.reader];
+    NSUInteger index = [self.chapterLayout characterIndexClosestToPoint:point inTextView:self.reader];
+    if (index == NSNotFound) return;
+    NSRange word = [self.chapterLayout wordRangeAtUTF16Index:index];
+    if (!word.length && index) word = [self.chapterLayout wordRangeAtUTF16Index:index-1];
+    if (!word.length) word = [self.chapterLayout wordRangeAtUTF16Index:index+1];
+    if (!word.length) return;
+    NSRange span = NSUnionRange(self.dragAnchor, word);
+    if (span.length > WDPhraseMargin || NSEqualRanges(span, self.dragRange)) return;
+    self.dragRange = span;
+    NSRange display = [self.chapterLayout displayRangeForSourceRange:span];
+    NSRange glyphs = [self.glossLayout glyphRangeForCharacterRange:display actualCharacterRange:NULL];
+    UIEdgeInsets inset = self.reader.textContainerInset;
+    UIBezierPath *path = [UIBezierPath bezierPath];
+    [self.glossLayout enumerateEnclosingRectsForGlyphRange:glyphs withinSelectedGlyphRange:NSMakeRange(NSNotFound,0)
+        inTextContainer:self.reader.textContainer usingBlock:^(CGRect rect, BOOL *stop) {
+            [path appendPath:[UIBezierPath bezierPathWithRect:CGRectOffset(rect,inset.left,inset.top)]];
+        }];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.dragLayer.path = path.CGPath;
+    [CATransaction commit];
+}
+
+- (void)scrollSelection:(CADisplayLink *)link {
+    CGRect bounds = self.reader.bounds;
+    CGFloat y = [self.view convertPoint:self.dragPoint toView:self.reader].y - CGRectGetMinY(bounds);
+    CGFloat speed = y < 44 ? y - 44 : MAX(0, y + 44 - CGRectGetHeight(bounds));
+    if (!speed || self.dragRange.length >= WDPhraseMargin) return;
+    if ((speed < 0 && self.dragRange.location == 0) ||
+        (speed > 0 && NSMaxRange(self.dragRange) == self.chapterLayout.text.length)) return;
+    CGPoint offset = self.reader.contentOffset;
+    CGFloat limit = MAX(0, self.reader.contentSize.height - CGRectGetHeight(bounds));
+    offset.y = MIN(limit, MAX(0, offset.y + MAX(-44, MIN(44, speed)) * 4 * link.duration));
+    if (offset.y == self.reader.contentOffset.y) return;
+    [self.reader setContentOffset:offset animated:NO];
+    [self updateSelection];
+    if (self.dragLayer) {
+        NSUInteger index = [self.chapterLayout characterIndexClosestToPoint:
+            [self.view convertPoint:self.dragPoint toView:self.reader] inTextView:self.reader];
+        if (index != NSNotFound && NSUnionRange(self.dragAnchor, NSMakeRange(index, 1)).length > WDPhraseMargin)
+            [self.reader setContentOffset:bounds.origin animated:NO];
+    }
+}
+
+- (void)selectPhrase:(UILongPressGestureRecognizer *)press {
+    if (press.state == UIGestureRecognizerStateBegan) {
+        if (self.rotating || self.preparing || self.pendingRestore || !self.chapterLayout) return;
+        NSRange word = [self.chapterLayout wordRangeAtPoint:[press locationInView:self.reader] inTextView:self.reader];
+        if (!word.length || word.length > WDPhraseMargin) return;
+        [self hideLookup];
+        [self noteReadingActivity];
+        self.dragLayout = self.chapterLayout;
+        self.dragAnchor = word;
+        self.dragRange = NSMakeRange(0,0);
+        self.reader.scrollEnabled = NO;
+        self.dragLayer = [CAShapeLayer layer];
+        self.dragLayer.fillColor = [UIColor colorWithRed:0.15 green:0.58 blue:1 alpha:0.38].CGColor;
+        [self.reader.layer addSublayer:self.dragLayer];
+        self.dragLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(scrollSelection:)];
+        [self.dragLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    }
+    if (!self.dragLayer) return;
+    if (press.state == UIGestureRecognizerStateCancelled || press.state == UIGestureRecognizerStateFailed) {
+        [self finishSelection];
+        return;
+    }
+    self.dragPoint = [press locationInView:self.view];
+    [self updateSelection];
+    if (press.state != UIGestureRecognizerStateEnded || !self.dragLayer) return;
+    NSRange span = self.dragRange;
+    [self finishSelection];
+    NSString *key = [self.chapterLayout normalizedPhraseKeyForRange:span];
+    if (!key) return;
+    NSString *raw = [self.chapterLayout.text substringWithRange:span];
+    [UIPasteboard generalPasteboard].string = raw;
+    __block NSUInteger count = 0;
+    [raw enumerateSubstringsInRange:NSMakeRange(0,raw.length) options:NSStringEnumerationByWords
+        usingBlock:^(NSString *token, NSRange range, NSRange enclosing, BOOL *stop) { count++; }];
+    [self showLookup:key range:span count:count startedAt:[WDBenchLogger now]];
+    self.lookupRating.text = [@"已复制 · " stringByAppendingString:self.lookupRating.text ?: @""];
+    self.lookupRating.hidden = NO;
+    if (self.storage.canSaveState) [self.storage recordLookupForWord:[self ratingKeyForLookup]];
+}
+
 - (void)didTapReader:(UITapGestureRecognizer *)gesture {
     if (gesture.state != UIGestureRecognizerStateEnded || self.rotating || self.preparing || self.pendingRestore) return;
     if (!self.body.length) {
@@ -2108,22 +2242,22 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
     [self showLookup:key range:range count:1 startedAt:started];
     // Count just this explicit word tap, never cache fills, phrase expansion,
     // dictionary tab switches, appearance changes, playback or ratings.
-    if (self.storage.canSaveState && WDHasASCIILetter(key) && ![self.storage recordLookupForWord:key]) {
+    if (self.storage.canSaveState && WDHasASCIILetter(key) && ![self.storage recordLookupForWord:[self ratingKeyForLookup]]) {
         self.lookupRating.text = @"本次查词次数未保存";
         self.lookupRating.hidden = NO;
     }
 }
 
 - (void)extendLookup:(UIButton *)button {
-    if (!self.lookupKey || self.lookupWordCount >= WDMaxPhraseWords || self.rotating || self.preparing ||
+    if (!self.lookupKey || self.rotating || self.preparing ||
         self.pendingRestore || self.lookupCard.hidden) return;
     NSTimeInterval started = [WDBenchLogger now];
     BOOL before = button == self.extendLeft;
     NSRange next = WDNeighbor(self.chapterLayout.text, self.lookupSentence, self.highlightedWord, before);
     NSString *word = [self.chapterLayout wordKeyForRange:next];
     if (!word) return;
-    NSString *phrase = before ? [NSString stringWithFormat:@"%@ %@", word, self.lookupKey]
-                              : [NSString stringWithFormat:@"%@ %@", self.lookupKey, word];
+    NSString *phrase = [self.chapterLayout normalizedPhraseKeyForRange:NSUnionRange(next, self.highlightedWord)];
+    if (!phrase) return;
     [self showLookup:phrase range:NSUnionRange(next, self.highlightedWord)
         count:self.lookupWordCount + 1 startedAt:started];
 }
@@ -2131,6 +2265,7 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
 - (void)showLookup:(NSString *)key range:(NSRange)range count:(NSUInteger)count startedAt:(NSTimeInterval)started {
     [self clearWordHighlight];
     [self.body addAttribute:NSUnderlineStyleAttributeName value:@(NSUnderlineStyleSingle) range:[self.chapterLayout displayRangeForSourceRange:range]];
+    self.definitionCache = [NSMutableDictionary dictionary];
     self.lookupWordCount = count;
     self.highlightedWord = range;
     self.lookupKey = key;
@@ -2159,9 +2294,9 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
     }
     [self presentDefinitionAtIndex:0];
     [self showLookupContext:range];
-    self.extendLeft.enabled = count < WDMaxPhraseWords &&
+    self.extendLeft.enabled = range.length < WDPhraseMargin &&
         WDNeighbor(self.chapterLayout.text, self.lookupSentence, range, YES).length > 0;
-    self.extendRight.enabled = count < WDMaxPhraseWords &&
+    self.extendRight.enabled = range.length < WDPhraseMargin &&
         WDNeighbor(self.chapterLayout.text, self.lookupSentence, range, NO).length > 0;
     [self updateRatingLabel:[self currentLookupRating]];
     [self updateLookupLayoutForWidth:CGRectGetWidth(self.view.bounds)];
@@ -2211,7 +2346,12 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
     UIColor *ink = self.lookupDefinition.textColor ?: self.lookupWord.textColor;
     UIColor *accent = self.lookupCard.tintColor;
     self.lookupDefinition.font = [UIFont systemFontOfSize:defFontSize];
-    NSAttributedString *formatted = WDStyledDefinitionWithFontSize(text, [entry[@"detail_text"] length] > 0, defFontSize, ink, accent);
+    NSArray *cacheKey = @[@(index), @(defFontSize), ink, accent];
+    NSAttributedString *formatted = self.definitionCache[cacheKey];
+    if (!formatted) {
+        formatted = WDStyledDefinitionWithFontSize(text, [entry[@"detail_text"] length] > 0, defFontSize, ink, accent);
+        if (formatted) self.definitionCache[cacheKey] = formatted;
+    }
     NSString *brief = entry[@"brief_zh"];
     self.lookupDefinition.attributedText = formatted ?: WDStyledDefinitionWithFontSize(
         brief.length ? brief : @"暂无可显示的释义，可直接标记。", NO, defFontSize, ink, accent);

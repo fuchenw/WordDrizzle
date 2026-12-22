@@ -76,7 +76,9 @@ function inputFile(path, extension, limit) {
   assertPermitted(lexical);
   const physical = realpathSync(lexical);
   assertPermitted(physical);
-  const stats = statSync(physical);
+  // NTFS identifiers may exceed Number.MAX_SAFE_INTEGER. Keep exact file
+  // identities for alias checks, even for small inputs.
+  const stats = statSync(physical, { bigint: true });
   if (extname(physical).toLowerCase() !== extension || !stats.isFile() || stats.size > limit) {
     throw new Error('Invalid or oversized ' + extension + ' input');
   }
@@ -89,7 +91,7 @@ function destination(path) {
   const physical = join(realpathSync(dirname(lexical)), basename(lexical));
   assertPermitted(physical);
   if (extname(physical).toLowerCase() !== '.sqlite') throw new Error('Expected a .sqlite destination');
-  const stats = lstatSync(physical, { throwIfNoEntry: false });
+  const stats = lstatSync(physical, { throwIfNoEntry: false, bigint: true });
   if (stats && (!stats.isFile() || stats.nlink > 1)) throw new Error('Destination must be a regular file without aliases');
   return { path: physical, stats };
 }
@@ -100,7 +102,7 @@ function rejectAliases(files) {
       const a = files[i], b = files[j];
       const compare = p => process.platform === 'win32' ? p.toLowerCase() : p;
       if (compare(a.path) === compare(b.path) ||
-          (a.stats && b.stats && a.stats.ino !== 0 && a.stats.ino === b.stats.ino && a.stats.dev === b.stats.dev)) {
+          (a.stats && b.stats && a.stats.ino !== 0n && a.stats.ino === b.stats.ino && a.stats.dev === b.stats.dev)) {
         throw new Error('Input and output paths must be distinct');
       }
     }
@@ -331,8 +333,8 @@ function prepareDictionary(dict, dictionaryPath, frequencyPath, idx) {
       try {
         result = transaction(db, () => {
           const writer = dictionaryWriter(db, frequencies);
-          if (idx) importStarDict(writer, readFileSync(idx.path), fd, dict.stats.size);
-          else importMdx(writer, fd, dict.stats.size);
+          if (idx) importStarDict(writer, readFileSync(idx.path), fd, Number(dict.stats.size));
+          else importMdx(writer, fd, Number(dict.stats.size));
           return writer.finish();
         });
       } finally { closeSync(fd); }

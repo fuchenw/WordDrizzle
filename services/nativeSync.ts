@@ -3,6 +3,7 @@ export type Rating = '1' | '2' | '3' | '4' | '5' | 'w' | 'i';
 
 export interface VocabRow {
   word_key: string;
+  book_title?: string | null;
   lookup_count?: number; // optional on wire JSON v2; defaults to 0 on validation.
   rating: Rating;
   context_sentence: string | null;
@@ -150,7 +151,7 @@ function checkedRating(value: unknown, path: string): Rating {
 function vocabRow(value: unknown, path: string): VocabRow {
   const row = record(value, path, [
     'word_key', 'rating', 'context_sentence', 'book_id', 'chapter_index', 'char_offset', 'updated_at'
-  ], ['lookup_count']);
+  ], ['lookup_count', 'book_title']);
   const hasBook = row.book_id !== null;
   if (!hasBook && (row.chapter_index !== null || row.char_offset !== null)) {
     return invalid(path, 'anchor fields must be all present or all null');
@@ -158,6 +159,7 @@ function vocabRow(value: unknown, path: string): VocabRow {
   return {
     word_key: canonicalKey(row.word_key, path + '.word_key'),
     rating: checkedRating(row.rating, path + '.rating'),
+    book_title: !Object.hasOwn(row, 'book_title') || row.book_title === null ? null : text(row.book_title, path + '.book_title'),
     context_sentence: row.context_sentence === null ? null : text(row.context_sentence, path + '.context_sentence'),
     book_id: hasBook ? bookId(row.book_id, path + '.book_id') : null,
     chapter_index: hasBook ? safeInteger(row.chapter_index, path + '.chapter_index') : null,
@@ -413,6 +415,10 @@ export function mergeNativeSync(local: NativeSyncBackup, incoming: NativeSyncBac
   const localWords = new Map(current.vocab.map(row => [row.word_key, row]));
   for (const incomingRow of remote.vocab) {
     const existing = localWords.get(incomingRow.word_key);
+    if (existing) {
+      existing.book_title ??= incomingRow.book_title;
+      incomingRow.book_title ??= existing.book_title;
+    }
     if (existing) existing.lookup_count = incomingRow.lookup_count =
       Math.max(existing.lookup_count ?? 0, incomingRow.lookup_count ?? 0);
   }

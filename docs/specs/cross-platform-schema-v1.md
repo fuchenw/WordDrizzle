@@ -107,7 +107,7 @@ iOS 原生端支持可选的 `Documents/WordDrizzle/frequency.json`（UTF-8 JSON
 
 这里的版本号指**交换格式**。书库与词典库不参与个人状态迁移。原生端打开旧本地 `user_state.sqlite` 时，仍在事务中自动补齐缺失的扩展表和 `vocab.lookup_count INTEGER DEFAULT 0`，不从旧评级猜测查词次数或历史事件。WDST 的 `PRAGMA user_version` 仍为 1；离线制书命令的 `--state` 只用于新库或旧版状态库，不要用它替换扩展后的个人库。
 
-JSON v2 的 `vocab` 行可加 `lookup_count`（省略为 0）；`reading_progress` 不变。包含以下五个**可选顶层数组**，省略等价于空数组，不接受 `null` 表。每行必须恰好有列出的字段，括号注明的可空列也必须显式提供，数组内主键不得重复。
+JSON v2 的 `vocab` 行可加 `lookup_count`（省略为 0）和 book_title（Unicode 字符串或 null，禁止 NUL 与孤立代理项，省略视为 null）。书名随较新评级，平局保留本地，胜方缺失时保留另一方书名。WDST v1 可写打开事务内追加 book_title TEXT。Web 只交换生词、事件与阅读会话，本地匿名阅读会话的 book_id 使用 64 个 0，不关联阅读进度；`reading_progress` 不变。包含以下五个**可选顶层数组**，省略等价于空数组，不接受 `null` 表。每行必须恰好有列出的字段，括号注明的可空列也必须显式提供，数组内主键不得重复。
 
 | 表 | 完整行，首列为主键 | 约束 |
 | --- | --- | --- |

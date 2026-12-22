@@ -21,7 +21,7 @@ static BOOL BenchEnabled(void) {
 
 + (void)logEvent:(NSString *)event startedAt:(NSTimeInterval)startedAt {
     if (!BenchEnabled() || startedAt < 0) return;
-    if (![event isEqualToString:@"launch"] && ![event isEqualToString:@"lookup"] &&
+    if (![event isEqualToString:@"rating"] && ![event isEqualToString:@"launch"] && ![event isEqualToString:@"lookup"] &&
         ![event isEqualToString:@"page"] && ![event isEqualToString:@"chapter"]) return;
     NSTimeInterval elapsed = [self now] - startedAt;
     if (elapsed >= 0) NSLog(@"[WordDrizzleBench] %@ %.3f ms", event, elapsed * 1000);

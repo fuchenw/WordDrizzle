@@ -213,7 +213,7 @@ const plistScript = [
 
 function plist(bytes) {
   check(bytes.length > 0 && bytes.length <= maxPlist, 'Invalid plist size');
-  return JSON.parse(run('python3', ['-I', '-c', plistScript], 256 * 1024, bytes).toString('utf8'));
+  return JSON.parse(run(process.env.PYTHON || 'python3', ['-I', '-c', plistScript], 256 * 1024, bytes).toString('utf8'));
 }
 
 function appPlist(bytes) {

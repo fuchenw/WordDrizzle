@@ -37,7 +37,15 @@ static NSString *WDTransferPage(void) {
     "window.ondrop=function(e){e.preventDefault();add(e.dataTransfer.files)};</script></html>";
 }
 
-enum { WDHeaderCap = 8192, WDMiB = 1024 * 1024, WDGetPage = 1, WDPostFile = 2 };
+enum {
+    WDHeaderCap = 8192,
+    WDMiB = 1024 * 1024,
+    WDGetPage = 1,
+    WDPostFile = 2,
+    WDHeaderTimeoutSeconds = 4,
+    WDBodyTimeoutSeconds = 18,
+    WDSendTimeoutSeconds = 5,
+};
 
 // Compare complete strings, without an early exit for differing key bytes.
 static int WDSameBytes(const char *a, const char *b) {
@@ -133,12 +141,48 @@ static size_t WDUploadLimit(NSString *name) {
 
 static double WDNow(void) { return NSProcessInfo.processInfo.systemUptime; }
 
+static BOOL WDSetNonBlockCloExec(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return NO;
+    int fdFlags = fcntl(fd, F_GETFD, 0);
+    if (fdFlags < 0 || fcntl(fd, F_SETFD, fdFlags | FD_CLOEXEC) < 0) return NO;
+    return YES;
+}
+
 static BOOL WDSend(int fd, NSData *data) {
     const char *p = data.bytes;
     size_t remaining = data.length;
     while (remaining) {
         ssize_t n = send(fd, p, remaining, 0);
-        if (n <= 0) return NO;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return NO;
+        }
+        if (n == 0) return NO;
+        p += n;
+        remaining -= (size_t)n;
+    }
+    return YES;
+}
+
+static ssize_t WDRecvSome(int fd, void *buffer, size_t length) {
+    ssize_t n;
+    do {
+        n = recv(fd, buffer, length, 0);
+    } while (n < 0 && errno == EINTR);
+    return n;
+}
+
+static BOOL WDWriteAll(int fd, const void *buffer, size_t length) {
+    const char *p = (const char *)buffer;
+    size_t remaining = length;
+    while (remaining) {
+        ssize_t n = write(fd, p, remaining);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return NO;
+        }
+        if (n == 0) return NO;
         p += n;
         remaining -= (size_t)n;
     }
@@ -156,10 +200,13 @@ static void WDReply(int fd, NSString *status, NSString *page) {
     if (WDSend(fd, [head dataUsingEncoding:NSASCIIStringEncoding]) && body.length) WDSend(fd, body);
 }
 
-// One worker per live session. Only stop crosses threads: close the listener
-// immediately and interrupt recv/send; the worker owns final close of client.
+// One worker per live session. cancel() only sets _cancelled, wakes poll via
+// _wakePipe[1], and shuts down _client; the worker thread exclusively closes
+// _listener, _client, and _wakePipe via closeAllFDs (or open/startWithError:
+// before a worker is launched).
 @interface WDTransferSession : NSObject {
-    int _listener, _client;
+    int _listener, _client, _wakePipe[2];
+    BOOL _cancelled;
     uint32_t _address, _mask;
     NSString *_host, *_origin, *_key;
     double _expires;
@@ -169,30 +216,64 @@ static void WDReply(int fd, NSString *status, NSString *page) {
 - (NSURL *)open;
 - (void)run:(void (^)(NSURL *, NSString *))receive;
 - (void)cancel;
+- (void)closeAllFDs;
 @end
 
 @implementation WDTransferSession
 - (instancetype)init {
-    if ((self = [super init])) _listener = _client = -1;
+    if ((self = [super init])) {
+        _listener = _client = -1;
+        _wakePipe[0] = _wakePipe[1] = -1;
+        _cancelled = NO;
+    }
     return self;
+}
+
+- (void)dealloc {
+    // Sole owner during dealloc; avoid @synchronized (self) on a dying object.
+    if (_client >= 0) { close(_client); _client = -1; }
+    if (_listener >= 0) { close(_listener); _listener = -1; }
+    if (_wakePipe[0] >= 0) { close(_wakePipe[0]); _wakePipe[0] = -1; }
+    if (_wakePipe[1] >= 0) { close(_wakePipe[1]); _wakePipe[1] = -1; }
+}
+
+- (void)closeAllFDs {
+    @synchronized (self) {
+        _cancelled = YES;
+        if (_client >= 0) { close(_client); _client = -1; }
+        if (_listener >= 0) { close(_listener); _listener = -1; }
+        if (_wakePipe[0] >= 0) { close(_wakePipe[0]); _wakePipe[0] = -1; }
+        if (_wakePipe[1] >= 0) { close(_wakePipe[1]); _wakePipe[1] = -1; }
+    }
 }
 
 - (NSURL *)open {
     if (!WDWiFiAddress(&_address, &_mask)) return nil;
     unsigned index = if_nametoindex("en0");
     if (!index) return nil;
+    if (pipe(_wakePipe)) {
+        _wakePipe[0] = _wakePipe[1] = -1;
+        return nil;
+    }
+    if (!WDSetNonBlockCloExec(_wakePipe[0]) || !WDSetNonBlockCloExec(_wakePipe[1])) {
+        [self closeAllFDs];
+        return nil;
+    }
     struct sockaddr_in addr = {.sin_len = sizeof(addr), .sin_family = AF_INET};
     addr.sin_addr.s_addr = htonl(_address);
     socklen_t len = sizeof(addr);
     _listener = socket(AF_INET, SOCK_STREAM, 0);
     if (_listener < 0 || setsockopt(_listener, IPPROTO_IP, IP_BOUND_IF, &index, sizeof(index)) ||
-        fcntl(_listener, F_SETFL, O_NONBLOCK) || bind(_listener, (struct sockaddr *)&addr, len) ||
+        !WDSetNonBlockCloExec(_listener) || bind(_listener, (struct sockaddr *)&addr, len) ||
         getsockname(_listener, (struct sockaddr *)&addr, &len) || listen(_listener, 2)) {
-        [self cancel];
+        [self closeAllFDs];
         return nil;
     }
     char ip[INET_ADDRSTRLEN];
-    if (!inet_ntop(AF_INET, &addr.sin_addr, ip, sizeof(ip))) { [self cancel]; return nil; }
+    if (!inet_ntop(AF_INET, &addr.sin_addr, ip, sizeof(ip))) {
+        [self closeAllFDs];
+        return nil;
+    }
     _host = [NSString stringWithFormat:@"%s:%u", ip, (unsigned)ntohs(addr.sin_port)];
     _origin = [@"http://" stringByAppendingString:_host];
     unsigned char random[16];
@@ -207,18 +288,28 @@ static void WDReply(int fd, NSString *status, NSString *page) {
 
 - (void)cancel {
     @synchronized (self) {
-        if (_listener >= 0) { close(_listener); _listener = -1; }
+        _cancelled = YES;
+        if (_wakePipe[1] >= 0) {
+            char byte = 1;
+            ssize_t n;
+            do {
+                n = write(_wakePipe[1], &byte, 1);
+            } while (n < 0 && errno == EINTR);
+            // EAGAIN/EWOULDBLOCK means the non-blocking pipe already has pending wake data.
+            (void)n;
+        }
         if (_client >= 0) shutdown(_client, SHUT_RDWR);
     }
 }
 
 - (BOOL)active {
-    @synchronized (self) { return _listener >= 0 && WDNow() < _expires; }
+    @synchronized (self) { return !_cancelled && _listener >= 0 && WDNow() < _expires; }
 }
 
 // Only generated paths under the app's temporary directory reach open(2).
 - (NSURL *)receiveFile:(NSString *)name length:(size_t)length prefix:(const char *)prefix
-                  size:(size_t)size from:(int)client {
+                  size:(size_t)size from:(int)client aborted:(BOOL *)aborted {
+    if (aborted) *aborted = NO;
     NSString *root = NSTemporaryDirectory();
     if (!root.length) return nil;
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -229,39 +320,55 @@ static void WDReply(int fd, NSString *status, NSString *page) {
     NSURL *file = [NSURL fileURLWithPath:[root stringByAppendingPathComponent:leaf] isDirectory:NO];
     int fd = open(file.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (fd < 0) return nil;
+    struct timeval bodyTimeout = {.tv_sec = WDBodyTimeoutSeconds};
+    if (setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &bodyTimeout, sizeof(bodyTimeout))) {
+        close(fd);
+        unlink(file.fileSystemRepresentation);
+        if (aborted) *aborted = YES;
+        return nil;
+    }
     char buffer[32768];
     double deadline = WDNow() + 180;
     size_t remaining = length;
     while (remaining && [self active] && WDNow() < deadline) {
         if (!size) {
-            ssize_t n = recv(client, buffer, MIN(sizeof(buffer), remaining), 0);
-            if (n <= 0) break;
+            ssize_t n = WDRecvSome(client, buffer, MIN(sizeof(buffer), remaining));
+            if (n <= 0) {
+                if (aborted) *aborted = YES;
+                break;
+            }
             prefix = buffer;
             size = (size_t)n;
         }
-        ssize_t written = write(fd, prefix, size);
-        if (written <= 0) break;
-        remaining -= (size_t)written;
-        size -= (size_t)written;
-        prefix += written;
+        if (!WDWriteAll(fd, prefix, size)) {
+            if (aborted) *aborted = YES;
+            break;
+        }
+        remaining -= size;
+        size = 0;
     }
     BOOL ok = !remaining && [self active] && !fchmod(fd, 0400);
-    if (close(fd) || !ok) { unlink(file.fileSystemRepresentation); return nil; }
+    if (close(fd) || !ok) {
+        unlink(file.fileSystemRepresentation);
+        if (aborted) *aborted = YES;
+        return nil;
+    }
     return file;
 }
 
 - (void)serve:(int)client receive:(void (^)(NSURL *, NSString *))receive {
     int yes = 1;
-    struct timeval timeout = {.tv_sec = 5};
+    struct timeval headerTimeout = {.tv_sec = WDHeaderTimeoutSeconds};
+    struct timeval sendTimeout = {.tv_sec = WDSendTimeoutSeconds};
     if (fcntl(client, F_SETFL, 0) ||
         setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes)) ||
-        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
-        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout))) return;
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &headerTimeout, sizeof(headerTimeout)) ||
+        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, sizeof(sendTimeout))) return;
     char header[WDHeaderCap];
     size_t used = 0, scan = 0;
     double deadline = WDNow() + 8;
     while (used < sizeof(header) && [self active] && WDNow() < deadline) {
-        ssize_t n = recv(client, header + used, sizeof(header) - used, 0);
+        ssize_t n = WDRecvSome(client, header + used, sizeof(header) - used);
         if (n <= 0) return;
         used += (size_t)n;
         while (scan + 3 < used) {
@@ -276,8 +383,12 @@ static void WDReply(int fd, NSString *status, NSString *page) {
                     if (type != WDPostFile || size > length || length > _budget || length > WDUploadLimit(name)) {
                         WDReply(client, @"400 Bad Request", nil); return;
                     }
-                    NSURL *file = [self receiveFile:name length:length prefix:header+scan+4 size:size from:client];
-                    if (!file) { WDReply(client, @"400 Bad Request", nil); return; }
+                    BOOL aborted = NO;
+                    NSURL *file = [self receiveFile:name length:length prefix:header+scan+4 size:size from:client aborted:&aborted];
+                    if (!file) {
+                        if (!aborted && [self active]) WDReply(client, @"400 Bad Request", nil);
+                        return;
+                    }
                     _budget -= length;
                     _files++;
                     receive(file, name);
@@ -291,25 +402,43 @@ static void WDReply(int fd, NSString *status, NSString *page) {
             }
         }
     }
+    if (used == sizeof(header) && [self active]) {
+        WDReply(client, @"431 Request Header Fields Too Large", nil);
+    }
 }
 
 - (void)run:(void (^)(NSURL *, NSString *))receive {
     while ([self active] && _files < 10 && _budget) @autoreleasepool {
-        int listener;
-        @synchronized (self) { listener = _listener; }
-        struct pollfd waiting = {.fd = listener, .events = POLLIN};
-        int ready = poll(&waiting, 1, 250);
-        if (!ready || (ready < 0 && errno == EINTR)) continue;
-        if (ready < 0 || !(waiting.revents & POLLIN)) break;
+        int listener, wakeRead;
+        @synchronized (self) {
+            if (_cancelled || _listener < 0 || _wakePipe[0] < 0) break;
+            listener = _listener;
+            wakeRead = _wakePipe[0];
+        }
+        struct pollfd waiting[2] = {
+            {.fd = listener, .events = POLLIN},
+            {.fd = wakeRead, .events = POLLIN},
+        };
+        int ready = poll(waiting, 2, 250);
+        if (ready == 0) continue;
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (waiting[1].revents) break;
+        if (!(waiting[0].revents & POLLIN)) {
+            if (waiting[0].revents & (POLLERR | POLLHUP | POLLNVAL)) break;
+            continue;
+        }
         struct sockaddr_in peer;
         socklen_t size = sizeof(peer);
         int client;
         @synchronized (self) {
-            if (_listener < 0) break;
+            if (_cancelled || _listener < 0) break;
             _client = client = accept(listener, (struct sockaddr *)&peer, &size);
         }
         if (client < 0) {
-            if (errno == EAGAIN || errno == EINTR || errno == ECONNABORTED) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ECONNABORTED) continue;
             break;
         }
         uint32_t ip = ntohl(peer.sin_addr.s_addr), current = 0, mask = 0;
@@ -318,7 +447,7 @@ static void WDReply(int fd, NSString *status, NSString *page) {
         @synchronized (self) { close(client); _client = -1; }
         if (!valid) break;
     }
-    [self cancel];
+    [self closeAllFDs];
 }
 @end
 
@@ -331,7 +460,7 @@ static void WDReply(int fd, NSString *status, NSString *page) {
     NSURL *url = self.onUpload && UIApplication.sharedApplication.applicationState == UIApplicationStateActive ?
         [session open] : nil;
     if (!url) {
-        [session cancel];
+        [session closeAllFDs];
         if (error) *error = [NSError errorWithDomain:@"WordDrizzle.WiFi" code:1
             userInfo:@{NSLocalizedDescriptionKey: @"请连接可信的家庭 Wi-Fi 后重新开启传输。"}];
         return nil;

@@ -186,7 +186,17 @@ static NSString *WDRaster(NSData *data, uint32_t *w, uint32_t *h) {
             NSRange comma = [ref rangeOfString:@","];
             if (comma.location == NSNotFound || comma.location > 64 || ref.length > 16*1024*1024 ||
                 ![[ref substringToIndex:comma.location] hasSuffix:@";base64"]) return YES;
-            data = [[NSData alloc] initWithBase64EncodedString:[ref substringFromIndex:NSMaxRange(comma)] options:0];
+            NSString *payload = [ref substringFromIndex:NSMaxRange(comma)];
+            NSCharacterSet *asciiSpace = [NSCharacterSet characterSetWithCharactersInString:@" \t\r\n"];
+            if ([payload rangeOfCharacterFromSet:asciiSpace].location != NSNotFound) {
+                NSMutableString *clean = [payload mutableCopy];
+                [clean replaceOccurrencesOfString:@" " withString:@"" options:0 range:NSMakeRange(0, clean.length)];
+                [clean replaceOccurrencesOfString:@"\t" withString:@"" options:0 range:NSMakeRange(0, clean.length)];
+                [clean replaceOccurrencesOfString:@"\r" withString:@"" options:0 range:NSMakeRange(0, clean.length)];
+                [clean replaceOccurrencesOfString:@"\n" withString:@"" options:0 range:NSMakeRange(0, clean.length)];
+                payload = clean;
+            }
+            data = [[NSData alloc] initWithBase64EncodedString:payload options:0];
         } else {
             if (![_zip containsEntry:ref]) return YES;
             data = [_zip dataForEntry:ref maximumBytes:12*1024*1024 error:NULL];
@@ -354,8 +364,13 @@ static BOOL WDAlreadyInstalled(NSURL *target, NSString *identity, NSString *medi
         // Atomic, no replacement; the temporary link is removed before catalog
         // readers validate st_nlink == 1. Never replace a PC-generated book.
         ok = from && to && WDDirectoryOK(books,NO) && WDNoJournal(target);
-        if (ok && link(from,to) == 0) ok = unlink(from) == 0;
-        else ok = ok && errno == EEXIST && WDAlreadyInstalled(target,identity,media,&mediaConflict);
+        if (ok && link(from,to) == 0) {
+            // The book is already atomically installed at `target`; if unlinking
+            // `from` fails here, leave cleanup to `removeItemAtURL:temp` below.
+            if (unlink(from) != 0) NSLog(@"WordDrizzle import: unlink temp link failed (%d)", errno);
+        } else {
+            ok = ok && errno == EEXIST && WDAlreadyInstalled(target,identity,media,&mediaConflict);
+        }
     }
     [fm removeItemAtURL:temp error:NULL];
     if (mediaConflict) return WDImportError(error,@"相同正文的书已存在，但插图不同。已保留原书和进度，未替换插图。");

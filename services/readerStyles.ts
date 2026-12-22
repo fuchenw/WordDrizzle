@@ -30,7 +30,9 @@ export const applyDocumentSettings = (doc: Document, currentSettings: UserSettin
   doc.body.classList.toggle('hide-highlights', !currentSettings.showHighlights);
   doc.body.classList.toggle('hide-known-highlights', !currentSettings.showKnownHighlights);
   const fontSize = currentSettings.translationFontSize ?? DEFAULT_SETTINGS.translationFontSize;
-  const color = currentSettings.translationColor ?? DEFAULT_SETTINGS.translationColor;
+  const selected = currentSettings.translationColor ?? DEFAULT_SETTINGS.translationColor;
+  const color = selected !== DEFAULT_SETTINGS.translationColor ? selected :
+    currentSettings.readerTheme === 'night' ? '#cbd5e1' : '#475569';
   const reserve = Math.max(fontSize * 1.8, 1.0);
   const highlightColors = currentSettings.highlightColors;
   doc.documentElement.style.setProperty('--ruby-font-size', `${fontSize}em`);

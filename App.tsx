@@ -24,18 +24,18 @@ const App: React.FC = () => {
       {/* Navigation Bar */}
       <nav className="bg-white border-b border-gray-200 sticky top-0 z-30">
         <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8">
-          <div className="flex justify-between h-16">
-            <div className="flex items-center">
+          <div className="flex justify-center sm:justify-between h-16">
+            <div className="hidden sm:flex items-center">
               <span className="text-xl font-serif font-bold text-blue-700 flex items-center gap-2">
                  WordDrizzle
               </span>
             </div>
-            <div className="flex items-center space-x-4">
+            <div className="flex items-center space-x-2 sm:space-x-4 whitespace-nowrap text-sm sm:text-base">
               <button
                 onClick={() => setView('library')}
                 className={`flex items-center px-3 py-2 rounded-md text-sm font-medium transition-colors ${view === 'library' ? 'bg-blue-50 text-blue-700' : 'text-gray-600 hover:text-gray-900 hover:bg-gray-100'}`}
               >
-                <LayoutGrid size={18} className="mr-2" />
+                <LayoutGrid size={18} className="hidden sm:block mr-2" />
                 Library
               </button>
               <button onClick={()=>setView('vocab')}>Vocab <b className="text-blue-700">{due}</b></button>
@@ -44,7 +44,7 @@ const App: React.FC = () => {
                 onClick={() => setView('settings')}
                 className={`flex items-center px-3 py-2 rounded-md text-sm font-medium transition-colors ${view === 'settings' ? 'bg-blue-50 text-blue-700' : 'text-gray-600 hover:text-gray-900 hover:bg-gray-100'}`}
               >
-                <SettingsIcon size={18} className="mr-2" />
+                <SettingsIcon size={18} className="hidden sm:block mr-2" />
                 Data
               </button>
             </div>

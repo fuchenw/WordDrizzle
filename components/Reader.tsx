@@ -4,7 +4,7 @@ import {themes} from '../services/readerStyles';
 import {normalizeWordKey} from '../services/nativeSync';
 import React, { useEffect, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { ReactReader } from 'react-reader';
+import { ReactReader, ReactReaderStyle } from 'react-reader';
 import { Annotation, Book, DictEntry, KnownWordStatus, KnownWordsMap, UserSettings } from '../types';
 import {
   recordLookup,
@@ -873,12 +873,12 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
           </div>)}</>}
       </aside>}
       {/* Header */}
-      <div className="h-14 border-b border-gray-200 flex items-center justify-between px-4 bg-white z-10">
+      <div className="h-14 border-b border-gray-200 flex items-center justify-between px-1 sm:px-4 bg-white z-10">
         <button onClick={onBack} aria-label="Back to library" className="p-2 hover:bg-gray-100 rounded-full text-gray-600">
           <ArrowLeft size={20} />
         </button>
-        <h2 className="font-serif font-medium text-gray-800 truncate max-w-md">{book.title}</h2>
-        <div className="flex gap-2">
+        <h2 className="font-serif font-medium text-gray-800 truncate max-w-md hidden sm:block">{book.title}</h2>
+        <div className="flex gap-1 sm:gap-2 text-sm sm:text-base">
           <button
             onClick={()=>setPanel(panel==='theme'?'':'theme')}>Aa</button>
           <button disabled={!cfi} onClick={toggleMark} title="Toggle bookmark">{currentMark?'★':'☆'}</button>
@@ -920,6 +920,16 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
       {/* Reader Area - explicit styles to ensure height */}
       <div className="flex-1 relative overflow-hidden" style={{ height: 'calc(100vh - 3.5rem)' }}>
         <ReactReader
+          readerStyles={{
+            ...ReactReaderStyle,
+            readerArea: { ...ReactReaderStyle.readerArea, backgroundColor: 'var(--paper)' },
+            titleArea: { ...ReactReaderStyle.titleArea, color: 'var(--ink)', whiteSpace: 'nowrap', textOverflow: 'ellipsis', overflow: 'hidden' },
+            arrow: { ...ReactReaderStyle.arrow, color: 'var(--ink)' },
+            tocButtonBar: { ...ReactReaderStyle.tocButtonBar, background: 'var(--ink)' },
+            tocArea: { ...ReactReaderStyle.tocArea, background: 'var(--paper)' },
+            tocButtonExpanded: { ...ReactReaderStyle.tocButtonExpanded, background: 'var(--paper)' },
+            tocAreaButton: { ...ReactReaderStyle.tocAreaButton, color: 'var(--ink)' }
+          }}
           url={bookSource as string | ArrayBuffer}
           title={book.title}
           location={location as string | number}

@@ -9,6 +9,7 @@
 #import <unistd.h>
 #import <limits.h>
 #import <stddef.h>
+#import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
 
@@ -530,22 +531,231 @@ static NSDictionary *WDDictionaryForID(NSArray *files, id key)
     return nil;
 }
 
+static const NSUInteger WDMaxShelfSubdirs = 128;
+static const NSUInteger WDMaxShelfEntriesPerDir = 1024;
+
+static BOOL WDIsValidFolderComponent(NSString *name)
+{
+    if (![name isKindOfClass:[NSString class]] || !name.length) return NO;
+    if ([name hasPrefix:@"."]) return NO;
+    if ([name rangeOfString:@"/"].location != NSNotFound ||
+        [name rangeOfString:@"\\"].location != NSNotFound ||
+        [name rangeOfString:@":"].location != NSNotFound ||
+        [name rangeOfCharacterFromSet:[NSCharacterSet controlCharacterSet]].location != NSNotFound) return NO;
+    if ([name stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].length == 0) return NO;
+    NSData *utf8 = [name dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:NO];
+    if (!utf8 || !utf8.length || utf8.length > 240 || WDHasNUL(utf8.bytes, utf8.length)) return NO;
+    return YES;
+}
+
+static BOOL WDIsValidSQLiteFilename(NSString *name)
+{
+    if (![name isKindOfClass:[NSString class]] || !name.length) return NO;
+    if ([name hasPrefix:@"."]) return NO;
+    if ([name rangeOfString:@"/"].location != NSNotFound ||
+        [name rangeOfString:@"\\"].location != NSNotFound ||
+        [name rangeOfCharacterFromSet:[NSCharacterSet controlCharacterSet]].location != NSNotFound) return NO;
+    if (![name.pathExtension.lowercaseString isEqualToString:@"sqlite"]) return NO;
+    NSData *utf8 = [name dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:NO];
+    return utf8 && utf8.length > 0 && utf8.length <= 240 && !WDHasNUL(utf8.bytes, utf8.length);
+}
+
+static BOOL WDURLHasTraversalComponent(NSURL *url)
+{
+    if (!url.isFileURL || !url.path.length) return YES;
+    for (NSString *component in url.path.pathComponents) {
+        if ([component isEqualToString:@"."] || [component isEqualToString:@".."]) return YES;
+    }
+    return NO;
+}
+
+static NSString *WDVerifiedBookFilePath(NSURL *books, NSURL *bookURL,
+                                        NSString * __autoreleasing *parentRealOut,
+                                        NSString * __autoreleasing *booksRealOut)
+{
+    if (parentRealOut) *parentRealOut = nil;
+    if (booksRealOut) *booksRealOut = nil;
+    NSString *name = bookURL.lastPathComponent;
+    if (!books || !bookURL || !bookURL.isFileURL || !name.length || [bookURL.path hasSuffix:@"/"] ||
+        WDURLHasTraversalComponent(bookURL) || !WDIsValidSQLiteFilename(name)) return nil;
+    // Compare POSIX realpath of the checked directories only (Foundation's
+    // URLByResolvingSymlinksInPath strips /private from /private/var on iOS).
+    // Never resolve symlinks on the book file itself so WDOpenExisting lstat-rejects symlinks.
+    NSString *booksReal = WDRealDirectoryPath(books);
+    NSURL *parentURL = [bookURL URLByDeletingLastPathComponent];
+    NSString *parentReal = WDRealDirectoryPath(parentURL);
+    if (!booksReal.length || !parentReal.length) return nil;
+    NSString *verifiedParentPath = nil;
+    if ([booksReal isEqualToString:parentReal]) {
+        verifiedParentPath = booksReal;
+    } else {
+        NSString *subdirName = parentURL.lastPathComponent;
+        NSURL *grandparentURL = [parentURL URLByDeletingLastPathComponent];
+        NSString *grandparentReal = WDRealDirectoryPath(grandparentURL);
+        if (WDIsValidFolderComponent(subdirName) && [booksReal isEqualToString:grandparentReal]) {
+            NSURL *candidateDir = [NSURL fileURLWithPath:[booksReal stringByAppendingPathComponent:subdirName] isDirectory:YES];
+            NSString *candidateReal = WDRealDirectoryPath(candidateDir);
+            if (candidateReal.length && [candidateReal isEqualToString:parentReal]) {
+                verifiedParentPath = candidateReal;
+            }
+        }
+    }
+    if (!verifiedParentPath.length) return nil;
+    if (parentRealOut) *parentRealOut = verifiedParentPath;
+    if (booksRealOut) *booksRealOut = booksReal;
+    return [verifiedParentPath stringByAppendingPathComponent:name];
+}
+
+static NSString *WDFindBookSubdirectoryName(NSString *booksReal, NSString *folderName)
+{
+    if (!booksReal.length || ![folderName isKindOfClass:[NSString class]] || !folderName.length) return nil;
+    NSString *targetNorm = folderName.precomposedStringWithCanonicalMapping;
+    NSString *targetLower = targetNorm.lowercaseString;
+    if (!WDIsValidFolderComponent(targetNorm)) return nil;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSURL *> *entries = [fm contentsOfDirectoryAtURL:[NSURL fileURLWithPath:booksReal isDirectory:YES]
+                                includingPropertiesForKeys:nil
+                                                   options:NSDirectoryEnumerationSkipsHiddenFiles
+                                                     error:NULL];
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    for (NSURL *entry in entries) {
+        NSString *name = entry.lastPathComponent;
+        if (!WDIsValidFolderComponent(name)) continue;
+        [names addObject:name];
+    }
+    [names sortUsingSelector:@selector(compare:)];
+    NSString *caseMatch = nil;
+    NSUInteger scanned = 0;
+    for (NSString *name in names) {
+        if (++scanned > WDMaxShelfEntriesPerDir) break;
+        NSURL *dirURL = [NSURL fileURLWithPath:[booksReal stringByAppendingPathComponent:name] isDirectory:YES];
+        if (WDKind(dirURL) != WDDirectory) continue;
+        NSString *norm = name.precomposedStringWithCanonicalMapping;
+        if ([norm isEqualToString:targetNorm]) return name;
+        if (!caseMatch && [norm.lowercaseString isEqualToString:targetLower]) caseMatch = name;
+    }
+    return caseMatch;
+}
+
+static NSString *WDTruncateUTF8Prefix(NSString *text, NSUInteger maxBytes)
+{
+    NSUInteger length = text.length;
+    while (length > 0) {
+        NSString *prefix = [text substringToIndex:length];
+        NSData *data = [prefix dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:NO];
+        if (data && data.length <= maxBytes) return prefix;
+        NSRange prev = [text rangeOfComposedCharacterSequenceAtIndex:length - 1];
+        length = prev.location;
+    }
+    return @"";
+}
+
+static NSString *WDUniqueDestinationPath(NSString *dirPath, NSString *fileName)
+{
+    if (!dirPath.length || !WDIsValidSQLiteFilename(fileName)) return nil;
+    NSString *direct = [dirPath stringByAppendingPathComponent:fileName];
+    NSURL *directURL = [NSURL fileURLWithPath:direct isDirectory:NO];
+    if (WDKind(directURL) == WDMissing && WDNoSidecars(directURL)) return direct;
+    NSString *base = [fileName stringByDeletingPathExtension];
+    NSString *ext = fileName.pathExtension;
+    if (!base.length || !ext.length) return nil;
+    NSString *suffixTail = [@"." stringByAppendingString:ext];
+    NSUInteger tailBytes = [suffixTail dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:NO].length;
+    NSUInteger maxBaseBytes = 240 > (tailBytes + 9) ? (240 - tailBytes - 9) : 1;
+    NSString *trimmedBase = WDTruncateUTF8Prefix(base, maxBaseBytes);
+    if (!trimmedBase.length) trimmedBase = @"book";
+    for (NSUInteger attempt = 0; attempt < 16; ++attempt) {
+        NSString *tag = [[[NSUUID UUID].UUIDString substringToIndex:8] lowercaseString];
+        NSString *candidateName = [NSString stringWithFormat:@"%@-%@.%@", trimmedBase, tag, ext];
+        if (!WDIsValidSQLiteFilename(candidateName)) continue;
+        NSString *candidate = [dirPath stringByAppendingPathComponent:candidateName];
+        NSURL *candidateURL = [NSURL fileURLWithPath:candidate isDirectory:NO];
+        if (WDKind(candidateURL) == WDMissing && WDNoSidecars(candidateURL)) return candidate;
+    }
+    return nil;
+}
+
+static BOOL WDScanBooksDirectory(NSURL *books,
+                                 NSArray<NSString *> * __autoreleasing *subdirsOut,
+                                 NSArray<NSDictionary<NSString *, id> *> * __autoreleasing *candidatesOut,
+                                 NSError * __autoreleasing *errorOut)
+{
+    if (subdirsOut) *subdirsOut = @[];
+    if (candidatesOut) *candidatesOut = @[];
+    if (errorOut) *errorOut = nil;
+    NSString *booksReal = books ? WDRealDirectoryPath(books) : nil;
+    if (!booksReal.length) return NO;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *booksRealURL = [NSURL fileURLWithPath:booksReal isDirectory:YES];
+    NSArray<NSURL *> *entries = [fm contentsOfDirectoryAtURL:booksRealURL
+                                includingPropertiesForKeys:nil
+                                                   options:NSDirectoryEnumerationSkipsHiddenFiles
+                                                     error:errorOut];
+    if (!entries) return NO;
+    NSMutableArray<NSString *> *topNames = [NSMutableArray arrayWithCapacity:entries.count];
+    for (NSURL *entry in entries) {
+        NSString *name = entry.lastPathComponent;
+        if (!name.length || [name hasPrefix:@"."]) continue;
+        [topNames addObject:name];
+    }
+    [topNames sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        return [a compare:b options:NSLiteralSearch];
+    }];
+    NSMutableArray<NSString *> *subdirs = [NSMutableArray array];
+    NSMutableArray<NSDictionary<NSString *, id> *> *candidates = [NSMutableArray array];
+    NSUInteger topScanned = 0;
+    for (NSString *name in topNames) {
+        if (++topScanned > WDMaxShelfEntriesPerDir) break;
+        @autoreleasepool {
+            NSString *childPath = [booksReal stringByAppendingPathComponent:name];
+            NSURL *childURL = [NSURL fileURLWithPath:childPath isDirectory:NO];
+            WDFileKind kind = WDKind(childURL);
+            if (kind == WDRegular) {
+                if (WDIsValidSQLiteFilename(name)) {
+                    [candidates addObject:@{@"url": childURL, @"relativePath": name}];
+                }
+            } else if (kind == WDDirectory) {
+                if (!WDIsValidFolderComponent(name) || subdirs.count >= WDMaxShelfSubdirs) continue;
+                NSString *normFolder = name.precomposedStringWithCanonicalMapping;
+                [subdirs addObject:normFolder];
+                NSURL *subdirURL = [NSURL fileURLWithPath:childPath isDirectory:YES];
+                NSArray<NSURL *> *subEntries = [fm contentsOfDirectoryAtURL:subdirURL
+                                               includingPropertiesForKeys:nil
+                                                                  options:NSDirectoryEnumerationSkipsHiddenFiles
+                                                                    error:NULL];
+                if (!subEntries.count) continue;
+                NSMutableArray<NSString *> *subNames = [NSMutableArray arrayWithCapacity:subEntries.count];
+                for (NSURL *subEntry in subEntries) {
+                    NSString *subName = subEntry.lastPathComponent;
+                    if (WDIsValidSQLiteFilename(subName)) [subNames addObject:subName];
+                }
+                [subNames sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+                    return [a compare:b options:NSLiteralSearch];
+                }];
+                NSUInteger subScanned = 0;
+                for (NSString *subName in subNames) {
+                    if (++subScanned > WDMaxShelfEntriesPerDir) break;
+                    NSString *filePath = [childPath stringByAppendingPathComponent:subName];
+                    NSURL *fileURL = [NSURL fileURLWithPath:filePath isDirectory:NO];
+                    if (WDKind(fileURL) != WDRegular) continue;
+                    NSString *relPath = [NSString stringWithFormat:@"%@/%@", name, subName];
+                    [candidates addObject:@{@"url": fileURL, @"relativePath": relPath, @"folderName": normFolder}];
+                }
+            }
+        }
+    }
+    if (subdirsOut) *subdirsOut = [subdirs copy];
+    if (candidatesOut) *candidatesOut = [candidates copy];
+    return YES;
+}
+
 static sqlite3 *WDOpenBook(NSURL *books, NSURL *bookURL)
 {
     NSURL *url;
     if (bookURL) {
-        NSString *name = bookURL.lastPathComponent;
-        if (!books || !bookURL.isFileURL || !name.length || [bookURL.path hasSuffix:@"/"] ||
-            [name isEqualToString:@"."] || [name isEqualToString:@".."] ||
-            [name rangeOfString:@"/"].location != NSNotFound ||
-            ![name.pathExtension.lowercaseString isEqualToString:@"sqlite"]) return NULL;
-        // Compare POSIX realpath of the checked directories only (Foundation's
-        // URLByResolvingSymlinksInPath strips /private from /private/var on iOS).
-        // Never resolve symlinks on the book file itself so WDOpenExisting lstat-rejects symlinks.
-        NSString *booksReal = WDRealDirectoryPath(books);
-        NSString *parentReal = WDRealDirectoryPath([bookURL URLByDeletingLastPathComponent]);
-        if (!booksReal.length || ![booksReal isEqualToString:parentReal]) return NULL;
-        url = [NSURL fileURLWithPath:[booksReal stringByAppendingPathComponent:name] isDirectory:NO];
+        NSString *verified = WDVerifiedBookFilePath(books, bookURL, NULL, NULL);
+        if (!verified.length) return NULL;
+        url = [NSURL fileURLWithPath:verified isDirectory:NO];
     } else {
         url = [[NSBundle mainBundle] URLForResource:@"sample_content" withExtension:@"sqlite"];
     }
@@ -586,21 +796,11 @@ static sqlite3_stmt *WDShelfQuery(sqlite3 *state)
     return statement;
 }
 
-static NSDictionary *WDCatalogEntry(NSURL *books, NSURL *bookURL, sqlite3_stmt *statement)
+static void WDAttachShelfRow(NSMutableDictionary *row, NSArray *chapters, sqlite3_stmt *statement)
 {
-    sqlite3 *db = WDOpenBook(books, bookURL);
-    if (!db) return nil;
-    NSString *bookID = WDMeta(db, @"book_id"), *title = WDMeta(db, @"title");
-    NSString *author = WDMeta(db, @"author");
-    NSString *coverID = WDMeta(db, @"cover_asset_id");
-    NSArray *chapters = WDReadChapters(db);
-    sqlite3_close(db);
-    if (!WDBookID(bookID) || !title.length || !chapters.count) return nil;
-    NSMutableDictionary *row = [@{@"bookID": bookID, @"title": title, @"author": author ?: @"",
-                                   @"chapterCount": @(chapters.count)} mutableCopy];
-    if (bookURL) row[@"bookURL"] = bookURL;
-    if (bookURL && WDBookID(coverID)) row[@"coverAssetID"] = coverID;
-    if (statement && WDBindText(statement, 1, bookID) && sqlite3_step(statement) == SQLITE_ROW) {
+    NSString *bookID = row[@"bookID"];
+    if (!statement || !WDBookID(bookID)) return;
+    if (WDBindText(statement, 1, bookID) && sqlite3_step(statement) == SQLITE_ROW) {
         NSString *folderID = WDText(statement, 3);
         if (folderID.length) row[@"folderID"] = folderID;
         NSNumber *cover = WDInteger(statement, 4);
@@ -625,8 +825,25 @@ static NSDictionary *WDCatalogEntry(NSURL *books, NSURL *bookURL, sqlite3_stmt *
             if (total > 0) row[@"progressFraction"] = @(MIN(1.0, read / total));
         }
     }
-    if (statement) sqlite3_reset(statement);
-    return [row copy];
+    sqlite3_reset(statement);
+}
+
+static NSDictionary *WDReadBookDescriptor(NSURL *books, NSURL *bookURL, NSArray **chaptersOut)
+{
+    sqlite3 *db = WDOpenBook(books, bookURL);
+    if (!db) return nil;
+    NSString *bookID = WDMeta(db, @"book_id"), *title = WDMeta(db, @"title");
+    NSString *author = WDMeta(db, @"author");
+    NSString *coverID = WDMeta(db, @"cover_asset_id");
+    NSArray *chapters = WDReadChapters(db);
+    sqlite3_close(db);
+    if (!WDBookID(bookID) || !title.length || !chapters.count) return nil;
+    NSMutableDictionary *row = [@{@"bookID": bookID, @"title": title, @"author": author ?: @"",
+                                   @"chapterCount": @(chapters.count)} mutableCopy];
+    if (bookURL) row[@"bookURL"] = bookURL;
+    if (bookURL && WDBookID(coverID)) row[@"coverAssetID"] = coverID;
+    if (chaptersOut) *chaptersOut = chapters;
+    return row;
 }
 
 static BOOL WDIsWordKey(NSString *key)
@@ -1195,22 +1412,6 @@ static void WDStateError(NSError **error, NSInteger code, NSString *message)
                                         userInfo:@{NSLocalizedDescriptionKey: message}];
 }
 
-// Folder and metadata clocks are also the v2 merge keys. Update them in
-// the same write transaction as each edit, even when the device clock lags.
-static BOOL WDShelfEdit(BOOL (^edit)(sqlite3 *db), NSError **error)
-{
-    if (error) *error = nil;
-    sqlite3 *db = WDOpenState(WDLibrary(), YES);
-    BOOL ok = db && sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK;
-    if (ok) {
-        ok = edit(db) && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
-        if (!ok) sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
-    }
-    sqlite3_close(db);
-    if (!ok) WDStateError(error, 7, @"书架更新失败，请检查名称是否重复或刷新后重试。");
-    return ok;
-}
-
 // Only internal SQL literals and text, NULL or integer parameters.
 static BOOL WDShelfWrite(sqlite3 *db, const char *sql, NSArray *parameters, BOOL requireOne)
 {
@@ -1419,10 +1620,9 @@ static NSString *WDFolderName(NSString *input, NSError **error)
     if ([input isKindOfClass:[NSString class]]) {
         NSString *name = [[input stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
                           precomposedStringWithCanonicalMapping];
-        if (WDNonempty(name) && [name rangeOfCharacterFromSet:[NSCharacterSet controlCharacterSet]].location == NSNotFound)
-            return name;
+        if (WDIsValidFolderComponent(name)) return name;
     }
-    WDStateError(error, 8, @"请输入有效的文件夹名称。");
+    WDStateError(error, 8, @"文件夹名称无效，不能以点开头或包含 / \\ : 等特殊字符。");
     return nil;
 }
 
@@ -1540,6 +1740,28 @@ static NSUInteger WDCurrentLevel(void)
 {
     NSInteger level = [[NSUserDefaults standardUserDefaults] integerForKey:@"wd.reader.userLevel"];
     return (level == 2000 || level == 5000 || level == 9000 || level == 15000) ? level : 0;
+}
+
+static NSSet<NSString *> *WDBasicStopwords(void)
+{
+    static NSSet<NSString *> *words = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        words = [NSSet setWithArray:@[
+            @"a", @"an", @"the", @"and", @"or", @"but", @"if", @"nor", @"yet", @"so",
+            @"as", @"at", @"by", @"for", @"from", @"in", @"into", @"of", @"on", @"onto",
+            @"out", @"over", @"to", @"up", @"with", @"about", @"after", @"before", @"under",
+            @"is", @"am", @"are", @"was", @"were", @"be", @"been", @"being",
+            @"do", @"does", @"did", @"have", @"has", @"had",
+            @"will", @"would", @"shall", @"should", @"can", @"could", @"may", @"might", @"must",
+            @"i", @"you", @"he", @"she", @"it", @"we", @"they", @"me", @"him", @"her", @"us", @"them",
+            @"my", @"your", @"his", @"its", @"our", @"their", @"this", @"that", @"these", @"those",
+            @"who", @"whom", @"whose", @"which", @"what", @"where", @"when", @"why", @"how",
+            @"no", @"not", @"all", @"any", @"some", @"one", @"there", @"here", @"than", @"then",
+            @"also", @"just", @"only", @"very", @"more", @"most", @"such"
+        ]];
+    });
+    return words;
 }
 
 static const off_t WDMaxFrequencyFileSize = 32 * 1024 * 1024;
@@ -1993,6 +2215,8 @@ static NSString *WDLookupFrequencyDefinitionInTable(NSDictionary<NSString *, NSS
     if (error) *error = nil;
     if (!WDBookID(bookID) || cancelled()) return nil;
     NSUInteger level = WDCurrentLevel();
+    NSUInteger threshold = level ? level : 2000;
+    NSSet<NSString *> *stopwords = level ? nil : WDBasicStopwords();
     NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 8;
     BOOL (^stop)(void) = ^BOOL{ return cancelled() || NSProcessInfo.processInfo.systemUptime >= deadline; };
     NSURL *folder = WDLibrary();
@@ -2012,8 +2236,8 @@ static NSString *WDLookupFrequencyDefinitionInTable(NSDictionary<NSString *, NSS
     }
 
     NSDictionary<NSString *, NSNumber *> *freqRanks = nil;
-    if (level) WDCopyFrequencySnapshot(&freqRanks, NULL);
-    NSArray *files = level ? WDDictionaryFiles() : @[];
+    WDCopyFrequencySnapshot(&freqRanks, NULL);
+    NSArray *files = WDDictionaryFiles();
     NSString *choice = [self briefDictionaryIDForCatalog:files];
     sqlite3 *external = choice ? WDOpenDictionary(WDDictionaryForID(files, choice)[@"url"]) : NULL;
     if (external) sqlite3_progress_handler(external, 2000, WDStopEstimate, (__bridge void *)stop);
@@ -2032,10 +2256,8 @@ static NSString *WDLookupFrequencyDefinitionInTable(NSDictionary<NSString *, NSS
             if (!ok || stop() || !WDLookupVocabRating(rated, key, &rating)) { ok = NO; break; }
             NSUInteger rank = 0, occurrences = [counts[key] unsignedIntegerValue];
             NSString *entryHead = nil, *entryLemma = nil;
-            BOOL dictQueried = NO;
-            if (!rating && (level || WDIsWordKey(key))) {
+            if (!rating) {
                 if (!WDSampleDictLookup(shared, local, key, &rank, &entryHead, &entryLemma)) { ok = NO; break; }
-                dictQueried = YES;
             }
             if (!rating && WDIsWordKey(key)) {
                 for (NSString *fallback in WDLemmaFallbackCandidates(key, entryHead, entryLemma)) {
@@ -2044,17 +2266,16 @@ static NSString *WDLookupFrequencyDefinitionInTable(NSDictionary<NSString *, NSS
                 }
                 if (!ok) break;
             }
-            if (!rating && level && !dictQueried && !WDSampleDictLookup(shared, local, key, &rank, NULL, NULL)) {
-                ok = NO;
-                break;
-            }
-            if (!rating && level && freqRanks.count) {
+            if (!rating && freqRanks.count) {
                 NSNumber *standaloneRank = WDLookupFrequencyRankInTable(freqRanks, key);
                 if (standaloneRank) rank = standaloneRank.unsignedIntegerValue;
             }
             // 1–4 need review, 5/w/i are mastered or exempt. Unrated and
-            // unranked are potential unknowns, not evidence of comprehension.
-            BOOL candidate = rating ? (rating.integerValue >= 1 && rating.integerValue <= 4) : (!rank || rank > level);
+            // unranked are potential unknowns; when level is 0 ("全部"), apply
+            // the 2000 baseline and exclude unranked basic function stopwords
+            // so the badge does not inflate near 99%.
+            BOOL unratedCandidate = !rank ? (level != 0 || ![stopwords containsObject:key]) : (rank > threshold);
+            BOOL candidate = rating ? (rating.integerValue >= 1 && rating.integerValue <= 4) : unratedCandidate;
             total += occurrences;
             if (candidate) unfamiliar += occurrences;
         }
@@ -2080,7 +2301,7 @@ static NSString *WDLookupFrequencyDefinitionInTable(NSDictionary<NSString *, NSS
         return nil;
     }
     return @{@"total": @(total), @"candidates": @(unfamiliar), @"level": @(level),
-             @"vocabRate": @((double)unfamiliar / total)};
+             @"threshold": @(threshold), @"vocabRate": @((double)unfamiliar / total)};
 }
 
 + (BOOL)validateWiFiDictionaryAtURL:(NSURL *)url
@@ -2245,81 +2466,684 @@ static NSString *WDLookupFrequencyDefinitionInTable(NSDictionary<NSString *, NSS
     ]];
 }
 
+static NSDictionary<NSString *, NSString *> *WDFolderIDMapByLowerName(sqlite3 *db, sqlite3_int64 *maxOrderOut)
+{
+    NSMutableDictionary<NSString *, NSString *> *map = [NSMutableDictionary dictionary];
+    sqlite3_int64 maxOrder = -1;
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT folder_id,name,sort_order FROM folders ORDER BY sort_order,folder_id",
+                           -1, &stmt, NULL) == SQLITE_OK) {
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            NSString *fid = WDText(stmt, 0);
+            NSString *fname = WDText(stmt, 1);
+            NSNumber *order = WDInteger(stmt, 2);
+            if (order && order.longLongValue > maxOrder) maxOrder = order.longLongValue;
+            if (fid.length && fname.length) {
+                NSString *key = fname.precomposedStringWithCanonicalMapping.lowercaseString;
+                if (key.length && !map[key]) map[key] = fid;
+            }
+        }
+    }
+    sqlite3_finalize(stmt);
+    if (maxOrderOut) *maxOrderOut = maxOrder;
+    return map;
+}
+
+static NSString *WDFolderNameForID(sqlite3 *db, NSString *folderID)
+{
+    sqlite3_stmt *stmt = NULL;
+    NSString *name = nil;
+    if (sqlite3_prepare_v2(db, "SELECT name FROM folders WHERE folder_id=?1", -1, &stmt, NULL) == SQLITE_OK &&
+        WDBindText(stmt, 1, folderID) && sqlite3_step(stmt) == SQLITE_ROW) {
+        name = WDText(stmt, 0);
+    }
+    sqlite3_finalize(stmt);
+    return name;
+}
+
+static BOOL WDHasFolderNameConflict(sqlite3 *db, NSString *title, NSString *excludeFolderID)
+{
+    NSString *targetLower = title.precomposedStringWithCanonicalMapping.lowercaseString;
+    sqlite3_stmt *stmt = NULL;
+    BOOL conflict = NO;
+    if (sqlite3_prepare_v2(db, "SELECT folder_id,name FROM folders", -1, &stmt, NULL) == SQLITE_OK) {
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            NSString *fid = WDText(stmt, 0);
+            NSString *fname = WDText(stmt, 1);
+            if (excludeFolderID && [fid isEqualToString:excludeFolderID]) continue;
+            if (fname.length && [fname.precomposedStringWithCanonicalMapping.lowercaseString isEqualToString:targetLower]) {
+                conflict = YES;
+                break;
+            }
+        }
+    }
+    sqlite3_finalize(stmt);
+    return conflict;
+}
+
+static NSDictionary<NSString *, NSString *> *WDBookMetaFolderMap(sqlite3 *db)
+{
+    NSMutableDictionary<NSString *, NSString *> *map = [NSMutableDictionary dictionary];
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT book_id,folder_id FROM book_meta WHERE folder_id IS NOT NULL",
+                           -1, &stmt, NULL) == SQLITE_OK) {
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            NSString *bid = WDText(stmt, 0);
+            NSString *fid = WDText(stmt, 1);
+            if (bid.length && fid.length) map[bid] = fid;
+        }
+    }
+    sqlite3_finalize(stmt);
+    return map;
+}
+
+static void WDSyncDiskFoldersAndBooks(NSURL *library,
+                                      NSArray<NSString *> *diskSubdirs,
+                                      NSDictionary<NSString *, id> *bookFolderNames)
+{
+    if (!library) return;
+    BOOL needsSync = NO;
+    sqlite3 *probe = WDOpenState(library, NO);
+    if (!probe) {
+        if (WDKind([library URLByAppendingPathComponent:@"user_state.sqlite"]) == WDMissing && diskSubdirs.count) {
+            needsSync = YES;
+        } else {
+            return;
+        }
+    } else if (WDStateShape(probe, NO)) {
+        sqlite3_close(probe);
+        if (diskSubdirs.count) needsSync = YES;
+        else return;
+    } else {
+        NSDictionary<NSString *, NSString *> *folderMap = WDFolderIDMapByLowerName(probe, NULL);
+        NSDictionary<NSString *, NSString *> *metaMap = WDBookMetaFolderMap(probe);
+        sqlite3_close(probe);
+        for (NSString *subdir in diskSubdirs) {
+            NSString *key = subdir.precomposedStringWithCanonicalMapping.lowercaseString;
+            if (!folderMap[key]) { needsSync = YES; break; }
+        }
+        if (!needsSync) {
+            for (NSString *bookID in bookFolderNames) {
+                id rawFolder = bookFolderNames[bookID];
+                NSString *diskFolder = (rawFolder == [NSNull null]) ? nil : (NSString *)rawFolder;
+                NSString *expectedFID = diskFolder ? folderMap[diskFolder.precomposedStringWithCanonicalMapping.lowercaseString] : nil;
+                NSString *currentFID = metaMap[bookID];
+                if (expectedFID && ![expectedFID isEqualToString:currentFID]) { needsSync = YES; break; }
+                if (!expectedFID && currentFID.length) { needsSync = YES; break; }
+            }
+        }
+    }
+    if (!needsSync) return;
+
+    sqlite3 *db = WDOpenState(library, YES);
+    if (!db) return;
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        sqlite3_close(db);
+        return;
+    }
+    sqlite3_int64 maxOrder = -1;
+    NSMutableDictionary<NSString *, NSString *> *folderMap = [WDFolderIDMapByLowerName(db, &maxOrder) mutableCopy];
+    NSDictionary<NSString *, NSString *> *metaMap = WDBookMetaFolderMap(db);
+    BOOL ok = YES;
+    sqlite3_int64 now = WDNowMilliseconds();
+    for (NSString *subdir in diskSubdirs) {
+        NSString *normName = subdir.precomposedStringWithCanonicalMapping;
+        NSString *key = normName.lowercaseString;
+        if (!WDIsValidFolderComponent(normName) || folderMap[key]) continue;
+        if (maxOrder >= WDMaxEpoch) break;
+        NSString *newID = [NSUUID UUID].UUIDString;
+        ++maxOrder;
+        ok = WDShelfWrite(db,
+            "INSERT INTO folders(folder_id,name,sort_order,created_at) VALUES(?1,?2,?3,?4)",
+            @[newID, normName, @(maxOrder), @(now)], YES);
+        if (!ok) break;
+        folderMap[key] = newID;
+    }
+    if (ok) {
+        NSArray<NSString *> *sortedBookIDs = [bookFolderNames.allKeys sortedArrayUsingSelector:@selector(compare:)];
+        for (NSString *bookID in sortedBookIDs) {
+            if (!WDBookID(bookID)) continue;
+            id rawFolder = bookFolderNames[bookID];
+            NSString *diskFolder = (rawFolder == [NSNull null]) ? nil : (NSString *)rawFolder;
+            NSString *expectedFID = diskFolder ? folderMap[diskFolder.precomposedStringWithCanonicalMapping.lowercaseString] : nil;
+            if (diskFolder && !expectedFID) continue;
+            NSString *currentFID = metaMap[bookID];
+            if ((!expectedFID && !currentFID.length) ||
+                (expectedFID && [expectedFID isEqualToString:currentFID])) continue;
+            // Ensure book_meta row exists without overwriting existing cover_cached or vocab_rate.
+            ok = WDShelfWrite(db,
+                "INSERT INTO book_meta(book_id) SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM book_meta WHERE book_id=?1)",
+                @[bookID], NO) &&
+                WDShelfWrite(db,
+                    "UPDATE book_meta SET folder_id=?2,last_opened_at=MAX(last_opened_at+1,?3) "
+                    "WHERE book_id=?1 AND last_opened_at BETWEEN 0 AND ?4",
+                    @[bookID, expectedFID ?: [NSNull null], @(now), @(WDMaxEpoch - 1)], NO);
+            if (!ok) break;
+        }
+    }
+    if (ok) ok = sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+    if (!ok) sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    sqlite3_close(db);
+}
+
 + (BOOL)createFolderNamed:(NSString *)name error:(NSError **)error
 {
+    if (error) *error = nil;
     NSString *title = WDFolderName(name, error);
     if (!title) return NO;
-    return WDShelfEdit(^BOOL(sqlite3 *db) {
-        return WDShelfWrite(db,
-            "INSERT INTO folders(folder_id,name,sort_order,created_at) "
-            "SELECT ?1,?2,last_order+1,?3 FROM (SELECT COALESCE(MAX(sort_order),-1) AS last_order FROM folders) "
-            "WHERE last_order < ?4 AND NOT EXISTS "
-            "(SELECT 1 FROM folders WHERE name=?2 COLLATE NOCASE)",
-            @[[NSUUID UUID].UUIDString, title, @(WDNowMilliseconds()), @(WDMaxEpoch)], YES);
-    }, error);
+    NSURL *library = WDLibrary();
+    NSURL *books = WDFolder(library, @"books");
+    NSString *booksReal = books ? WDRealDirectoryPath(books) : nil;
+    if (!booksReal.length) {
+        WDStateError(error, 7, @"无法访问书架目录。");
+        return NO;
+    }
+    if (WDFindBookSubdirectoryName(booksReal, title)) {
+        WDStateError(error, 7, @"同名文件夹已存在，请先刷新书架。");
+        return NO;
+    }
+    NSString *targetPath = [booksReal stringByAppendingPathComponent:title];
+    const char *targetRep = targetPath.fileSystemRepresentation;
+    if (!targetRep) {
+        WDStateError(error, 8, @"文件夹名称编码无效。");
+        return NO;
+    }
+    sqlite3 *db = WDOpenState(library, YES);
+    if (!db || sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        sqlite3_close(db);
+        WDStateError(error, 7, @"无法打开书架状态库。");
+        return NO;
+    }
+    if (WDHasFolderNameConflict(db, title, nil)) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        sqlite3_close(db);
+        WDStateError(error, 7, @"同名文件夹已存在。");
+        return NO;
+    }
+    if (mkdir(targetRep, 0700) != 0) {
+        int err = errno;
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        sqlite3_close(db);
+        WDStateError(error, 7, err == EEXIST ? @"同名文件夹已存在。" : @"无法创建文件夹目录，请检查存储空间或名称。");
+        return NO;
+    }
+    BOOL ok = WDShelfWrite(db,
+        "INSERT INTO folders(folder_id,name,sort_order,created_at) "
+        "SELECT ?1,?2,last_order+1,?3 FROM (SELECT COALESCE(MAX(sort_order),-1) AS last_order FROM folders) "
+        "WHERE last_order < ?4 AND NOT EXISTS "
+        "(SELECT 1 FROM folders WHERE name=?2 COLLATE NOCASE)",
+        @[[NSUUID UUID].UUIDString, title, @(WDNowMilliseconds()), @(WDMaxEpoch)], YES) &&
+        sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+    if (!ok) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        rmdir(targetRep);
+        WDStateError(error, 7, @"书架更新失败，请检查名称是否重复或刷新后重试。");
+    }
+    sqlite3_close(db);
+    return ok;
 }
 
 + (BOOL)renameFolderID:(NSString *)folderID name:(NSString *)name error:(NSError **)error
 {
+    if (error) *error = nil;
     if (!WDNonempty(folderID)) {
         WDStateError(error, 10, @"文件夹已失效，请刷新书架。");
         return NO;
     }
     NSString *title = WDFolderName(name, error);
     if (!title) return NO;
-    return WDShelfEdit(^BOOL(sqlite3 *db) {
-        return WDShelfWrite(db,
-            "UPDATE folders SET name=?2,created_at=MAX(created_at+1,?3) "
-            "WHERE folder_id=?1 AND created_at BETWEEN 0 AND ?4 AND NOT EXISTS "
-            "(SELECT 1 FROM folders WHERE folder_id<>?1 AND name=?2 COLLATE NOCASE)",
-            @[folderID, title, @(WDNowMilliseconds()), @(WDMaxEpoch - 1)], YES);
-    }, error);
+    NSURL *library = WDLibrary();
+    NSURL *books = WDFolder(library, @"books");
+    NSString *booksReal = books ? WDRealDirectoryPath(books) : nil;
+    if (!booksReal.length) {
+        WDStateError(error, 7, @"无法访问书架目录。");
+        return NO;
+    }
+    sqlite3 *db = WDOpenState(library, YES);
+    if (!db || sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        sqlite3_close(db);
+        WDStateError(error, 7, @"无法打开书架状态库。");
+        return NO;
+    }
+    NSString *oldName = WDFolderNameForID(db, folderID);
+    if (!oldName.length) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        sqlite3_close(db);
+        WDStateError(error, 10, @"文件夹已失效，请刷新书架。");
+        return NO;
+    }
+    if (WDHasFolderNameConflict(db, title, folderID)) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        sqlite3_close(db);
+        WDStateError(error, 7, @"同名文件夹已存在。");
+        return NO;
+    }
+    NSString *oldDiskName = WDFindBookSubdirectoryName(booksReal, oldName);
+    NSString *newPath = [booksReal stringByAppendingPathComponent:title];
+    NSString *oldPath = oldDiskName ? [booksReal stringByAppendingPathComponent:oldDiskName] : nil;
+    const char *newRep = newPath.fileSystemRepresentation;
+    const char *oldRep = oldPath.fileSystemRepresentation;
+    BOOL renamedDir = NO;
+    BOOL createdDir = NO;
+    BOOL caseOnly = oldDiskName &&
+        [oldDiskName.precomposedStringWithCanonicalMapping.lowercaseString isEqualToString:title.lowercaseString];
+    if (!newRep) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        sqlite3_close(db);
+        WDStateError(error, 8, @"文件夹名称编码无效。");
+        return NO;
+    }
+    if (oldDiskName) {
+        if (WDKind([NSURL fileURLWithPath:oldPath isDirectory:YES]) != WDDirectory || !oldRep) {
+            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            sqlite3_close(db);
+            WDStateError(error, 7, @"原文件夹目录异常或为符号链接，已拒绝重命名。");
+            return NO;
+        }
+        if (!caseOnly && (WDKind([NSURL fileURLWithPath:newPath isDirectory:YES]) != WDMissing ||
+                          WDFindBookSubdirectoryName(booksReal, title))) {
+            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            sqlite3_close(db);
+            WDStateError(error, 7, @"磁盘上已存在同名目录。");
+            return NO;
+        }
+        if (![oldDiskName isEqualToString:title]) {
+            if (caseOnly) {
+                NSString *tmpPath = [booksReal stringByAppendingPathComponent:
+                    [@".wd-rename-" stringByAppendingString:[NSUUID UUID].UUIDString]];
+                const char *tmpRep = tmpPath.fileSystemRepresentation;
+                if (!tmpRep || rename(oldRep, tmpRep) != 0) {
+                    sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+                    sqlite3_close(db);
+                    WDStateError(error, 7, @"无法重命名文件夹目录，请重试。");
+                    return NO;
+                }
+                if (rename(tmpRep, newRep) != 0) {
+                    rename(tmpRep, oldRep);
+                    sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+                    sqlite3_close(db);
+                    WDStateError(error, 7, @"无法重命名文件夹目录，请重试。");
+                    return NO;
+                }
+                renamedDir = YES;
+            } else {
+                if (rename(oldRep, newRep) != 0) {
+                    sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+                    sqlite3_close(db);
+                    WDStateError(error, 7, @"无法重命名文件夹目录，请重试。");
+                    return NO;
+                }
+                renamedDir = YES;
+            }
+        }
+    } else {
+        if (WDKind([NSURL fileURLWithPath:newPath isDirectory:YES]) != WDMissing ||
+            WDFindBookSubdirectoryName(booksReal, title)) {
+            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            sqlite3_close(db);
+            WDStateError(error, 7, @"磁盘上已存在同名目录。");
+            return NO;
+        }
+        if (mkdir(newRep, 0700) != 0) {
+            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            sqlite3_close(db);
+            WDStateError(error, 7, @"无法创建重命名后的文件夹目录。");
+            return NO;
+        }
+        createdDir = YES;
+    }
+
+    BOOL ok = WDShelfWrite(db,
+        "UPDATE folders SET name=?2,created_at=MAX(created_at+1,?3) "
+        "WHERE folder_id=?1 AND created_at BETWEEN 0 AND ?4 AND NOT EXISTS "
+        "(SELECT 1 FROM folders WHERE folder_id<>?1 AND name=?2 COLLATE NOCASE)",
+        @[folderID, title, @(WDNowMilliseconds()), @(WDMaxEpoch - 1)], YES) &&
+        sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+    if (!ok) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        if (renamedDir && oldRep) {
+            if (caseOnly) {
+                NSString *tmpPath = [booksReal stringByAppendingPathComponent:
+                    [@".wd-rename-" stringByAppendingString:[NSUUID UUID].UUIDString]];
+                const char *tmpRep = tmpPath.fileSystemRepresentation;
+                if (tmpRep && rename(newRep, tmpRep) == 0) rename(tmpRep, oldRep);
+            } else {
+                rename(newRep, oldRep);
+            }
+        } else if (createdDir) {
+            rmdir(newRep);
+        }
+        WDStateError(error, 7, @"书架更新失败，请检查名称是否重复或刷新后重试。");
+    }
+    sqlite3_close(db);
+    return ok;
 }
 
 + (BOOL)deleteFolderID:(NSString *)folderID error:(NSError **)error
 {
+    if (error) *error = nil;
     if (!WDNonempty(folderID)) {
         WDStateError(error, 10, @"文件夹已失效，请刷新书架。");
         return NO;
     }
-    return WDShelfEdit(^BOOL(sqlite3 *db) {
-        // Include offline books. If even one member could not advance its
-        // sync clock, the guarded delete fails and all changes roll back.
-        return WDShelfWrite(db,
-            "UPDATE book_meta SET folder_id=NULL,last_opened_at=MAX(last_opened_at+1,?2) "
-            "WHERE folder_id=?1 AND last_opened_at BETWEEN 0 AND ?3",
-            @[folderID, @(WDNowMilliseconds()), @(WDMaxEpoch - 1)], NO) &&
-            WDShelfWrite(db, "DELETE FROM folders WHERE folder_id=?1 AND NOT EXISTS "
-                         "(SELECT 1 FROM book_meta WHERE folder_id=?1)", @[folderID], YES);
-    }, error);
+    NSURL *library = WDLibrary();
+    NSURL *books = WDFolder(library, @"books");
+    NSString *booksReal = books ? WDRealDirectoryPath(books) : nil;
+    if (!booksReal.length) {
+        WDStateError(error, 7, @"无法访问书架目录。");
+        return NO;
+    }
+    sqlite3 *db = WDOpenState(library, YES);
+    if (!db || sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        sqlite3_close(db);
+        WDStateError(error, 7, @"无法打开书架状态库。");
+        return NO;
+    }
+    NSString *folderName = WDFolderNameForID(db, folderID);
+    if (!folderName.length) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        sqlite3_close(db);
+        WDStateError(error, 10, @"文件夹已失效，请刷新书架。");
+        return NO;
+    }
+    NSString *diskName = WDFindBookSubdirectoryName(booksReal, folderName);
+    NSString *dirPath = diskName ? [booksReal stringByAppendingPathComponent:diskName] : nil;
+    NSMutableArray<NSArray<NSString *> *> *movedPairs = [NSMutableArray array];
+    BOOL removedDir = NO;
+    NSString *fsError = nil;
+    if (dirPath) {
+        NSURL *dirURL = [NSURL fileURLWithPath:dirPath isDirectory:YES];
+        if (WDKind(dirURL) != WDDirectory || !dirPath.fileSystemRepresentation) {
+            fsError = @"文件夹目录异常或为符号链接，未执行删除。";
+        } else {
+            NSArray<NSURL *> *entries = [[NSFileManager defaultManager] contentsOfDirectoryAtURL:dirURL
+                includingPropertiesForKeys:nil options:0 error:NULL];
+            if (!entries) {
+                fsError = @"无法读取待删除文件夹内容。";
+            } else {
+                for (NSURL *entry in entries) {
+                    NSString *entryName = entry.lastPathComponent;
+                    if (!entryName.length || ![entryName.pathExtension.lowercaseString isEqualToString:@"sqlite"]) continue;
+                    NSString *srcPath = [dirPath stringByAppendingPathComponent:entryName];
+                    NSURL *srcURL = [NSURL fileURLWithPath:srcPath isDirectory:NO];
+                    if (WDKind(srcURL) != WDRegular || !WDIsValidSQLiteFilename(entryName)) {
+                        fsError = @"文件夹内存在隐藏或异常的书籍文件，已取消删除并保留原状。";
+                        break;
+                    }
+                    if (!WDNoSidecars(srcURL)) {
+                        fsError = @"文件夹内有存在未合并日志侧车的书籍，已取消删除。";
+                        break;
+                    }
+                    NSString *dstPath = WDUniqueDestinationPath(booksReal, entryName);
+                    if (!dstPath || !srcPath.fileSystemRepresentation || !dstPath.fileSystemRepresentation ||
+                        rename(srcPath.fileSystemRepresentation, dstPath.fileSystemRepresentation) != 0) {
+                        fsError = @"未能将书籍安全移回书架根目录，已取消删除。";
+                        break;
+                    }
+                    [movedPairs addObject:@[dstPath, srcPath]];
+                }
+                if (!fsError) {
+                    if (rmdir(dirPath.fileSystemRepresentation) == 0) {
+                        removedDir = YES;
+                    } else if (errno == ENOTEMPTY || errno == EEXIST) {
+                        fsError = @"文件夹内仍有非书籍文件，未删除目录。";
+                    } else {
+                        fsError = @"无法删除空文件夹目录，已保留所有书籍。";
+                    }
+                }
+            }
+        }
+    }
+
+    if (fsError) {
+        for (NSInteger i = (NSInteger)movedPairs.count - 1; i >= 0; --i) {
+            NSArray<NSString *> *pair = movedPairs[(NSUInteger)i];
+            rename(pair[0].fileSystemRepresentation, pair[1].fileSystemRepresentation);
+        }
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        sqlite3_close(db);
+        WDStateError(error, 7, fsError);
+        return NO;
+    }
+
+    // Include offline books. If even one member could not advance its
+    // sync clock, the guarded delete fails and all changes roll back.
+    BOOL ok = WDShelfWrite(db,
+        "UPDATE book_meta SET folder_id=NULL,last_opened_at=MAX(last_opened_at+1,?2) "
+        "WHERE folder_id=?1 AND last_opened_at BETWEEN 0 AND ?3",
+        @[folderID, @(WDNowMilliseconds()), @(WDMaxEpoch - 1)], NO) &&
+        WDShelfWrite(db, "DELETE FROM folders WHERE folder_id=?1 AND NOT EXISTS "
+                     "(SELECT 1 FROM book_meta WHERE folder_id=?1)", @[folderID], YES) &&
+        sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+    if (!ok) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        if (removedDir && dirPath.fileSystemRepresentation) mkdir(dirPath.fileSystemRepresentation, 0700);
+        for (NSInteger i = (NSInteger)movedPairs.count - 1; i >= 0; --i) {
+            NSArray<NSString *> *pair = movedPairs[(NSUInteger)i];
+            rename(pair[0].fileSystemRepresentation, pair[1].fileSystemRepresentation);
+        }
+        WDStateError(error, 7, @"书架更新失败，已保留原有文件夹与书籍。");
+    }
+    sqlite3_close(db);
+    return ok;
 }
 
 + (BOOL)moveBookID:(NSString *)bookID bookURL:(nullable NSURL *)bookURL
         toFolderID:(nullable NSString *)folderID error:(NSError **)error
 {
+    if (error) *error = nil;
     if ((folderID && !WDNonempty(folderID)) || ![bookID isKindOfClass:[NSString class]] ||
         !WDBookID(bookID) || (bookURL && ![bookURL isKindOfClass:[NSURL class]])) {
         WDStateError(error, 11, @"书籍或文件夹已失效，请刷新书架。");
         return NO;
     }
+    if (!bookURL && folderID) {
+        WDStateError(error, 11, @"内置示例书无法移入物理文件夹，请导入外部书籍后再整理。");
+        return NO;
+    }
+    NSURL *library = WDLibrary();
+    NSURL *books = bookURL ? WDFolder(library, @"books") : nil;
     // The catalog row may predate a replacement or removal of the file.
-    sqlite3 *content = WDOpenBook(bookURL ? WDFolder(WDLibrary(), @"books") : nil, bookURL);
+    sqlite3 *content = WDOpenBook(books, bookURL);
     BOOL matches = content && [WDMeta(content, @"book_id") isEqualToString:bookID];
     sqlite3_close(content);
     if (!matches) {
         WDStateError(error, 11, @"书籍已变更，请刷新书架。");
         return NO;
     }
-    return WDShelfEdit(^BOOL(sqlite3 *db) {
-        // No UPSERT on iOS 9. Preserve an existing cover flag and vocab rate.
-        return WDShelfWrite(db, "INSERT INTO book_meta(book_id) SELECT ?1 WHERE NOT EXISTS "
-                            "(SELECT 1 FROM book_meta WHERE book_id=?1)", @[bookID], NO) &&
-            WDShelfWrite(db,
-                "UPDATE book_meta SET folder_id=?2,last_opened_at=MAX(last_opened_at+1,?3) "
-                "WHERE book_id=?1 AND last_opened_at BETWEEN 0 AND ?4 AND "
-                "(?2 IS NULL OR EXISTS(SELECT 1 FROM folders WHERE folder_id=?2))",
-                @[bookID, folderID ?: [NSNull null], @(WDNowMilliseconds()), @(WDMaxEpoch - 1)], YES);
-    }, error);
+    if (!bookURL) return YES;
+
+    NSString *srcParentPath = nil, *booksReal = nil;
+    NSString *srcPath = WDVerifiedBookFilePath(books, bookURL, &srcParentPath, &booksReal);
+    if (!srcPath.length || !srcParentPath.length || !booksReal.length) {
+        WDStateError(error, 11, @"书籍路径无效，请刷新书架。");
+        return NO;
+    }
+    sqlite3 *db = WDOpenState(library, YES);
+    if (!db || sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        sqlite3_close(db);
+        WDStateError(error, 7, @"无法打开书架状态库。");
+        return NO;
+    }
+    NSString *destDirPath = booksReal;
+    BOOL createdTargetDir = NO;
+    if (folderID) {
+        NSString *folderName = WDFolderNameForID(db, folderID);
+        if (!folderName.length) {
+            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            sqlite3_close(db);
+            WDStateError(error, 10, @"目标文件夹已失效，请刷新书架。");
+            return NO;
+        }
+        NSString *diskName = WDFindBookSubdirectoryName(booksReal, folderName);
+        if (diskName) {
+            destDirPath = [booksReal stringByAppendingPathComponent:diskName];
+        } else {
+            NSString *normName = folderName.precomposedStringWithCanonicalMapping;
+            if (!WDIsValidFolderComponent(normName)) {
+                sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+                sqlite3_close(db);
+                WDStateError(error, 8, @"目标文件夹名称无效，无法创建目录。");
+                return NO;
+            }
+            destDirPath = [booksReal stringByAppendingPathComponent:normName];
+            const char *destRep = destDirPath.fileSystemRepresentation;
+            if (!destRep || mkdir(destRep, 0700) != 0) {
+                sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+                sqlite3_close(db);
+                WDStateError(error, 7, @"无法创建目标文件夹目录。");
+                return NO;
+            }
+            createdTargetDir = YES;
+        }
+        if (WDKind([NSURL fileURLWithPath:destDirPath isDirectory:YES]) != WDDirectory) {
+            if (createdTargetDir && destDirPath.fileSystemRepresentation) rmdir(destDirPath.fileSystemRepresentation);
+            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            sqlite3_close(db);
+            WDStateError(error, 7, @"目标文件夹目录异常或为符号链接，已拒绝移动。");
+            return NO;
+        }
+    }
+
+    BOOL needsRename = ![srcParentPath isEqualToString:destDirPath];
+    NSString *dstPath = nil;
+    if (needsRename) {
+        NSURL *srcURL = [NSURL fileURLWithPath:srcPath isDirectory:NO];
+        if (!WDNoSidecars(srcURL)) {
+            if (createdTargetDir && destDirPath.fileSystemRepresentation) rmdir(destDirPath.fileSystemRepresentation);
+            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            sqlite3_close(db);
+            WDStateError(error, 11, @"书籍存在未合并的日志侧车文件，暂无法移动。");
+            return NO;
+        }
+        dstPath = WDUniqueDestinationPath(destDirPath, srcPath.lastPathComponent);
+        if (!dstPath || !srcPath.fileSystemRepresentation || !dstPath.fileSystemRepresentation ||
+            rename(srcPath.fileSystemRepresentation, dstPath.fileSystemRepresentation) != 0) {
+            if (createdTargetDir && destDirPath.fileSystemRepresentation) rmdir(destDirPath.fileSystemRepresentation);
+            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            WDStateError(error, 7, @"未能移动书籍文件，请检查目标目录或存储空间。");
+            return NO;
+        }
+    }
+
+    // No UPSERT on iOS 9. Preserve an existing cover flag and vocab rate.
+    BOOL ok = WDShelfWrite(db, "INSERT INTO book_meta(book_id) SELECT ?1 WHERE NOT EXISTS "
+                        "(SELECT 1 FROM book_meta WHERE book_id=?1)", @[bookID], NO) &&
+        WDShelfWrite(db,
+            "UPDATE book_meta SET folder_id=?2,last_opened_at=MAX(last_opened_at+1,?3) "
+            "WHERE book_id=?1 AND last_opened_at BETWEEN 0 AND ?4 AND "
+            "(?2 IS NULL OR EXISTS(SELECT 1 FROM folders WHERE folder_id=?2))",
+            @[bookID, folderID ?: [NSNull null], @(WDNowMilliseconds()), @(WDMaxEpoch - 1)], YES) &&
+        sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+    if (!ok) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        if (needsRename && dstPath.fileSystemRepresentation && srcPath.fileSystemRepresentation) {
+            rename(dstPath.fileSystemRepresentation, srcPath.fileSystemRepresentation);
+        }
+        if (createdTargetDir && destDirPath.fileSystemRepresentation) {
+            rmdir(destDirPath.fileSystemRepresentation);
+        }
+        WDStateError(error, 7, @"书架更新失败，请刷新后重试。");
+    }
+    sqlite3_close(db);
+    return ok;
+}
+
++ (BOOL)deleteBookID:(NSString *)bookID bookURL:(NSURL *)bookURL error:(NSError **)error
+{
+    if (error) *error = nil;
+    if (![bookID isKindOfClass:[NSString class]] || !WDBookID(bookID) ||
+        ![bookURL isKindOfClass:[NSURL class]] || !bookURL.isFileURL) {
+        WDStateError(error, 11, @"内置示例书无法删除，或书籍信息无效。");
+        return NO;
+    }
+    NSURL *library = WDLibrary();
+    NSURL *books = library ? WDFolder(library, @"books") : nil;
+    if (!library || !books) {
+        WDStateError(error, 7, @"无法访问书架目录。");
+        return NO;
+    }
+    NSString *verifiedPath = WDVerifiedBookFilePath(books, bookURL, NULL, NULL);
+    if (!verifiedPath.length) {
+        WDStateError(error, 11, @"书籍路径无效或超出书库范围，已拒绝删除。");
+        return NO;
+    }
+    NSURL *verifiedURL = [NSURL fileURLWithPath:verifiedPath isDirectory:NO];
+    if (WDKind(verifiedURL) != WDRegular || !WDNoSidecars(verifiedURL)) {
+        WDStateError(error, 11, @"书籍文件异常、存在硬/符号链接或有未合并日志侧车，已拒绝删除。");
+        return NO;
+    }
+    sqlite3 *content = WDOpenBook(books, verifiedURL);
+    BOOL matches = content && [WDMeta(content, @"book_id") isEqualToString:bookID];
+    sqlite3_close(content);
+    if (!matches) {
+        WDStateError(error, 11, @"书籍已变更，请刷新书架。");
+        return NO;
+    }
+    const char *fileRep = verifiedPath.fileSystemRepresentation;
+    if (!fileRep) {
+        WDStateError(error, 11, @"书籍路径编码无效，已拒绝删除。");
+        return NO;
+    }
+
+    NSURL *stateURL = [library URLByAppendingPathComponent:@"user_state.sqlite" isDirectory:NO];
+    BOOL hasStateFile = WDKind(stateURL) != WDMissing;
+    sqlite3 *db = NULL;
+    if (hasStateFile) {
+        db = WDOpenState(library, YES);
+        if (!db || sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+            sqlite3_close(db);
+            WDStateError(error, 7, @"无法打开书架状态库，未删除书籍。");
+            return NO;
+        }
+    }
+
+    if (WDKind(verifiedURL) != WDRegular || !WDNoSidecars(verifiedURL)) {
+        if (db) { sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL); sqlite3_close(db); }
+        WDStateError(error, 11, @"书籍状态已变更或存在日志侧车，已取消删除。");
+        return NO;
+    }
+    if (unlink(fileRep) != 0) {
+        if (db) { sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL); sqlite3_close(db); }
+        WDStateError(error, 7, @"未能删除书籍文件，请检查存储状态后重试。");
+        return NO;
+    }
+
+    BOOL ok = YES;
+    if (db) {
+        // Keep vocab and review history intact; only remove the shelf metadata row.
+        ok = WDShelfWrite(db, "DELETE FROM book_meta WHERE book_id=?1", @[bookID], NO) &&
+            sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+        if (!ok) {
+            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            WDStateError(error, 7, @"书籍文件已删除，但未能清理书架记录，请刷新书架。");
+        }
+        sqlite3_close(db);
+    }
+    return ok;
+}
+
++ (nullable NSURL *)existingBookURLForBookID:(NSString *)bookID
+{
+    if (!WDBookID(bookID)) return nil;
+    NSURL *books = WDFolder(WDLibrary(), @"books");
+    if (!books) return nil;
+    NSArray<NSDictionary<NSString *, id> *> *candidates = nil;
+    if (!WDScanBooksDirectory(books, NULL, &candidates, NULL)) return nil;
+    NSArray<NSDictionary<NSString *, id> *> *sorted = [candidates sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"relativePath"] compare:b[@"relativePath"] options:NSLiteralSearch];
+    }];
+    for (NSDictionary *cand in sorted) {
+        @autoreleasepool {
+            NSURL *url = cand[@"url"];
+            sqlite3 *db = WDOpenBook(books, url);
+            if (!db) continue;
+            NSString *foundID = WDMeta(db, @"book_id");
+            sqlite3_close(db);
+            if ([foundID isEqualToString:bookID]) return url;
+        }
+    }
+    return nil;
 }
 
 + (NSArray<NSDictionary<NSString *, id> *> *)bookCatalogWithError:(NSError **)error
@@ -2327,25 +3151,54 @@ static NSString *WDLookupFrequencyDefinitionInTable(NSDictionary<NSString *, NSS
     if (error) *error = nil;
     NSURL *folder = WDLibrary(), *books = WDFolder(folder, @"books");
     NSError *failure = nil;
-    NSArray *files = books ? [[NSFileManager defaultManager] contentsOfDirectoryAtURL:books
-        includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:&failure] : nil;
-    sqlite3 *state = WDOpenState(folder, NO);
-    sqlite3_stmt *query = WDShelfQuery(state);
-    NSMutableDictionary *byID = [NSMutableDictionary dictionary];
-    for (NSURL *file in files) {
+    NSArray<NSString *> *diskSubdirs = nil;
+    NSArray<NSDictionary<NSString *, id> *> *candidates = nil;
+    BOOL scanOK = books && WDScanBooksDirectory(books, &diskSubdirs, &candidates, &failure);
+
+    NSMutableDictionary<NSString *, NSDictionary *> *chosenMeta = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSString *> *chosenRelPath = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSArray *> *chosenChapters = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, id> *bookFolderNames = [NSMutableDictionary dictionary];
+    for (NSDictionary *cand in candidates) {
         @autoreleasepool {
-            NSDictionary *item = WDCatalogEntry(books, file, query);
-            if (item) {
-                NSString *key = item[@"bookID"];
-                NSURL *old = byID[key][@"bookURL"];
-                if (!old || [file.lastPathComponent compare:old.lastPathComponent] == NSOrderedAscending)
-                    byID[key] = item;
+            NSURL *file = cand[@"url"];
+            NSString *relPath = cand[@"relativePath"];
+            NSArray *chapters = nil;
+            NSDictionary *meta = WDReadBookDescriptor(books, file, &chapters);
+            if (!meta || !chapters.count) continue;
+            NSString *key = meta[@"bookID"];
+            NSString *oldRel = chosenRelPath[key];
+            if (!oldRel || [relPath compare:oldRel options:NSLiteralSearch] == NSOrderedAscending) {
+                chosenMeta[key] = meta;
+                chosenRelPath[key] = relPath;
+                chosenChapters[key] = chapters;
+                id folderName = cand[@"folderName"];
+                bookFolderNames[key] = folderName ?: [NSNull null];
             }
         }
     }
-    NSDictionary *sample = WDCatalogEntry(nil, nil, query);
+
+    if (scanOK) WDSyncDiskFoldersAndBooks(folder, diskSubdirs, bookFolderNames);
+
+    sqlite3 *state = WDOpenState(folder, NO);
+    sqlite3_stmt *query = WDShelfQuery(state);
+    NSMutableDictionary<NSString *, NSDictionary *> *byID = [NSMutableDictionary dictionary];
+    for (NSString *key in chosenMeta) {
+        NSMutableDictionary *row = [chosenMeta[key] mutableCopy];
+        WDAttachShelfRow(row, chosenChapters[key], query);
+        byID[key] = [row copy];
+    }
+    NSArray *sampleChapters = nil;
+    NSDictionary *sampleMeta = WDReadBookDescriptor(nil, nil, &sampleChapters);
+    NSDictionary *sample = nil;
+    if (sampleMeta && sampleChapters.count) {
+        NSMutableDictionary *sampleRow = [sampleMeta mutableCopy];
+        WDAttachShelfRow(sampleRow, sampleChapters, query);
+        sample = [sampleRow copy];
+    }
     sqlite3_finalize(query);
     sqlite3_close(state);
+
     NSArray *catalog = [byID.allValues sortedArrayUsingDescriptors:@[
         [NSSortDescriptor sortDescriptorWithKey:@"updatedAt" ascending:NO],
         [NSSortDescriptor sortDescriptorWithKey:@"title" ascending:YES],
@@ -2353,7 +3206,7 @@ static NSString *WDLookupFrequencyDefinitionInTable(NSDictionary<NSString *, NSS
     ]];
     // A recent sample must not outrank external books or replace a matching import.
     if (sample && !byID[sample[@"bookID"]]) catalog = [catalog arrayByAddingObject:sample];
-    if (error && (!files || !catalog.count)) {
+    if (error && (!scanOK || !catalog.count)) {
         *error = failure ?: [NSError errorWithDomain:@"com.fuchenw.worddrizzle.storage" code:2 userInfo:@{
             NSLocalizedDescriptionKey: catalog.count ? @"无法访问书架目录，暂时展示示例书。" : @"无法读取书架或示例书。"
         }];

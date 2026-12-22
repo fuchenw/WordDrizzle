@@ -1,7 +1,7 @@
 # N04 [P0]：书架文件夹与实机 `Documents/WordDrizzle/books/` 子目录双向同步
 
 - **优先级**：P0（用户在设备文件管理器里整理的子目录书籍目前完全不可见）
-- **状态**：OPEN
+- **状态**：DONE
 - **目标文件**：`ios9-native/Sources/WDStorage.h/.m`、`ios9-native/Sources/WDBookshelfViewController.m`、`ios9-native/Sources/WDBookImporter.m`
 
 ## 1. 现状根因分析（源码核实）

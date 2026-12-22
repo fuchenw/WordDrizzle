@@ -252,7 +252,7 @@ forRowAtIndexPath:(NSIndexPath *)path {
     NSUInteger offset = self.searching || marks ? [row[@"char_offset"] unsignedIntegerValue] : NSNotFound;
     WDReaderJump choose = self.choose;
     NSString *query = self.searching ? self.matchedQuery : nil;
-    [self dismissViewControllerAnimated:YES completion:^{ choose(chapter, offset, query); }];
+    [self dismissViewControllerAnimated:YES completion:^{ if (choose) choose(chapter, offset, query); }];
 }
 
 @end

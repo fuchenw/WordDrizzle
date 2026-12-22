@@ -86,8 +86,16 @@ NSAttributedString *WDStyledDefinition(NSString *text, BOOL markup, UIColor *ink
                                               attributes:normal];
     }
 
-    NSDictionary *bold = @{NSFontAttributeName:[UIFont boldSystemFontOfSize:17], NSForegroundColorAttributeName:accent};
-    NSDictionary *italic = @{NSFontAttributeName:[UIFont italicSystemFontOfSize:17], NSForegroundColorAttributeName:ink};
+    UIFont *baseFont = [UIFont systemFontOfSize:17];
+    UIFont *boldFont = [UIFont boldSystemFontOfSize:17];
+    UIFont *italicFont = [UIFont italicSystemFontOfSize:17];
+    UIFontDescriptor *boldItalicDesc = [baseFont.fontDescriptor
+        fontDescriptorWithSymbolicTraits:(UIFontDescriptorTraitBold | UIFontDescriptorTraitItalic)];
+    UIFont *boldItalicFont = boldItalicDesc ? [UIFont fontWithDescriptor:boldItalicDesc size:17] : boldFont;
+    if (!boldItalicFont) boldItalicFont = boldFont;
+    NSDictionary *bold = @{NSFontAttributeName:boldFont, NSForegroundColorAttributeName:accent};
+    NSDictionary *italic = @{NSFontAttributeName:italicFont, NSForegroundColorAttributeName:ink};
+    NSDictionary *boldItalic = @{NSFontAttributeName:boldItalicFont, NSForegroundColorAttributeName:accent};
     NSCharacterSet *letters = [NSCharacterSet characterSetWithCharactersInString:
         @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"];
     NSCharacterSet *names = [NSCharacterSet characterSetWithCharactersInString:
@@ -114,8 +122,8 @@ NSAttributedString *WDStyledDefinition(NSString *text, BOOL markup, UIColor *ink
             if (part.length) {
                 if (newline && out.length) [out appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n" attributes:normal]];
                 newline = NO;
-                [out appendAttributedString:[[NSAttributedString alloc] initWithString:part
-                    attributes:weight ? bold : emphasis ? italic : normal]];
+                NSDictionary *attrs = (weight && emphasis) ? boldItalic : weight ? bold : emphasis ? italic : normal;
+                [out appendAttributedString:[[NSAttributedString alloc] initWithString:part attributes:attrs]];
             }
         }
         if (end == text.length) break;
@@ -150,10 +158,33 @@ NSAttributedString *WDStyledDefinition(NSString *text, BOOL markup, UIColor *ink
         i = stop + 1;
         BOOL single = [text characterAtIndex:stop-1] == '/';
         if (!closing && !single && [omit containsObject:name]) {
-            NSString *close = [NSString stringWithFormat:@"</%@>", name];
-            NSRange match = [text rangeOfString:close options:NSCaseInsensitiveSearch range:NSMakeRange(i,text.length-i)];
-            if (match.location == NSNotFound) break;
-            i = NSMaxRange(match);
+            NSString *closePrefix = [NSString stringWithFormat:@"</%@", name];
+            NSUInteger searchFrom = i;
+            BOOL closed = NO;
+            while (searchFrom < text.length) {
+                NSRange match = [text rangeOfString:closePrefix options:NSCaseInsensitiveSearch
+                                              range:NSMakeRange(searchFrom, text.length - searchFrom)];
+                if (match.location == NSNotFound) break;
+                NSUInteger after = NSMaxRange(match);
+                if (after < text.length) {
+                    unichar c = [text characterAtIndex:after];
+                    if (c == '>') {
+                        i = after + 1;
+                        closed = YES;
+                        break;
+                    }
+                    if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f') {
+                        NSUInteger tagEnd = WDTagEnd(text, after);
+                        if (tagEnd != NSNotFound) {
+                            i = tagEnd + 1;
+                            closed = YES;
+                        }
+                        break;
+                    }
+                }
+                searchFrom = after;
+            }
+            if (!closed) break;
             continue;
         }
         if ([blocks containsObject:name] || [name isEqual:@"br"] || [name isEqual:@"hr"]) newline = YES;

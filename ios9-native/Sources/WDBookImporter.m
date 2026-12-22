@@ -1,5 +1,6 @@
 #import "WDBookImporter.h"
 #import "WDBookImportContent.h"
+#import "WDStorage.h"
 #import "WDZipArchive.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <sqlite3.h>
@@ -358,22 +359,31 @@ static BOOL WDAlreadyInstalled(NSURL *target, NSString *identity, NSString *medi
     }
     BOOL ok = sqlite3_close(db) == SQLITE_OK && identity.length == 64 && WDNoJournal(file);
     NSURL *target = nil;
+    BOOL duplicateOtherError = NO;
     if (ok) {
-        target = [books URLByAppendingPathComponent:[identity stringByAppendingString:@".sqlite"] isDirectory:NO];
-        const char *from = file.path.fileSystemRepresentation, *to = target.path.fileSystemRepresentation;
-        // Atomic, no replacement; the temporary link is removed before catalog
-        // readers validate st_nlink == 1. Never replace a PC-generated book.
-        ok = from && to && WDDirectoryOK(books,NO) && WDNoJournal(target);
-        if (ok && link(from,to) == 0) {
-            // The book is already atomically installed at `target`; if unlinking
-            // `from` fails here, leave cleanup to `removeItemAtURL:temp` below.
-            if (unlink(from) != 0) NSLog(@"WordDrizzle import: unlink temp link failed (%d)", errno);
+        NSURL *existing = [WDStorage existingBookURLForBookID:identity];
+        if (existing) {
+            target = existing;
+            ok = WDAlreadyInstalled(existing, identity, media, &mediaConflict);
+            if (!ok && !mediaConflict) duplicateOtherError = YES;
         } else {
-            ok = ok && errno == EEXIST && WDAlreadyInstalled(target,identity,media,&mediaConflict);
+            target = [books URLByAppendingPathComponent:[identity stringByAppendingString:@".sqlite"] isDirectory:NO];
+            const char *from = file.path.fileSystemRepresentation, *to = target.path.fileSystemRepresentation;
+            // Atomic, no replacement; the temporary link is removed before catalog
+            // readers validate st_nlink == 1. Never replace a PC-generated book.
+            ok = from && to && WDDirectoryOK(books,NO) && WDNoJournal(target);
+            if (ok && link(from,to) == 0) {
+                // The book is already atomically installed at `target`; if unlinking
+                // `from` fails here, leave cleanup to `removeItemAtURL:temp` below.
+                if (unlink(from) != 0) NSLog(@"WordDrizzle import: unlink temp link failed (%d)", errno);
+            } else {
+                ok = ok && errno == EEXIST && WDAlreadyInstalled(target,identity,media,&mediaConflict);
+            }
         }
     }
     [fm removeItemAtURL:temp error:NULL];
     if (mediaConflict) return WDImportError(error,@"相同正文的书已存在，但插图不同。已保留原书和进度，未替换插图。");
+    if (duplicateOtherError) return WDImportError(error,@"书库中已存在相同正文的书，但无法安全校验。已保留原书，未重复导入。");
     if (!ok) return WDImportError(error,@"图书无有效正文、内容过大或无法安全写入。原有书籍未被替换。");
     if (progress) progress(book.chapterCount+1,book.chapterCount+1);
     return target;

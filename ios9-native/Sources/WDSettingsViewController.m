@@ -224,7 +224,7 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
     [self addPalette:NO toStack:stack];
     [self addPalette:YES toStack:stack];
     [self addTransferToStack:stack];
-    [self appendWordbookAndSyncToStack:stack];
+    [self appendVocabularyAndSyncToStack:stack];
     UIStackView *dictionary = [self addCard:@"词典" toStack:stack];
     UIStackView *options = [[UIStackView alloc] init];
     options.axis = UILayoutConstraintAxisVertical;
@@ -461,7 +461,7 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
     BOOL isFrequency = [first.name isEqual:@"frequency.json"] || [first.name isEqual:@"coca20000.json"];
     NSString *message = isFrequency ?
         @"请确认这是你刚刚发送的词频文件。校验通过后将原子替换本地 Documents/WordDrizzle/frequency.json，不会修改学习记录。" :
-        @"请确认这是你刚刚发送的文件。导入前将备份学习记录；JSON 保留较新的记录，词书只补入新词。";
+        @"请确认这是你刚刚发送的文件。导入前将备份学习记录；JSON 保留较新的记录，YAML 词汇评级只补入新词。";
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:first.name
         message:message
         preferredStyle:UIAlertControllerStyleAlert];

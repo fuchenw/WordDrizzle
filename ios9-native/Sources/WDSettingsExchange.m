@@ -17,7 +17,7 @@
 @implementation WDCSVScopeController
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"导出 CSV";
+    self.title = @"导出生词明细 (CSV)";
     self.tableView.accessibilityIdentifier = @"wd.settings.csv.scope";
     self.tableView.accessibilityLabel = @"选择生词导出筛选与范围";
     self.tableView.rowHeight = 56;
@@ -120,26 +120,25 @@
 @end
 
 typedef NS_ENUM(NSInteger, WDSyncAction) {
-    WDSyncExportV2 = 1, WDSyncExportCSV, WDSyncImportJSON, WDSyncImportYAML
+    WDSyncExportV2 = 1, WDSyncExportCSV, WDSyncImportJSON, WDSyncImportYAML, WDSyncExportYAML
 };
 
 @implementation WDSettingsViewController (Exchange)
 
-- (void)appendWordbookAndSyncToStack:(UIStackView *)stack {
-    UIStackView *card = [self addCard:@"词书与同步 · Wordbook & Sync" toStack:stack];
-    UILabel *help = [[UILabel alloc] init];
-    help.numberOfLines = 0;
-    help.font = [UIFont systemFontOfSize:15];
-    help.textColor = self.secondary;
-    help.text = @"请把 import.json 或 wordbook.yaml 放入 Documents/WordDrizzle/。导入前先备份，备份失败不会合并。导出和备份在 exports/，含学习原句，请妥善保管。";
-    [card addArrangedSubview:help];
-    NSArray *actions = @[
-        @[@(WDSyncExportV2), @"导出学习记录 · JSON v2", @"export.v2"],
-        @[@(WDSyncExportCSV), @"导出生词 · CSV", @"export.csv"],
-        @[@(WDSyncImportJSON), @"导入学习记录 · JSON v2", @"import.json"],
-        @[@(WDSyncImportYAML), @"导入词书 · wordbook.yaml", @"import.yaml"]
+- (void)appendVocabularyAndSyncToStack:(UIStackView *)stack {
+    UIStackView *vocabCard = [self addCard:@"生词本" toStack:stack];
+    UILabel *vocabHelp = [[UILabel alloc] init];
+    vocabHelp.numberOfLines = 0;
+    vocabHelp.font = [UIFont systemFontOfSize:15];
+    vocabHelp.textColor = self.secondary;
+    vocabHelp.text = @"支持导入或导出词汇评级（YAML），以及导出生词明细（CSV）。导入请将 wordbook.yaml 放入 Documents/WordDrizzle/（兼容原有文件名），导入前先备份；导出文件保存在 exports/。";
+    [vocabCard addArrangedSubview:vocabHelp];
+    NSArray *vocabActions = @[
+        @[@(WDSyncImportYAML), @"导入词汇评级 (YAML)", @"import.yaml"],
+        @[@(WDSyncExportYAML), @"导出词汇评级 (YAML)", @"export.yaml"],
+        @[@(WDSyncExportCSV), @"导出生词明细 (CSV)", @"export.csv"]
     ];
-    for (NSArray *item in actions) {
+    for (NSArray *item in vocabActions) {
         UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
         button.tag = [item[0] integerValue];
         [button setTitle:item[1] forState:UIControlStateNormal];
@@ -148,22 +147,54 @@ typedef NS_ENUM(NSInteger, WDSyncAction) {
         button.accessibilityIdentifier = [@"wd.settings.sync." stringByAppendingString:item[2]];
         [button.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
         [button addTarget:self action:@selector(chooseSyncAction:) forControlEvents:UIControlEventTouchUpInside];
-        [card addArrangedSubview:button];
+        [vocabCard addArrangedSubview:button];
+    }
+    UILabel *vocabStatus = [[UILabel alloc] init];
+    vocabStatus.textColor = self.ink;
+    vocabStatus.numberOfLines = 0;
+    vocabStatus.font = [UIFont systemFontOfSize:15];
+    vocabStatus.accessibilityIdentifier = @"wd.settings.vocab.status";
+    vocabStatus.text = @"YAML 仅包含单词与评级；CSV 包含释义、例句与来源，适合导入 Excel 或 Anki。";
+    [vocabCard addArrangedSubview:vocabStatus];
+    self.vocabExchangeStatus = vocabStatus;
+
+    UIStackView *syncCard = [self addCard:@"学习记录" toStack:stack];
+    UILabel *syncHelp = [[UILabel alloc] init];
+    syncHelp.numberOfLines = 0;
+    syncHelp.font = [UIFont systemFontOfSize:15];
+    syncHelp.textColor = self.secondary;
+    syncHelp.text = @"用于双端同步与完整备份（JSON v2），保留生词本数据、文件夹、书签、查词次数与学习历史。合并请将 import.json 放入 Documents/WordDrizzle/（兼容原有文件名），合并前先备份。";
+    [syncCard addArrangedSubview:syncHelp];
+    NSArray *syncActions = @[
+        @[@(WDSyncExportV2), @"导出学习记录 (JSON)", @"export.v2"],
+        @[@(WDSyncImportJSON), @"合并学习记录 (JSON)", @"import.json"]
+    ];
+    for (NSArray *item in syncActions) {
+        UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+        button.tag = [item[0] integerValue];
+        [button setTitle:item[1] forState:UIControlStateNormal];
+        button.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+        button.accessibilityLabel = item[1];
+        button.accessibilityIdentifier = [@"wd.settings.sync." stringByAppendingString:item[2]];
+        [button.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+        [button addTarget:self action:@selector(chooseSyncAction:) forControlEvents:UIControlEventTouchUpInside];
+        [syncCard addArrangedSubview:button];
     }
     UILabel *status = [[UILabel alloc] init];
     status.textColor = self.ink;
     status.numberOfLines = 0;
     status.font = [UIFont systemFontOfSize:15];
     status.accessibilityIdentifier = @"wd.settings.sync.status";
-    status.text = @"JSON v2 保留文件夹、书签、查词次数和学习历史。";
-    [card addArrangedSubview:status];
+    status.text = @"导出与备份保存在 exports/，含学习原句，请妥善保管。";
+    [syncCard addArrangedSubview:status];
     self.exchangeStatus = status;
 }
 
-- (void)finishExchange:(NSString *)message {
+- (void)finishExchange:(NSString *)message forVocab:(BOOL)forVocab {
     self.exchangeBusy = NO;
     self.navigationItem.prompt = nil;
-    self.exchangeStatus.text = message;
+    UILabel *target = forVocab ? self.vocabExchangeStatus : self.exchangeStatus;
+    target.text = message;
     if (self.navigationController.topViewController == self && !self.presentedViewController)
         UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, message);
 }
@@ -175,9 +206,13 @@ typedef NS_ENUM(NSInteger, WDSyncAction) {
           incremental:(BOOL)incremental {
     if (self.exchangeBusy || self.navigationController.topViewController != self) return;
     self.exchangeBusy = YES;
-    BOOL importing = action == WDSyncImportJSON || action == WDSyncImportYAML;
-    self.navigationItem.prompt = importing ? @"正在备份并合并学习记录…" : @"正在导出…";
-    self.exchangeStatus.text = self.navigationItem.prompt;
+    BOOL forVocab = action == WDSyncImportYAML || action == WDSyncExportYAML || action == WDSyncExportCSV;
+    NSString *prompt = @"正在导出…";
+    if (action == WDSyncImportYAML) prompt = @"正在备份并导入词汇评级…";
+    else if (action == WDSyncImportJSON) prompt = @"正在备份并合并学习记录…";
+    self.navigationItem.prompt = prompt;
+    UILabel *target = forVocab ? self.vocabExchangeStatus : self.exchangeStatus;
+    target.text = prompt;
     // A successful merge still invalidates the shelf if Settings has been popped.
     void (^onLibraryChanged)(void) = [self.onLibraryChanged copy];
     __weak WDSettingsViewController *weakSelf = self;
@@ -187,6 +222,7 @@ typedef NS_ENUM(NSInteger, WDSyncAction) {
         NSURL *file = nil;
         switch (action) {
             case WDSyncExportV2: file = [WDExchange exportWithError:&error]; break;
+            case WDSyncExportYAML: file = [WDExchange exportWordbookYAMLWithError:&error]; break;
             case WDSyncExportCSV: file = [WDExchange exportCSVForBookID:bookID
                                                          learningOnly:learningOnly
                                                          stubbornOnly:stubbornOnly
@@ -198,10 +234,15 @@ typedef NS_ENUM(NSInteger, WDSyncAction) {
         NSString *message = nil;
         if (result) {
             message = [NSString stringWithFormat:
-                @"导入完成。冲突 %@ 条：采用导入 %@ 条，保留本地 %@ 条。\n导入前备份：exports/%@",
+                @"%@完成。冲突 %@ 条：采用导入 %@ 条，保留本地 %@ 条。\n导入前备份：exports/%@",
+                action == WDSyncImportJSON ? @"合并" : @"导入",
                 result[@"conflicts"], result[@"incomingWins"], result[@"localWins"], result[@"backup"]];
         } else if (file) {
-            message = [@"已导出到 Documents/WordDrizzle/exports/" stringByAppendingString:file.lastPathComponent];
+            if (action == WDSyncExportYAML) {
+                message = [@"已导出词汇评级到 Documents/WordDrizzle/exports/" stringByAppendingString:file.lastPathComponent];
+            } else {
+                message = [@"已导出到 Documents/WordDrizzle/exports/" stringByAppendingString:file.lastPathComponent];
+            }
             if (action == WDSyncExportCSV) {
                 NSMutableArray<NSString *> *filters = [NSMutableArray array];
                 if (learningOnly) [filters addObject:@"学习中 1–4 级"];
@@ -216,7 +257,7 @@ typedef NS_ENUM(NSInteger, WDSyncAction) {
         }
         [[NSOperationQueue mainQueue] addOperationWithBlock:^{
             if (result && onLibraryChanged) onLibraryChanged();
-            [weakSelf finishExchange:message];
+            [weakSelf finishExchange:message forVocab:forVocab];
         }];
     }];
 }
@@ -249,7 +290,7 @@ typedef NS_ENUM(NSInteger, WDSyncAction) {
         [[NSOperationQueue mainQueue] addOperationWithBlock:^{
             WDSettingsViewController *settings = weakSelf;
             if (!settings) return;
-            [settings finishExchange:hasWords ? @"请先选择导出范围。" : problem];
+            [settings finishExchange:hasWords ? @"请先选择导出范围。" : problem forVocab:YES];
             if (!hasWords || settings.presentedViewController || settings.navigationController.topViewController != settings) return;
             WDCSVScopeController *scope = [[WDCSVScopeController alloc] initWithStyle:UITableViewStyleGrouped];
             scope.bookIDs = bookIDs;
@@ -274,21 +315,24 @@ typedef NS_ENUM(NSInteger, WDSyncAction) {
     if (self.exchangeBusy || self.presentedViewController || self.navigationController.topViewController != self) return;
     WDSyncAction action = button.tag;
     if (action == WDSyncExportCSV) { [self chooseCSVScope]; return; }
-    if (action == WDSyncExportV2) {
+    if (action == WDSyncExportV2 || action == WDSyncExportYAML) {
         [self runSyncAction:action bookID:nil learningOnly:NO stubbornOnly:NO incremental:NO];
         return;
     }
     NSString *message;
-    if (action == WDSyncImportJSON)
-        message = @"从 import.json 合并（仅支持 JSON v2）。评级与进度取较新的记录，时间相同时保留本地。";
-    else if (action == WDSyncImportYAML)
-        message = @"从 wordbook.yaml 补入新词，已有评级与原句不变。";
-    else return;
+    NSString *confirmTitle;
+    if (action == WDSyncImportJSON) {
+        message = @"从 import.json 合并学习记录（仅支持 JSON v2）。评级与进度取较新的记录，时间相同时保留本地。";
+        confirmTitle = @"备份并合并";
+    } else if (action == WDSyncImportYAML) {
+        message = @"从 wordbook.yaml 补入词汇评级，已有评级与原句不变。";
+        confirmTitle = @"备份并导入";
+    } else return;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:button.currentTitle
         message:message preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     __weak WDSettingsViewController *weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"备份并导入"
+    [alert addAction:[UIAlertAction actionWithTitle:confirmTitle
         style:UIAlertActionStyleDefault handler:^(UIAlertAction *choice) {
             [weakSelf runSyncAction:action bookID:nil learningOnly:NO stubbornOnly:NO incremental:NO];
         }]];

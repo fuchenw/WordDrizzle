@@ -173,25 +173,26 @@ static NSString *WDStripProlog(NSString *xml) {
 }
 
 static NSString *WDReplaceEntitiesInRange(NSString *xml, NSRange range, NSDictionary *entities) {
-    NSUInteger cursor = range.location;
+    NSUInteger copyFrom = range.location;
+    NSUInteger search = range.location;
     NSUInteger limit = NSMaxRange(range);
     NSMutableString *out = nil;
-    while (cursor < limit) {
-        NSRange amp = [xml rangeOfString:@"&" options:0 range:NSMakeRange(cursor, limit - cursor)];
+    while (search < limit) {
+        NSRange amp = [xml rangeOfString:@"&" options:0 range:NSMakeRange(search, limit - search)];
         if (amp.location == NSNotFound) break;
         NSUInteger nameStart = NSMaxRange(amp);
         NSRange semi = [xml rangeOfString:@";" options:0 range:NSMakeRange(nameStart, MIN((NSUInteger)12, limit - nameStart))];
-        if (semi.location == NSNotFound) { cursor = nameStart; continue; }
+        if (semi.location == NSNotFound) { search = nameStart; continue; }
         NSString *key = [xml substringWithRange:NSMakeRange(nameStart, semi.location - nameStart)];
         NSString *value = entities[key];
-        if (!value) { cursor = nameStart; continue; }
+        if (!value) { search = nameStart; continue; }
         if (!out) out = [NSMutableString stringWithCapacity:range.length + 16];
-        [out appendString:[xml substringWithRange:NSMakeRange(cursor, amp.location - cursor)]];
+        [out appendString:[xml substringWithRange:NSMakeRange(copyFrom, amp.location - copyFrom)]];
         [out appendFormat:@"&#%u;", (unsigned int)[value characterAtIndex:0]];
-        cursor = NSMaxRange(semi);
+        copyFrom = search = NSMaxRange(semi);
     }
     if (!out) return nil;
-    if (cursor < limit) [out appendString:[xml substringWithRange:NSMakeRange(cursor, limit - cursor)]];
+    if (copyFrom < limit) [out appendString:[xml substringWithRange:NSMakeRange(copyFrom, limit - copyFrom)]];
     return out;
 }
 

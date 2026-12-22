@@ -1,7 +1,7 @@
 # N01 [P0]：查词弹出卡片全面重构（浅色高区分度、大视野释义布局与字体大小调整）
 
 - **优先级**：P0（最高频交互界面直接痛点）
-- **状态**：OPEN
+- **状态**：DONE
 - **目标文件**：`ios9-native/Sources/WDReaderViewController.m`、`ios9-native/Sources/WDDictionaryUI.h/.m`、`ios9-native/Sources/WDSettingsViewController.m`
 
 ## 1. 现状根因分析（源码核实）

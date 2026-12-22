@@ -9,3 +9,4 @@
 // Inert native text. Only detail_text can contain markup; JSON and plain
 // fallbacks stay literal. Nil means no visible definition in this fragment.
 NSAttributedString *WDStyledDefinition(NSString *text, BOOL markup, UIColor *ink, UIColor *accent);
+NSAttributedString *WDStyledDefinitionWithFontSize(NSString *text, BOOL markup, CGFloat fontSize, UIColor *ink, UIColor *accent);

@@ -1,7 +1,7 @@
 # N02 [P0]：修复夜间模式顶部导航栏与状态栏未变深色
 
 - **优先级**：P0（夜间阅读刺眼白条，高频视觉体验 Bug）
-- **状态**：OPEN
+- **状态**：DONE
 - **目标文件**：`ios9-native/Sources/AppDelegate.m`、`ios9-native/Sources/WDBookshelfViewController.m`、`ios9-native/Sources/WDReaderViewController.m`、`ios9-native/Sources/WDSettingsViewController.m`、`ios9-native/Sources/WDVocabViewController.m`、`ios9-native/Sources/WDStatsViewController.m`
 
 ## 1. 现状根因分析（源码核实）

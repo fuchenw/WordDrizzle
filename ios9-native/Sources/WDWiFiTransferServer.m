@@ -13,26 +13,62 @@
 #import <sys/stat.h>
 #import <unistd.h>
 
-// Only a fixed, self-contained page is served. The fragment never appears in
-// the HTTP request target; no file or metadata can be read from the device.
-static NSString *WDTransferPage(void) {
+// Only a fixed, self-contained page is served. No file or metadata can be read
+// from the device. In PIN mode, the page accepts either manual 4-digit entry or
+// an optional URL fragment (#1234) for auto-fill without hitting the server.
+static NSString *WDTransferPage(BOOL passwordless) {
+    if (passwordless) {
+        return @"<!doctype html><html lang=zh><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+        "<title>WordDrizzle 传书</title><style>body{font:17px/1.7 system-ui,sans-serif;margin:10vh auto;padding:1em;max-width:34em;"
+        "background:#f9f6ef;color:#243637}label{display:block;border:2px dashed #337567;border-radius:16px;padding:3em 1em;"
+        "text-align:center;cursor:pointer;background:white}input{display:block;margin:1em auto;max-width:100%}"
+        ".note{padding:.6em .9em;border-radius:10px;background:#fef3c7;color:#92400e;font-size:15px}</style>"
+        "<h1>WordDrizzle · Wi-Fi 传书</h1><p>仅限可信 Wi-Fi，传输未加密。请保持 iPad 设置页打开。</p>"
+        "<p class=note>当前为免口令模式（仅限家庭私密 Wi-Fi），打开即可拖拽或选择文件上传。</p>"
+        "<label>把文件拖到这里，或点选文件<input type=file multiple id=f accept='.epub,.html,.htm,.md,.sqlite,.yaml,.json'></label>"
+        "<p>EPUB、HTML、MD、WDDI 词典（.sqlite）。frequency.json / coca20000.json 将确认后更新独立词频表；wordbook.yaml 和 import.json 需在 iPad 确认。私密地址 10 分钟有效，请在设置页查看结果。</p>"
+        "<div id=s role=status></div><script>"
+        "var f=document.getElementById('f'),s=document.getElementById('s'),q=[],busy=false;"
+        "if(location.hash)history.replaceState(null,'','/');"
+        "function next(){if(busy||!q.length)return;busy=true;var file=q.shift(),x=new XMLHttpRequest(),p=document.createElement('p');"
+        "if(!s.firstElementChild)s.textContent='';s.appendChild(p);function show(t){p.textContent=file.name+'：'+t}show('发送中');"
+        "x.open('POST','/upload');x.setRequestHeader('X-WD-Name',encodeURIComponent(file.name));"
+        "x.setRequestHeader('Content-Type','application/octet-stream');x.timeout=185000;"
+        "x.upload.onprogress=function(e){if(e.total)show(Math.floor(100*e.loaded/e.total)+'%')};"
+        "x.onloadend=function(){show(x.status===202?'已送达，请在 iPad 确认结果':'未送达，请检查地址、文件或重新开启传输');busy=false;next()};x.send(file)}"
+        "function add(files){for(var i=0;i<files.length;i++)q.push(files[i]);next()}"
+        "f.onchange=function(){add(f.files);f.value=''};window.ondragover=function(e){e.preventDefault()};"
+        "window.ondrop=function(e){e.preventDefault();add(e.dataTransfer.files)};</script></html>";
+    }
     return @"<!doctype html><html lang=zh><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
     "<title>WordDrizzle 传书</title><style>body{font:17px/1.7 system-ui,sans-serif;margin:10vh auto;padding:1em;max-width:34em;"
     "background:#f9f6ef;color:#243637}label{display:block;border:2px dashed #337567;border-radius:16px;padding:3em 1em;"
-    "text-align:center;cursor:pointer;background:white}input{display:block;margin:1em auto;max-width:100%}</style>"
+    "text-align:center;cursor:pointer;background:white}input{display:block;margin:1em auto;max-width:100%}"
+    ".pin{width:8em;font:24px/1.2 monospace;text-align:center;letter-spacing:.25em;padding:.45em;border:1px solid #337567;border-radius:10px;background:white;color:#243637}"
+    ".tip{text-align:center;font-size:15px;margin:.2em 0 1em;color:#4a5d5e}</style>"
     "<h1>WordDrizzle · Wi-Fi 传书</h1><p>仅限可信 Wi-Fi，传输未加密。请保持 iPad 设置页打开。</p>"
+    "<div id=pinbox><input id=k class=pin type=text inputmode=numeric maxlength=4 pattern='[0-9]{4}' autocomplete=off placeholder='0000' aria-label='4 位传书口令'>"
+    "<p class=tip>请输入 iPad 上显示的 4 位数字口令（连续输错 5 次会话将自动终止）</p></div>"
     "<label>把文件拖到这里，或点选文件<input type=file multiple id=f accept='.epub,.html,.htm,.md,.sqlite,.yaml,.json'></label>"
     "<p>EPUB、HTML、MD、WDDI 词典（.sqlite）。frequency.json / coca20000.json 将确认后更新独立词频表；wordbook.yaml 和 import.json 需在 iPad 确认。私密地址 10 分钟有效，请在设置页查看结果。</p>"
     "<div id=s role=status></div><script>"
-    "var key=location.hash.slice(1),f=document.getElementById('f'),s=document.getElementById('s'),q=[],busy=false;"
-    "if(key)history.replaceState(null,'','/');else s.textContent='请重新输入 iPad 上的完整地址（含 # 后的口令）。';"
-    "function next(){if(busy||!q.length)return;busy=true;var file=q.shift(),x=new XMLHttpRequest(),p=document.createElement('p');"
-    "s.appendChild(p);function show(t){p.textContent=file.name+'：'+t}show('发送中');"
+    "var k=document.getElementById('k'),f=document.getElementById('f'),s=document.getElementById('s'),q=[],busy=false,locked=false;"
+    "var h=location.hash.slice(1);if(/^[0-9]{4}$/.test(h)){k.value=h;history.replaceState(null,'','/')}else if(h){history.replaceState(null,'','/')}"
+    "k.oninput=function(){k.value=k.value.replace(/[^0-9]/g,'').slice(0,4)};"
+    "function pin(){return k.value.replace(/[^0-9]/g,'')}"
+    "function next(){if(busy||locked||!q.length)return;var key=pin();"
+    "if(!/^[0-9]{4}$/.test(key)){q.length=0;s.textContent='请先输入 iPad 上显示的 4 位数字口令。';k.focus();return}"
+    "busy=true;var file=q.shift(),x=new XMLHttpRequest(),p=document.createElement('p');"
+    "if(!s.firstElementChild)s.textContent='';s.appendChild(p);function show(t){p.textContent=file.name+'：'+t}show('发送中');"
     "x.open('POST','/upload');x.setRequestHeader('X-WD-Key',key);x.setRequestHeader('X-WD-Name',encodeURIComponent(file.name));"
     "x.setRequestHeader('Content-Type','application/octet-stream');x.timeout=185000;"
     "x.upload.onprogress=function(e){if(e.total)show(Math.floor(100*e.loaded/e.total)+'%')};"
-    "x.onloadend=function(){show(x.status===202?'已送达，请在 iPad 确认结果':'未送达，请检查地址、文件或重新开启传输');busy=false;next()};x.send(file)}"
-    "function add(files){if(!key)return;for(var i=0;i<files.length;i++)q.push(files[i]);next()}"
+    "x.onloadend=function(){if(x.status===202){show('已送达，请在 iPad 确认结果')}"
+    "else if(x.status===403){locked=true;q.length=0;k.disabled=true;f.disabled=true;show('口令错误次数过多，本次会话已终止，请在 iPad 重新开启传输')}"
+    "else if(x.status===401){q.length=0;show('口令错误，请核对 iPad 上显示的 4 位数字后重试');k.focus()}"
+    "else{show('未送达，请检查地址、文件或重新开启传输')}busy=false;next()};x.send(file)}"
+    "function add(files){if(locked)return;var key=pin();if(!/^[0-9]{4}$/.test(key)){s.textContent='请先输入 iPad 上显示的 4 位数字口令。';k.focus();return}"
+    "for(var i=0;i<files.length;i++)q.push(files[i]);next()}"
     "f.onchange=function(){add(f.files);f.value=''};window.ondragover=function(e){e.preventDefault()};"
     "window.ondrop=function(e){e.preventDefault();add(e.dataTransfer.files)};</script></html>";
 }
@@ -40,11 +76,14 @@ static NSString *WDTransferPage(void) {
 enum {
     WDHeaderCap = 8192,
     WDMiB = 1024 * 1024,
+    WDReqInvalid = 0,
     WDGetPage = 1,
     WDPostFile = 2,
+    WDReqAuthFailed = 3,
     WDHeaderTimeoutSeconds = 4,
     WDBodyTimeoutSeconds = 18,
     WDSendTimeoutSeconds = 5,
+    WDMaxFailedKeyAttempts = 5,
 };
 
 // Compare complete strings, without an early exit for differing key bytes.
@@ -59,12 +98,12 @@ static int WDSameBytes(const char *a, const char *b) {
 // Strict HTTP/1.1 subset, one request per connection, never a path router.
 // 'header' is a writable ASCII copy ending immediately after the last header.
 static int WDRequest(char *header, const char *host, const char *origin, const char *key,
-                     char **name, size_t *length) {
+                     BOOL passwordless, char **name, size_t *length) {
     char *line = strstr(header, "\r\n");
-    if (!line) return 0;
+    if (!line) return WDReqInvalid;
     *line = 0;
     int page = WDSameBytes(header, "GET / HTTP/1.1");
-    if (!page && !WDSameBytes(header, "POST /upload HTTP/1.1")) return 0;
+    if (!page && !WDSameBytes(header, "POST /upload HTTP/1.1")) return WDReqInvalid;
     const char *fields[] = {"Host", "Origin", "X-WD-Key", "X-WD-Name", "Content-Length", "Content-Type"};
     char *values[6] = {NULL};
     unsigned count = 0;
@@ -75,29 +114,32 @@ static int WDRequest(char *header, const char *host, const char *origin, const c
         char *p = field;
         while ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
                (*p >= '0' && *p <= '9') || *p == '-') p++;
-        if (p == field || *p != ':' || ++count > 64) return 0;
+        if (p == field || *p != ':' || ++count > 64) return WDReqInvalid;
         *p++ = 0;
         while (*p == ' ') p++;
         if (!strcasecmp(field, "Transfer-Encoding") || !strcasecmp(field, "Content-Encoding") ||
-            !strcasecmp(field, "Expect") || !strcasecmp(field, "Upgrade")) return 0;
+            !strcasecmp(field, "Expect") || !strcasecmp(field, "Upgrade")) return WDReqInvalid;
         for (int i = 0; i < 6; i++) {
             if (strcasecmp(fields[i], field)) continue;
-            if (values[i] || !*p) return 0;
+            if (values[i] || !*p) return WDReqInvalid;
             values[i] = p;
         }
     }
-    if (!values[0] || !WDSameBytes(values[0], host)) return 0;
-    if (page) return values[4] ? 0 : WDGetPage;
-    for (int i = 1; i < 6; i++) if (!values[i]) return 0;
-    if (!WDSameBytes(values[1], origin) || !WDSameBytes(values[2], key) || strlen(values[3]) > 768 ||
-        !WDSameBytes(values[5], "application/octet-stream")) return 0;
+    if (!values[0] || !WDSameBytes(values[0], host)) return WDReqInvalid;
+    if (page) return values[4] ? WDReqInvalid : WDGetPage;
+    if (!values[1] || !values[3] || !values[4] || !values[5]) return WDReqInvalid;
+    if (!WDSameBytes(values[1], origin) || strlen(values[3]) > 768 ||
+        !WDSameBytes(values[5], "application/octet-stream")) return WDReqInvalid;
     size_t bytes = 0;
     for (char *p = values[4]; *p; p++) {
-        if (*p < '0' || *p > '9') return 0;
+        if (*p < '0' || *p > '9') return WDReqInvalid;
         bytes = bytes * 10 + (size_t)(*p - '0');
-        if (bytes > 256 * WDMiB) return 0;
+        if (bytes > 256 * WDMiB) return WDReqInvalid;
     }
-    if (!bytes) return 0;
+    if (!bytes) return WDReqInvalid;
+    if (!passwordless) {
+        if (!values[2] || !key || !WDSameBytes(values[2], key)) return WDReqAuthFailed;
+    }
     *name = values[3];
     *length = bytes;
     return WDPostFile;
@@ -208,12 +250,17 @@ static void WDReply(int fd, NSString *status, NSString *page) {
 @interface WDTransferSession : NSObject {
     int _listener, _client, _wakePipe[2];
     BOOL _cancelled;
+    BOOL _passwordless;
     uint32_t _address, _mask;
     NSString *_host, *_origin, *_key;
     double _expires;
     size_t _budget;
     unsigned _files;
+    unsigned _failedKeyAttempts;
 }
+@property (nonatomic, readonly, copy, nullable) NSString *origin;
+@property (nonatomic, readonly, copy, nullable) NSString *pin;
+- (instancetype)initWithPasswordless:(BOOL)passwordless;
 - (NSURL *)open;
 - (void)run:(void (^)(NSURL *, NSString *))receive;
 - (void)cancel;
@@ -222,13 +269,22 @@ static void WDReply(int fd, NSString *status, NSString *page) {
 
 @implementation WDTransferSession
 - (instancetype)init {
+    return [self initWithPasswordless:NO];
+}
+
+- (instancetype)initWithPasswordless:(BOOL)passwordless {
     if ((self = [super init])) {
         _listener = _client = -1;
         _wakePipe[0] = _wakePipe[1] = -1;
         _cancelled = NO;
+        _passwordless = passwordless;
+        _failedKeyAttempts = 0;
     }
     return self;
 }
+
+- (NSString *)origin { return _origin; }
+- (NSString *)pin { return _key; }
 
 - (void)dealloc {
     // Sole owner during dealloc; avoid @synchronized (self) on a dying object.
@@ -277,14 +333,15 @@ static void WDReply(int fd, NSString *status, NSString *page) {
     }
     _host = [NSString stringWithFormat:@"%s:%u", ip, (unsigned)ntohs(addr.sin_port)];
     _origin = [@"http://" stringByAppendingString:_host];
-    unsigned char random[16];
-    arc4random_buf(random, sizeof(random));
-    NSString *b64 = [[NSData dataWithBytes:random length:sizeof(random)] base64EncodedStringWithOptions:0];
-    _key = [[[b64 stringByReplacingOccurrencesOfString:@"+" withString:@"-"]
-             stringByReplacingOccurrencesOfString:@"/" withString:@"_"] substringToIndex:22];
+    if (_passwordless) {
+        _key = nil;
+    } else {
+        _key = [NSString stringWithFormat:@"%04u", arc4random_uniform(10000)];
+    }
+    _failedKeyAttempts = 0;
     _expires = WDNow() + 600;
     _budget = 512 * WDMiB;
-    return [NSURL URLWithString:[NSString stringWithFormat:@"%@/#%@", _origin, _key]];
+    return [NSURL URLWithString:_origin];
 }
 
 - (void)cancel {
@@ -378,8 +435,20 @@ static void WDReply(int fd, NSString *status, NSString *page) {
                     header[scan] = 0;
                     size_t size = used - (scan + 4), length = 0;
                     char *encoded = NULL;
-                    int type = WDRequest(header, _host.UTF8String, _origin.UTF8String, _key.UTF8String, &encoded, &length);
-                    if (type == WDGetPage && !size) { WDReply(client, @"200 OK", WDTransferPage()); return; }
+                    int type = WDRequest(header, _host.UTF8String, _origin.UTF8String, _key.UTF8String,
+                                         _passwordless, &encoded, &length);
+                    if (type == WDGetPage && !size) { WDReply(client, @"200 OK", WDTransferPage(_passwordless)); return; }
+                    if (type == WDReqAuthFailed) {
+                        _failedKeyAttempts++;
+                        if (_failedKeyAttempts >= WDMaxFailedKeyAttempts) {
+                            WDReply(client, @"403 Forbidden", nil);
+                            [self cancel];
+                        } else {
+                            WDReply(client, @"401 Unauthorized", nil);
+                        }
+                        return;
+                    }
+                    if (type == WDPostFile) _failedKeyAttempts = 0;
                     NSString *name = encoded ? [NSString stringWithUTF8String:encoded].stringByRemovingPercentEncoding : nil;
                     if (type != WDPostFile || size > length || length > _budget || length > WDUploadLimit(name)) {
                         WDReply(client, @"400 Bad Request", nil); return;
@@ -452,12 +521,17 @@ static void WDReply(int fd, NSString *status, NSString *page) {
 }
 @end
 
+@interface WDWiFiTransferServer ()
+@property (nonatomic, readwrite, copy, nullable) NSString *sessionPIN;
+@property (nonatomic, readwrite, copy, nullable) NSString *serverAddress;
+@end
+
 @implementation WDWiFiTransferServer {
     WDTransferSession *_session;
 }
 - (nullable NSURL *)startWithError:(NSError **)error {
     [self stop];
-    WDTransferSession *session = [[WDTransferSession alloc] init];
+    WDTransferSession *session = [[WDTransferSession alloc] initWithPasswordless:self.passwordless];
     NSURL *url = self.onUpload && UIApplication.sharedApplication.applicationState == UIApplicationStateActive ?
         [session open] : nil;
     if (!url) {
@@ -467,6 +541,8 @@ static void WDReply(int fd, NSString *status, NSString *page) {
         return nil;
     }
     _session = session;
+    self.serverAddress = session.origin;
+    self.sessionPIN = session.pin;
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(background:)
         name:UIApplicationWillResignActiveNotification object:nil];
     __weak WDWiFiTransferServer *weakSelf = self;
@@ -493,6 +569,8 @@ static void WDReply(int fd, NSString *status, NSString *page) {
     [NSNotificationCenter.defaultCenter removeObserver:self name:UIApplicationWillResignActiveNotification object:nil];
     [_session cancel];
     _session = nil;
+    self.serverAddress = nil;
+    self.sessionPIN = nil;
     if (self.onStop) self.onStop();
 }
 - (void)dealloc {

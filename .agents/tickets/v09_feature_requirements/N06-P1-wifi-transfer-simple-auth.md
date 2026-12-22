@@ -1,7 +1,7 @@
 # N06 [P1]：Wi-Fi 传书口令极简化（改为 4 位数字或可选局域网免口令）
 
 - **优先级**：P1（当前 22 位大小写混合随机口令在浏览器手输体验极差）
-- **状态**：OPEN
+- **状态**：DONE
 - **目标文件**：`ios9-native/Sources/WDWiFiTransferServer.h/.m`、`ios9-native/Sources/WDSettingsViewController.m`
 
 ## 1. 现状与安全权衡

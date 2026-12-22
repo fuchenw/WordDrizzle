@@ -1,3 +1,4 @@
+#import "AppDelegate.h"
 #import "WDReaderViewController.h"
 #import "WDSettingsViewController.h"
 #import "WDDictionaryUI.h"
@@ -139,9 +140,34 @@ static NSString *WDDefinition(NSDictionary *entry) {
 @property (nonatomic) CGFloat restoredY;
 @property (nonatomic, strong) UIButton *chapterEndButton;
 @property (nonatomic, strong) UIView *lookupCard;
+@property (nonatomic, strong) UIView *lookupTopBorder;
+@property (nonatomic, strong) UIStackView *lookupHeaderRow;
+@property (nonatomic, strong) UIStackView *lookupTitleRow;
+@property (nonatomic, strong) UIStackView *lookupHeaderControls;
+@property (nonatomic, strong) UIStackView *lookupCompactSpeechRow;
+@property (nonatomic, strong) UIStackView *lookupBottomBar;
+@property (nonatomic, strong) UIStackView *lookupExpandRow;
 @property (nonatomic, strong) UILabel *lookupWord;
 @property (nonatomic, strong) UILabel *lookupRank;
+@property (nonatomic, strong) UILabel *lookupSourceBadge;
 @property (nonatomic, strong) UILabel *lookupExcerpt;
+@property (nonatomic, strong) UIButton *lookupFontMinus;
+@property (nonatomic, strong) UIButton *lookupFontPlus;
+@property (nonatomic, strong) UIButton *lookupExpandButton;
+@property (nonatomic, strong) UIButton *lookupCloseButton;
+@property (nonatomic, strong) NSLayoutConstraint *lookupCardHeight;
+@property (nonatomic, strong) NSLayoutConstraint *lookupHeaderHeight;
+@property (nonatomic, strong) NSLayoutConstraint *lookupCompactSpeechHeight;
+@property (nonatomic, strong) NSLayoutConstraint *lookupBottomHeight;
+@property (nonatomic, strong) NSLayoutConstraint *lookupExpandRowHeight;
+@property (nonatomic, strong) NSLayoutConstraint *lookupRatingsHeight;
+@property (nonatomic, strong) NSLayoutConstraint *lookupExtendLeftWidth;
+@property (nonatomic, strong) NSLayoutConstraint *lookupExtendRightWidth;
+@property (nonatomic) NSInteger lookupFontSize;
+@property (nonatomic) BOOL lookupExpanded;
+@property (nonatomic) BOOL lookupExcerptExpanded;
+@property (nonatomic) BOOL lookupCompactMode;
+@property (nonatomic) BOOL lookupLayoutInitialized;
 @property (nonatomic, strong) WDOfflineSpeech *speech;
 @property (nonatomic, strong) UIStackView *lookupRatings;
 @property (nonatomic) NSRange lookupSentence;
@@ -231,9 +257,11 @@ static NSString *WDDefinition(NSDictionary *entry) {
         @"wd.reader.tapPaging": @NO, @"wd.reader.userLevel": @0, @"wd.reader.glossSize": @1,
         @"wd.reader.frequencyPalette": @0, @"wd.reader.vocabPalette": @0,
         @"wd.reader.gloss": @YES, @"wd.reader.freq": @YES, @"wd.reader.vocab": @YES,
-        @"wd.vocab.saveByForm": @NO}];
+        @"wd.vocab.saveByForm": @NO, @"wd.lookup.fontSize": @17}];
     self.theme = MIN(2, MAX(0, [defaults integerForKey:@"wd.reader.theme"]));
     self.pointSize = MIN(32, MAX(15, [defaults integerForKey:@"wd.reader.size"]));
+    NSInteger lookupSize = [defaults integerForKey:@"wd.lookup.fontSize"];
+    self.lookupFontSize = (lookupSize >= 14 && lookupSize <= 26) ? lookupSize : 17;
     NSInteger level = [defaults integerForKey:@"wd.reader.userLevel"];
     self.userLevel = [WDWordLevels() containsObject:@(level)] ? level : 0;
     NSInteger size = [defaults integerForKey:@"wd.reader.glossSize"];
@@ -374,6 +402,9 @@ static NSString *WDDefinition(NSDictionary *entry) {
         }
     }
     [self layoutChapterEnd];
+    [self updateLookupLayoutForWidth:CGRectGetWidth(self.view.bounds)];
+    [self updateLookupCardHeight];
+    [self updateLookupShadowPath];
     [self queueDecoration];
 }
 
@@ -385,7 +416,13 @@ static NSString *WDDefinition(NSDictionary *entry) {
     [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
     // Intermediate bounds can still reflect the outgoing orientation.
     __weak WDReaderViewController *weakSelf = self;
-    if (![coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+    if (![coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+        (void)context;
+        WDReaderViewController *reader = weakSelf;
+        [reader updateLookupLayoutForWidth:size.width];
+        [reader updateLookupCardHeight];
+        [reader updateLookupShadowPath];
+    } completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
         WDReaderViewController *reader = weakSelf;
         reader.rotating = NO;
         [reader.viewIfLoaded setNeedsLayout];
@@ -399,12 +436,19 @@ static NSString *WDDefinition(NSDictionary *entry) {
     return self.immersive;
 }
 
+- (UIStatusBarStyle)preferredStatusBarStyle {
+    return self.theme == 2 ? UIStatusBarStyleLightContent : UIStatusBarStyleDefault;
+}
+
 - (void)showImmersiveReader:(BOOL)hidden {
     if (self.immersive == hidden) return;
     [self rememberAnchor];
     self.preparing = YES;
     self.immersive = hidden;
     [self.navigationController setNavigationBarHidden:hidden animated:NO];
+    if (!hidden) {
+        WDApplyNavigationBarTheme(self.navigationController.navigationBar, self.theme);
+    }
     [self setNeedsStatusBarAppearanceUpdate];
     [self.navigationController setNeedsStatusBarAppearanceUpdate];
     self.preparing = NO;
@@ -530,10 +574,19 @@ static NSString *WDDefinition(NSDictionary *entry) {
 }
 
 - (void)updateLayerStyle:(UIButton *)button {
+    BOOL night = self.theme == 2;
+    UIColor *normalText = night ? WDSettingsColor(@"#94A3B8") :
+        (self.theme == 1 ? WDSettingsColor(@"#64748B") : WDSettingsColor(@"#6B7280"));
+    UIColor *selectedText = night ? WDSettingsColor(@"#99F6E4") : WDSettingsColor(@"#085954");
+    UIColor *selectedBg = night ? WDSettingsColor(@"#134E4A") :
+        [UIColor colorWithRed:0.84 green:0.94 blue:0.91 alpha:1];
     button.titleLabel.font = button.selected ? [UIFont boldSystemFontOfSize:17] : [UIFont systemFontOfSize:17];
     button.accessibilityValue = button.selected ? @"开" : @"关";
-    button.backgroundColor = button.selected ? [UIColor colorWithRed:0.84 green:0.94 blue:0.91 alpha:1]
-                                              : [UIColor clearColor];
+    [button setTitleColor:normalText forState:UIControlStateNormal];
+    [button setTitleColor:selectedText forState:UIControlStateSelected];
+    button.layer.cornerRadius = 6;
+    button.clipsToBounds = YES;
+    button.backgroundColor = button.selected ? selectedBg : [UIColor clearColor];
 }
 
 - (void)toggleLayer:(UIButton *)sender {
@@ -567,6 +620,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
         }];
     list.modalPresentationStyle = UIModalPresentationPopover;
     list.popoverPresentationController.barButtonItem = search ? self.searchButton : self.contentsButton;
+    list.popoverPresentationController.backgroundColor = [UIColor whiteColor];
     list.popoverPresentationController.delegate = self;
     [self presentViewController:list animated:YES completion:nil];
 }
@@ -615,6 +669,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
     UILabel *label = [[UILabel alloc] init];
     label.text = title;
     label.font = [UIFont systemFontOfSize:16];
+    label.textColor = self.theme == 2 ? WDSettingsColor(@"#F1F5F9") : WDSettingsColor(@"#0F172A");
     [label.widthAnchor constraintEqualToConstant:78].active = YES;
     UISegmentedControl *segments = [[UISegmentedControl alloc] initWithItems:choices];
     segments.accessibilityLabel = title;
@@ -632,7 +687,18 @@ static NSString *WDDefinition(NSDictionary *entry) {
     panel.modalPresentationStyle = UIModalPresentationPopover;
     panel.popoverPresentationController.barButtonItem = self.appearanceButton;
     panel.popoverPresentationController.delegate = self;
-    panel.view.backgroundColor = [UIColor whiteColor];
+    BOOL night = self.theme == 2;
+    UIColor *panelBg = night ? WDSettingsColor(@"#1F2937") :
+        self.theme == 1 ? WDSettingsColor(@"#F8FAFC") : [UIColor whiteColor];
+    UIColor *panelBorder = night ? WDSettingsColor(@"#475569") :
+        self.theme == 1 ? WDSettingsColor(@"#CBD5E1") : WDSettingsColor(@"#D6CFC2");
+    UIColor *panelTint = night ? WDSettingsColor(@"#67D8E8") :
+        self.theme == 1 ? WDSettingsColor(@"#054A43") : WDSettingsColor(@"#064E46");
+    panel.popoverPresentationController.backgroundColor = panelBg;
+    panel.view.backgroundColor = panelBg;
+    panel.view.tintColor = panelTint;
+    panel.view.layer.borderColor = panelBorder.CGColor;
+    panel.view.layer.borderWidth = 0.5;
     UIStackView *stack = [[UIStackView alloc] initWithFrame:CGRectZero];
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     stack.axis = UILayoutConstraintAxisVertical;
@@ -827,21 +893,45 @@ static NSString *WDDefinition(NSDictionary *entry) {
     [self refreshPalettes];
     [self rememberAnchor];
     BOOL night = self.theme == 2;
+    BOOL pureWhite = self.theme == 1;
     UIColor *ink = night ? [UIColor colorWithWhite:0.90 alpha:1] : [UIColor colorWithWhite:0.15 alpha:1];
     self.view.backgroundColor = night ? [UIColor colorWithWhite:0.10 alpha:1] :
-        self.theme == 1 ? [UIColor whiteColor] : [UIColor colorWithRed:0.97 green:0.96 blue:0.92 alpha:1];
-    self.status.textColor = self.lookupWord.textColor = self.lookupDefinition.textColor = self.lookupRating.textColor = ink;
-    self.lookupCard.backgroundColor = night ? [UIColor colorWithWhite:0.18 alpha:1] :
-        self.theme == 1 ? [UIColor whiteColor] : [UIColor colorWithRed:0.99 green:0.98 blue:0.94 alpha:1];
-    self.lookupCard.tintColor = night ? [UIColor colorWithRed:0.39 green:0.81 blue:0.90 alpha:1] :
-        [UIColor colorWithRed:0.03 green:0.35 blue:0.33 alpha:1];
+        pureWhite ? [UIColor whiteColor] : [UIColor colorWithRed:0.97 green:0.96 blue:0.92 alpha:1];
+    UIColor *wordInk = night ? WDSettingsColor(@"#F1F5F9") : WDSettingsColor(@"#0F172A");
+    UIColor *defInk = night ? WDSettingsColor(@"#E5E7EB") :
+        pureWhite ? WDSettingsColor(@"#1E293B") : WDSettingsColor(@"#1F2937");
+    UIColor *cardBg = night ? WDSettingsColor(@"#1E242B") :
+        pureWhite ? WDSettingsColor(@"#F3F5F8") : [UIColor whiteColor];
+    UIColor *borderColor = night ? WDSettingsColor(@"#3F4C5A") :
+        pureWhite ? WDSettingsColor(@"#CBD5E1") : WDSettingsColor(@"#D6CFC2");
+    UIColor *accent = night ? WDSettingsColor(@"#67D8E8") :
+        pureWhite ? WDSettingsColor(@"#054A43") : WDSettingsColor(@"#064E46");
+    self.status.textColor = ink;
+    WDApplyNavigationBarTheme(self.navigationController.navigationBar, self.theme);
+    [self setNeedsStatusBarAppearanceUpdate];
+    [self.navigationController setNeedsStatusBarAppearanceUpdate];
+    for (UIButton *layerButton in self.layers) {
+        [self updateLayerStyle:layerButton];
+    }
+    self.lookupWord.textColor = wordInk;
+    self.lookupDefinition.textColor = defInk;
+    self.lookupRating.textColor = night ? WDSettingsColor(@"#94A3B8") : WDSettingsColor(@"#475569");
+    self.lookupCard.backgroundColor = cardBg;
+    self.lookupCard.tintColor = accent;
+    self.lookupCard.layer.shadowOpacity = night ? 0.45f : 0.18f;
+    self.lookupTopBorder.backgroundColor = borderColor;
+    self.lookupTabs.tintColor = accent;
     [self refreshLookupColors];
-    if (!self.lookupCard.hidden) [self presentDefinitionAtIndex:self.lookupTabIndex];
+    [self.lookupTabs selectTabAtIndex:self.lookupTabIndex];
+    if (!self.lookupCard.hidden) {
+        [self presentDefinitionAtIndex:self.lookupTabIndex preservingOffset:YES offset:self.lookupDefinition.contentOffset];
+        [self updateLookupShadowPath];
+    }
     self.chapterProgress.textColor = self.chapterTitle.textColor = ink;
-    self.chapterMeter.progressTintColor = self.lookupCard.tintColor;
+    self.chapterMeter.progressTintColor = accent;
     self.chapterMeter.trackTintColor = [ink colorWithAlphaComponent:0.14];
-    self.previousButton.tintColor = self.nextButton.tintColor = self.chapterEndButton.tintColor = self.lookupCard.tintColor;
-    self.chapterEndButton.backgroundColor = [self.lookupCard.tintColor colorWithAlphaComponent:0.10];
+    self.previousButton.tintColor = self.nextButton.tintColor = self.chapterEndButton.tintColor = accent;
+    self.chapterEndButton.backgroundColor = [accent colorWithAlphaComponent:0.10];
     self.reader.contentInset = UIEdgeInsetsZero;
     [self updateGlossMetrics];
     UIColor *gloss = WDSettingsColor([[NSUserDefaults standardUserDefaults] stringForKey:@"wd.reader.glossColor"]);
@@ -855,154 +945,410 @@ static NSString *WDDefinition(NSDictionary *entry) {
     [self.view setNeedsLayout];
 }
 
+- (UIButton *)lookupToolButton:(NSString *)title
+                    identifier:(NSString *)identifier
+                         label:(NSString *)label
+                         width:(CGFloat)width
+                        action:(SEL)action {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    button.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    button.titleLabel.adjustsFontSizeToFitWidth = YES;
+    button.titleLabel.minimumScaleFactor = 0.8;
+    button.layer.cornerRadius = 6;
+    button.layer.borderWidth = 0.5;
+    button.clipsToBounds = YES;
+    button.contentEdgeInsets = UIEdgeInsetsMake(0, 4, 0, 4);
+    button.accessibilityIdentifier = identifier;
+    button.accessibilityLabel = label;
+    [button setTitle:title forState:UIControlStateNormal];
+    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [button.widthAnchor constraintEqualToConstant:width].active = YES;
+    [button.heightAnchor constraintEqualToConstant:32].active = YES;
+    [button setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [button setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    return button;
+}
+
 - (void)buildLookupCard {
     UIView *card = [[UIView alloc] initWithFrame:CGRectZero];
     card.translatesAutoresizingMaskIntoConstraints = NO;
-    card.backgroundColor = [UIColor colorWithRed:0.99 green:0.99 blue:0.96 alpha:1];
+    card.backgroundColor = [UIColor whiteColor];
     card.hidden = YES;
     card.accessibilityIdentifier = @"wd.lookup";
+    card.layer.masksToBounds = NO;
+    card.layer.shadowColor = [UIColor blackColor].CGColor;
+    card.layer.shadowOffset = CGSizeMake(0, -3);
+    card.layer.shadowRadius = 10;
+    card.layer.shadowOpacity = 0.18f;
+
+    UIView *topBorder = [[UIView alloc] initWithFrame:CGRectZero];
+    topBorder.translatesAutoresizingMaskIntoConstraints = NO;
+    [card addSubview:topBorder];
 
     UILabel *word = [[UILabel alloc] initWithFrame:CGRectZero];
-    word.translatesAutoresizingMaskIntoConstraints = NO;
-    word.font = [UIFont boldSystemFontOfSize:21];
-    word.textColor = [UIColor colorWithRed:0.10 green:0.28 blue:0.24 alpha:1];
+    word.font = [UIFont boldSystemFontOfSize:20];
     word.lineBreakMode = NSLineBreakByTruncatingTail;
     word.accessibilityIdentifier = @"wd.lookup.word";
+    [word setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
     [word setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
-    [card addSubview:word];
 
     UILabel *rank = [[UILabel alloc] initWithFrame:CGRectZero];
-    rank.translatesAutoresizingMaskIntoConstraints = NO;
-    rank.font = [UIFont boldSystemFontOfSize:14];
+    rank.font = [UIFont boldSystemFontOfSize:12];
     rank.textAlignment = NSTextAlignmentCenter;
+    rank.layer.cornerRadius = 4;
+    rank.clipsToBounds = YES;
     rank.accessibilityIdentifier = @"wd.lookup.rank";
-    [card addSubview:rank];
+    [rank.heightAnchor constraintEqualToConstant:22].active = YES;
+    [rank setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [rank setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
 
-    UILabel *excerpt = [[UILabel alloc] initWithFrame:CGRectZero];
-    excerpt.translatesAutoresizingMaskIntoConstraints = NO;
-    excerpt.font = [UIFont systemFontOfSize:16];
-    excerpt.numberOfLines = 3;
-    excerpt.accessibilityIdentifier = @"wd.lookup.excerpt";
-    [card addSubview:excerpt];
+    UILabel *sourceBadge = [[UILabel alloc] initWithFrame:CGRectZero];
+    sourceBadge.font = [UIFont systemFontOfSize:12];
+    sourceBadge.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    sourceBadge.layer.cornerRadius = 4;
+    sourceBadge.layer.borderWidth = 0.5;
+    sourceBadge.clipsToBounds = YES;
+    sourceBadge.hidden = YES;
+    sourceBadge.accessibilityIdentifier = @"wd.lookup.source";
+    [sourceBadge.heightAnchor constraintEqualToConstant:22].active = YES;
+    [sourceBadge.widthAnchor constraintLessThanOrEqualToConstant:136].active = YES;
+    [sourceBadge setContentHuggingPriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
+    [sourceBadge setContentCompressionResistancePriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
 
-    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
-    close.translatesAutoresizingMaskIntoConstraints = NO;
-    close.accessibilityIdentifier = @"wd.lookup.close";
-    close.accessibilityLabel = @"关闭查词卡";
-    [close setTitle:@"关闭" forState:UIControlStateNormal];
-    [close addTarget:self action:@selector(hideLookup) forControlEvents:UIControlEventTouchUpInside];
-    [card addSubview:close];
+    UIStackView *titleRow = [[UIStackView alloc] initWithArrangedSubviews:@[word, rank, sourceBadge]];
+    titleRow.alignment = UIStackViewAlignmentCenter;
+    titleRow.spacing = 6;
+    [titleRow setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [titleRow setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
 
     self.speech = [WDOfflineSpeech controlsForWord:@"" sentence:@""];
-    self.speech.translatesAutoresizingMaskIntoConstraints = NO;
-    [card addSubview:self.speech];
+    self.speech.distribution = UIStackViewDistributionFillProportionally;
+    self.speech.spacing = 4;
+    [self.speech.heightAnchor constraintEqualToConstant:32].active = YES;
+    for (UIView *sub in self.speech.arrangedSubviews) {
+        if ([sub isKindOfClass:[UIButton class]]) {
+            UIButton *btn = (UIButton *)sub;
+            btn.titleLabel.font = [UIFont systemFontOfSize:13];
+            btn.contentEdgeInsets = UIEdgeInsetsMake(0, 6, 0, 6);
+            btn.layer.cornerRadius = 6;
+            btn.layer.borderWidth = 0.5;
+            btn.clipsToBounds = YES;
+            [btn setContentHuggingPriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
+            [btn setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+        }
+    }
+
+    UIButton *fontMinus = [self lookupToolButton:@"A-" identifier:@"wd.lookup.font.decrease"
+                                           label:@"减小查词字号" width:34 action:@selector(decreaseLookupFont)];
+    UIButton *fontPlus = [self lookupToolButton:@"A+" identifier:@"wd.lookup.font.increase"
+                                          label:@"增大查词字号" width:34 action:@selector(increaseLookupFont)];
+    UIButton *expandBtn = [self lookupToolButton:@"展开" identifier:@"wd.lookup.expand"
+                                           label:@"展开查词卡" width:44 action:@selector(toggleLookupExpanded)];
+    UIButton *close = [self lookupToolButton:@"关闭" identifier:@"wd.lookup.close"
+                                       label:@"关闭查词卡" width:44 action:@selector(hideLookup)];
+
+    UIStackView *headerControls = [[UIStackView alloc] initWithArrangedSubviews:@[self.speech, fontMinus, fontPlus, expandBtn, close]];
+    headerControls.alignment = UIStackViewAlignmentCenter;
+    headerControls.spacing = 4;
+    [headerControls setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [headerControls setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+
+    UIStackView *headerRow = [[UIStackView alloc] initWithArrangedSubviews:@[titleRow, headerControls]];
+    headerRow.alignment = UIStackViewAlignmentCenter;
+    headerRow.spacing = 8;
+    self.lookupHeaderHeight = [headerRow.heightAnchor constraintEqualToConstant:40];
+    self.lookupHeaderHeight.active = YES;
+
+    UIStackView *compactSpeechRow = [[UIStackView alloc] init];
+    compactSpeechRow.alignment = UIStackViewAlignmentCenter;
+    compactSpeechRow.spacing = 6;
+    compactSpeechRow.hidden = YES;
+    self.lookupCompactSpeechHeight = [compactSpeechRow.heightAnchor constraintEqualToConstant:32];
+
     self.lookupTabs = [[WDDictionaryTabs alloc] initWithFrame:CGRectZero];
-    self.lookupTabs.translatesAutoresizingMaskIntoConstraints = NO;
+    self.lookupTabs.hidden = YES;
     self.lookupTabHeight = [self.lookupTabs.heightAnchor constraintEqualToConstant:0];
-    [card addSubview:self.lookupTabs];
+    self.lookupTabHeight.active = YES;
+
+    UILabel *excerpt = [[UILabel alloc] initWithFrame:CGRectZero];
+    excerpt.font = [UIFont systemFontOfSize:14];
+    excerpt.numberOfLines = 1;
+    excerpt.lineBreakMode = NSLineBreakByTruncatingTail;
+    excerpt.userInteractionEnabled = YES;
+    excerpt.accessibilityIdentifier = @"wd.lookup.excerpt";
+    excerpt.accessibilityTraits = UIAccessibilityTraitStaticText | UIAccessibilityTraitButton;
+    excerpt.accessibilityHint = @"轻点展开完整原句";
+    UITapGestureRecognizer *excerptTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleExcerptExpanded)];
+    [excerpt addGestureRecognizer:excerptTap];
+    [excerpt setContentHuggingPriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisVertical];
+    [excerpt setContentCompressionResistancePriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisVertical];
+
+    UILabel *rating = [[UILabel alloc] initWithFrame:CGRectZero];
+    rating.font = [UIFont systemFontOfSize:12];
+    rating.numberOfLines = 1;
+    rating.lineBreakMode = NSLineBreakByTruncatingTail;
+    rating.hidden = YES;
+    rating.accessibilityIdentifier = @"wd.rating.current";
+    [rating setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
+    [rating setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
 
     UITextView *definition = [[UITextView alloc] initWithFrame:CGRectZero];
-    definition.translatesAutoresizingMaskIntoConstraints = NO;
-    definition.font = [UIFont systemFontOfSize:17];
+    definition.font = [UIFont systemFontOfSize:(CGFloat)self.lookupFontSize];
     definition.editable = NO;
     definition.dataDetectorTypes = UIDataDetectorTypeNone;
     definition.selectable = NO;
     definition.scrollEnabled = YES;
     definition.backgroundColor = [UIColor clearColor];
-    definition.textContainerInset = UIEdgeInsetsZero;
+    definition.textContainerInset = UIEdgeInsetsMake(2, 0, 4, 0);
     definition.textContainer.lineFragmentPadding = 0;
     definition.accessibilityIdentifier = @"wd.lookup.detail";
     definition.accessibilityLabel = @"词典释义";
-    [card addSubview:definition];
+    [definition setContentHuggingPriority:1 forAxis:UILayoutConstraintAxisVertical];
+    [definition setContentCompressionResistancePriority:1 forAxis:UILayoutConstraintAxisVertical];
 
-    UILabel *rating = [[UILabel alloc] initWithFrame:CGRectZero];
-    rating.translatesAutoresizingMaskIntoConstraints = NO;
-    rating.font = [UIFont systemFontOfSize:13];
-    rating.textColor = [UIColor darkGrayColor];
-    rating.accessibilityIdentifier = @"wd.rating.current";
-    [card addSubview:rating];
-
-    self.extendLeft = [self chapterButton:@"+ 前词" identifier:@"wd.lookup.previous" action:@selector(extendLookup:)];
-    self.extendRight = [self chapterButton:@"+ 后词" identifier:@"wd.lookup.next" action:@selector(extendLookup:)];
+    self.extendLeft = [self chapterButton:@"← 前词" identifier:@"wd.lookup.previous" action:@selector(extendLookup:)];
+    self.extendRight = [self chapterButton:@"后词 →" identifier:@"wd.lookup.next" action:@selector(extendLookup:)];
     self.extendLeft.accessibilityLabel = @"向前扩选一个词";
     self.extendRight.accessibilityLabel = @"向后扩选一个词";
-    UIStackView *expand = [[UIStackView alloc] initWithArrangedSubviews:@[self.extendLeft, self.extendRight]];
-    expand.translatesAutoresizingMaskIntoConstraints = NO;
-    expand.distribution = UIStackViewDistributionFillEqually;
-    expand.spacing = 8;
-    [card addSubview:expand];
+    for (UIButton *ext in @[self.extendLeft, self.extendRight]) {
+        ext.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+        ext.titleLabel.adjustsFontSizeToFitWidth = YES;
+        ext.titleLabel.minimumScaleFactor = 0.8;
+        ext.layer.cornerRadius = 6;
+        ext.layer.borderWidth = 0.5;
+        ext.clipsToBounds = YES;
+    }
+    self.lookupExtendLeftWidth = [self.extendLeft.widthAnchor constraintEqualToConstant:72];
+    self.lookupExtendRightWidth = [self.extendRight.widthAnchor constraintEqualToConstant:72];
+    self.lookupExtendLeftWidth.active = YES;
+    self.lookupExtendRightWidth.active = YES;
+
+    UIStackView *expandRow = [[UIStackView alloc] init];
+    expandRow.distribution = UIStackViewDistributionFillEqually;
+    expandRow.spacing = 6;
+    self.lookupExpandRowHeight = [expandRow.heightAnchor constraintEqualToConstant:30];
 
     UIStackView *ratings = [[UIStackView alloc] initWithFrame:CGRectZero];
-    ratings.translatesAutoresizingMaskIntoConstraints = NO;
     ratings.distribution = UIStackViewDistributionFillEqually;
-    ratings.spacing = 8;
+    ratings.spacing = 6;
     NSArray *grades = WDRatings();
     for (NSUInteger n = 0; n < grades.count; ++n) {
         UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
         button.tag = (NSInteger)n;
         button.enabled = self.storage.canSaveState;
-        button.titleLabel.font = [UIFont boldSystemFontOfSize:17];
-        [button setTitle:[@"✓ " stringByAppendingString:grades[n]] forState:UIControlStateSelected];
+        button.titleLabel.font = [UIFont boldSystemFontOfSize:16];
+        button.titleLabel.adjustsFontSizeToFitWidth = YES;
+        button.titleLabel.minimumScaleFactor = 0.75;
+        button.layer.cornerRadius = 6;
+        button.layer.borderWidth = 0.5;
+        button.clipsToBounds = YES;
+        [button setTitle:[@"✓" stringByAppendingString:grades[n]] forState:UIControlStateSelected];
         button.accessibilityLabel = [@"评级 " stringByAppendingString:grades[n]];
         button.accessibilityIdentifier = [@"wd.rating." stringByAppendingString:grades[n]];
         [button setTitle:grades[n] forState:UIControlStateNormal];
         [button addTarget:self action:@selector(rateWord:) forControlEvents:UIControlEventTouchUpInside];
         [ratings addArrangedSubview:button];
     }
-    [card addSubview:ratings];
+    self.lookupRatingsHeight = [ratings.heightAnchor constraintEqualToConstant:38];
+
+    UIStackView *bottomBar = [[UIStackView alloc] initWithArrangedSubviews:@[self.extendLeft, ratings, self.extendRight]];
+    bottomBar.axis = UILayoutConstraintAxisHorizontal;
+    bottomBar.alignment = UIStackViewAlignmentFill;
+    bottomBar.spacing = 6;
+    self.lookupBottomHeight = [bottomBar.heightAnchor constraintEqualToConstant:42];
+    self.lookupBottomHeight.active = YES;
+
+    UIStackView *contentStack = [[UIStackView alloc] initWithArrangedSubviews:@[
+        headerRow, compactSpeechRow, self.lookupTabs, excerpt, rating, definition, bottomBar
+    ]];
+    contentStack.translatesAutoresizingMaskIntoConstraints = NO;
+    contentStack.axis = UILayoutConstraintAxisVertical;
+    contentStack.alignment = UIStackViewAlignmentFill;
+    contentStack.spacing = 4;
+    [card addSubview:contentStack];
     [self.view addSubview:card];
+
     self.lookupCard = card;
+    self.lookupTopBorder = topBorder;
+    self.lookupHeaderRow = headerRow;
+    self.lookupTitleRow = titleRow;
+    self.lookupHeaderControls = headerControls;
+    self.lookupCompactSpeechRow = compactSpeechRow;
+    self.lookupBottomBar = bottomBar;
+    self.lookupExpandRow = expandRow;
     self.lookupWord = word;
     self.lookupRank = rank;
+    self.lookupSourceBadge = sourceBadge;
     self.lookupExcerpt = excerpt;
+    self.lookupFontMinus = fontMinus;
+    self.lookupFontPlus = fontPlus;
+    self.lookupExpandButton = expandBtn;
+    self.lookupCloseButton = close;
     self.lookupRatings = ratings;
     self.lookupDefinition = definition;
     self.lookupRating = rating;
-    [card.bottomAnchor constraintEqualToAnchor:self.reader.bottomAnchor].active = YES;
-    NSLayoutConstraint *height = [card.heightAnchor constraintEqualToAnchor:self.reader.heightAnchor multiplier:0.42];
-    height.priority = UILayoutPriorityDefaultHigh;
-    height.active = YES;
+
+    self.lookupCardHeight = [card.heightAnchor constraintEqualToConstant:420];
+    self.lookupCardHeight.priority = UILayoutPriorityDefaultHigh;
+    self.lookupCardHeight.active = YES;
     [NSLayoutConstraint activateConstraints:@[
+        [card.bottomAnchor constraintEqualToAnchor:self.reader.bottomAnchor],
         [card.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [card.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [card.heightAnchor constraintGreaterThanOrEqualToConstant:380],
-        [card.topAnchor constraintGreaterThanOrEqualToAnchor:self.topLayoutGuide.bottomAnchor],
-        [word.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:18],
-        [word.trailingAnchor constraintLessThanOrEqualToAnchor:rank.leadingAnchor constant:-12],
-        [rank.trailingAnchor constraintEqualToAnchor:close.leadingAnchor constant:-8],
-        [rank.centerYAnchor constraintEqualToAnchor:close.centerYAnchor],
-        [rank.heightAnchor constraintEqualToConstant:26],
-        [word.centerYAnchor constraintEqualToAnchor:close.centerYAnchor],
-        [close.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-10],
-        [close.topAnchor constraintEqualToAnchor:card.topAnchor constant:4],
-        [close.widthAnchor constraintGreaterThanOrEqualToConstant:44],
-        [close.heightAnchor constraintEqualToConstant:44],
-        [excerpt.topAnchor constraintEqualToAnchor:close.bottomAnchor constant:2],
-        [excerpt.leadingAnchor constraintEqualToAnchor:word.leadingAnchor],
-        [excerpt.trailingAnchor constraintEqualToAnchor:definition.trailingAnchor],
-        [self.speech.topAnchor constraintEqualToAnchor:excerpt.bottomAnchor constant:2],
-        [self.speech.leadingAnchor constraintEqualToAnchor:word.leadingAnchor],
-        [self.speech.trailingAnchor constraintEqualToAnchor:definition.trailingAnchor],
-        [self.lookupTabs.topAnchor constraintEqualToAnchor:self.speech.bottomAnchor constant:2],
-        [self.lookupTabs.leadingAnchor constraintEqualToAnchor:word.leadingAnchor],
-        [self.lookupTabs.trailingAnchor constraintEqualToAnchor:definition.trailingAnchor],
-        self.lookupTabHeight,
-        [definition.topAnchor constraintEqualToAnchor:self.lookupTabs.bottomAnchor constant:6],
-        [definition.leadingAnchor constraintEqualToAnchor:word.leadingAnchor],
-        [definition.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-18],
-        [expand.topAnchor constraintEqualToAnchor:definition.bottomAnchor constant:2],
-        [expand.trailingAnchor constraintEqualToAnchor:definition.trailingAnchor],
-        [expand.heightAnchor constraintEqualToConstant:44],
-        [expand.widthAnchor constraintEqualToConstant:164],
-        [rating.centerYAnchor constraintEqualToAnchor:expand.centerYAnchor],
-        [rating.leadingAnchor constraintEqualToAnchor:word.leadingAnchor],
-        [rating.trailingAnchor constraintEqualToAnchor:expand.leadingAnchor constant:-4],
-        [ratings.topAnchor constraintEqualToAnchor:expand.bottomAnchor constant:2],
-        [ratings.leadingAnchor constraintEqualToAnchor:word.leadingAnchor],
-        [ratings.trailingAnchor constraintEqualToAnchor:definition.trailingAnchor],
-        [ratings.heightAnchor constraintEqualToConstant:44],
-        [ratings.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-8]
+        [card.topAnchor constraintGreaterThanOrEqualToAnchor:self.topLayoutGuide.bottomAnchor constant:8],
+        [topBorder.topAnchor constraintEqualToAnchor:card.topAnchor],
+        [topBorder.leadingAnchor constraintEqualToAnchor:card.leadingAnchor],
+        [topBorder.trailingAnchor constraintEqualToAnchor:card.trailingAnchor],
+        [topBorder.heightAnchor constraintEqualToConstant:1],
+        [contentStack.topAnchor constraintEqualToAnchor:topBorder.bottomAnchor constant:6],
+        [contentStack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16],
+        [contentStack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
+        [contentStack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-8]
     ]];
+    [self updateLookupFontButtons];
+    [self updateLookupExpandButton];
+}
+
+- (void)updateLookupShadowPath {
+    if (!self.lookupCard || self.lookupCard.hidden || CGRectIsEmpty(self.lookupCard.bounds)) return;
+    self.lookupCard.layer.shadowPath = [UIBezierPath bezierPathWithRect:self.lookupCard.bounds].CGPath;
+}
+
+- (void)updateLookupCardHeight {
+    CGFloat readerH = CGRectGetHeight(self.reader.bounds);
+    if (readerH <= 0) return;
+    CGFloat target;
+    if (self.lookupExpanded) {
+        target = MIN(readerH - 20.0, MAX(560.0, floor(readerH * 0.78)));
+    } else {
+        CGFloat minDefault = self.lookupCompactMode ? 430.0 : 420.0;
+        target = MIN(floor(readerH * 0.85), MAX(minDefault, floor(readerH * 0.48)));
+    }
+    if (target > readerH - 12.0) target = MAX(240.0, readerH - 12.0);
+    if (fabs(self.lookupCardHeight.constant - target) > 0.5) {
+        self.lookupCardHeight.constant = target;
+    }
+}
+
+- (void)updateLookupLayoutForWidth:(CGFloat)width {
+    if (!self.lookupCard || width <= 0) return;
+    BOOL compact = width < 640.0;
+    if (self.lookupLayoutInitialized && compact == self.lookupCompactMode) return;
+    self.lookupLayoutInitialized = YES;
+    self.lookupCompactMode = compact;
+
+    [self.lookupHeaderControls removeArrangedSubview:self.speech];
+    [self.lookupCompactSpeechRow removeArrangedSubview:self.speech];
+    [self.speech removeFromSuperview];
+
+    [self.lookupTitleRow removeArrangedSubview:self.lookupSourceBadge];
+    [self.lookupCompactSpeechRow removeArrangedSubview:self.lookupSourceBadge];
+    [self.lookupSourceBadge removeFromSuperview];
+
+    for (UIView *v in [self.lookupBottomBar.arrangedSubviews copy]) {
+        [self.lookupBottomBar removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+    for (UIView *v in [self.lookupExpandRow.arrangedSubviews copy]) {
+        [self.lookupExpandRow removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+
+    if (compact) {
+        self.lookupHeaderHeight.constant = 36;
+        self.lookupWord.font = [UIFont boldSystemFontOfSize:18];
+        [self.lookupCompactSpeechRow addArrangedSubview:self.speech];
+        [self.lookupCompactSpeechRow addArrangedSubview:self.lookupSourceBadge];
+        self.lookupCompactSpeechHeight.active = YES;
+        self.lookupCompactSpeechRow.hidden = NO;
+
+        [self.lookupExpandRow addArrangedSubview:self.extendLeft];
+        [self.lookupExpandRow addArrangedSubview:self.extendRight];
+        self.lookupBottomBar.axis = UILayoutConstraintAxisVertical;
+        self.lookupBottomBar.spacing = 4;
+        self.lookupBottomHeight.active = NO;
+        self.lookupExtendLeftWidth.active = NO;
+        self.lookupExtendRightWidth.active = NO;
+        self.lookupExpandRowHeight.active = YES;
+        self.lookupRatingsHeight.active = YES;
+        self.lookupRatings.spacing = 4;
+        [self.lookupBottomBar addArrangedSubview:self.lookupExpandRow];
+        [self.lookupBottomBar addArrangedSubview:self.lookupRatings];
+    } else {
+        self.lookupHeaderHeight.constant = 40;
+        self.lookupWord.font = [UIFont boldSystemFontOfSize:20];
+        [self.lookupTitleRow addArrangedSubview:self.lookupSourceBadge];
+        [self.lookupHeaderControls insertArrangedSubview:self.speech atIndex:0];
+        self.lookupCompactSpeechHeight.active = NO;
+        self.lookupCompactSpeechRow.hidden = YES;
+
+        self.lookupExpandRowHeight.active = NO;
+        self.lookupRatingsHeight.active = NO;
+        self.lookupBottomBar.axis = UILayoutConstraintAxisHorizontal;
+        self.lookupBottomBar.spacing = 6;
+        self.lookupRatings.spacing = 6;
+        [self.lookupBottomBar addArrangedSubview:self.extendLeft];
+        [self.lookupBottomBar addArrangedSubview:self.lookupRatings];
+        [self.lookupBottomBar addArrangedSubview:self.extendRight];
+        self.lookupExtendLeftWidth.active = YES;
+        self.lookupExtendRightWidth.active = YES;
+        self.lookupBottomHeight.active = YES;
+    }
+}
+
+- (void)updateLookupFontButtons {
+    self.lookupFontMinus.enabled = self.lookupFontSize > 14;
+    self.lookupFontPlus.enabled = self.lookupFontSize < 26;
+    NSString *value = [NSString stringWithFormat:@"当前 %ld pt", (long)self.lookupFontSize];
+    self.lookupFontMinus.accessibilityValue = value;
+    self.lookupFontPlus.accessibilityValue = value;
+}
+
+- (void)decreaseLookupFont { [self adjustLookupFontSize:-1]; }
+- (void)increaseLookupFont { [self adjustLookupFontSize:1]; }
+
+- (void)adjustLookupFontSize:(NSInteger)delta {
+    NSInteger next = MIN(26, MAX(14, self.lookupFontSize + delta));
+    if (next == self.lookupFontSize) return;
+    self.lookupFontSize = next;
+    [[NSUserDefaults standardUserDefaults] setInteger:next forKey:@"wd.lookup.fontSize"];
+    [self updateLookupFontButtons];
+    if (!self.lookupCard.hidden) {
+        [self presentDefinitionAtIndex:self.lookupTabIndex preservingOffset:YES offset:self.lookupDefinition.contentOffset];
+    }
+    UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification,
+        [NSString stringWithFormat:@"查词字号 %ld pt", (long)next]);
+}
+
+- (void)updateLookupExpandButton {
+    NSString *title = self.lookupExpanded ? @"收起" : @"展开";
+    [self.lookupExpandButton setTitle:title forState:UIControlStateNormal];
+    self.lookupExpandButton.accessibilityLabel = self.lookupExpanded ? @"收起查词卡" : @"展开查词卡";
+    self.lookupExpandButton.accessibilityValue = self.lookupExpanded ? @"大屏高度" : @"默认高度";
+}
+
+- (void)toggleLookupExpanded {
+    self.lookupExpanded = !self.lookupExpanded;
+    [self updateLookupExpandButton];
+    [self updateLookupCardHeight];
+    [self.view setNeedsLayout];
+    __weak WDReaderViewController *weakSelf = self;
+    [UIView animateWithDuration:0.22 animations:^{
+        [weakSelf.view layoutIfNeeded];
+        [weakSelf updateLookupShadowPath];
+    } completion:^(BOOL finished) {
+        (void)finished;
+        [weakSelf updateLookupShadowPath];
+    }];
+}
+
+- (void)toggleExcerptExpanded {
+    self.lookupExcerptExpanded = !self.lookupExcerptExpanded;
+    self.lookupExcerpt.numberOfLines = self.lookupExcerptExpanded ? 3 : 1;
+    self.lookupExcerpt.accessibilityHint = self.lookupExcerptExpanded ? @"轻点收起原句" : @"轻点展开完整原句";
+    [self.lookupCard layoutIfNeeded];
+    [self updateLookupShadowPath];
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture shouldReceiveTouch:(UITouch *)touch {
@@ -1271,6 +1617,18 @@ static NSString *WDDefinition(NSDictionary *entry) {
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    WDApplyNavigationBarTheme(self.navigationController.navigationBar, self.theme);
+    [self setNeedsStatusBarAppearanceUpdate];
+    [self.navigationController setNeedsStatusBarAppearanceUpdate];
+    NSInteger lookupSize = [[NSUserDefaults standardUserDefaults] integerForKey:@"wd.lookup.fontSize"];
+    if (lookupSize < 14 || lookupSize > 26) lookupSize = 17;
+    if (lookupSize != self.lookupFontSize) {
+        self.lookupFontSize = lookupSize;
+        [self updateLookupFontButtons];
+        if (!self.lookupCard.hidden) {
+            [self presentDefinitionAtIndex:self.lookupTabIndex preservingOffset:YES offset:self.lookupDefinition.contentOffset];
+        }
+    }
     // A rating can change outside this reader (e.g. a vocabulary review).
     self.phraseHighlights = nil;
     self.preparedRange = NSMakeRange(0, 0);
@@ -1495,13 +1853,49 @@ static NSString *WDDefinition(NSDictionary *entry) {
 }
 
 - (void)refreshLookupColors {
+    BOOL night = self.theme == 2;
+    BOOL pureWhite = self.theme == 1;
     UIColor *accent = self.lookupCard.tintColor;
-    UIColor *soft = [accent colorWithAlphaComponent:0.12];
+    UIColor *soft = [accent colorWithAlphaComponent:night ? 0.18 : 0.11];
+    UIColor *btnBg = night ? WDSettingsColor(@"#2A333D") :
+        pureWhite ? WDSettingsColor(@"#E8EDF3") : WDSettingsColor(@"#EFEBE2");
+    UIColor *btnBorder = night ? WDSettingsColor(@"#475569") :
+        pureWhite ? WDSettingsColor(@"#CBD5E1") : WDSettingsColor(@"#D6CFC2");
+    UIColor *metaInk = night ? WDSettingsColor(@"#94A3B8") : WDSettingsColor(@"#475569");
+    UIColor *subtleBg = night ? WDSettingsColor(@"#26303B") :
+        pureWhite ? WDSettingsColor(@"#FFFFFF") : WDSettingsColor(@"#F5F1E8");
+
     self.lookupRank.textColor = accent;
     self.lookupRank.backgroundColor = soft;
-    self.lookupExcerpt.textColor = self.lookupWord.textColor;
+    self.lookupSourceBadge.textColor = metaInk;
+    self.lookupSourceBadge.backgroundColor = subtleBg;
+    self.lookupSourceBadge.layer.borderColor = btnBorder.CGColor;
+    self.lookupExcerpt.textColor = night ? WDSettingsColor(@"#CBD5E1") : WDSettingsColor(@"#334155");
+
+    for (UIButton *tool in @[self.lookupFontMinus, self.lookupFontPlus, self.lookupExpandButton, self.lookupCloseButton]) {
+        tool.backgroundColor = subtleBg;
+        tool.layer.borderColor = btnBorder.CGColor;
+        [tool setTitleColor:accent forState:UIControlStateNormal];
+        [tool setTitleColor:[metaInk colorWithAlphaComponent:0.5] forState:UIControlStateDisabled];
+    }
+    for (UIView *sub in self.speech.arrangedSubviews) {
+        if ([sub isKindOfClass:[UIButton class]]) {
+            UIButton *btn = (UIButton *)sub;
+            btn.backgroundColor = subtleBg;
+            btn.layer.borderColor = btnBorder.CGColor;
+            [btn setTitleColor:accent forState:UIControlStateNormal];
+            [btn setTitleColor:[metaInk colorWithAlphaComponent:0.5] forState:UIControlStateDisabled];
+        }
+    }
+    for (UIButton *ext in @[self.extendLeft, self.extendRight]) {
+        ext.backgroundColor = subtleBg;
+        ext.layer.borderColor = btnBorder.CGColor;
+        [ext setTitleColor:accent forState:UIControlStateNormal];
+        [ext setTitleColor:[metaInk colorWithAlphaComponent:0.45] forState:UIControlStateDisabled];
+    }
     for (UIButton *button in self.lookupRatings.arrangedSubviews) {
-        button.backgroundColor = button.selected ? accent : soft;
+        button.backgroundColor = button.selected ? accent : btnBg;
+        button.layer.borderColor = (button.selected ? accent : btnBorder).CGColor;
         [button setTitleColor:accent forState:UIControlStateNormal];
         [button setTitleColor:self.lookupCard.backgroundColor forState:UIControlStateSelected];
         [button setTitleColor:self.lookupCard.backgroundColor forState:UIControlStateSelected | UIControlStateHighlighted];
@@ -1553,14 +1947,17 @@ static NSString *WDDefinition(NSDictionary *entry) {
     BOOL mapped = self.lookupWordCount == 1 && saveKey.length && ![saveKey isEqualToString:self.lookupKey];
     if (!self.storage.canSaveState) {
         self.lookupRating.text = @"只读 · 不会写入学习记录";
+        self.lookupRating.hidden = NO;
     } else if (rating.length) {
         self.lookupRating.text = mapped ?
             [NSString stringWithFormat:@"当前熟悉度：%@（原形 %@）", rating, saveKey] :
             [@"当前熟悉度：" stringByAppendingString:rating];
+        self.lookupRating.hidden = !mapped;
     } else {
         self.lookupRating.text = mapped ?
             [NSString stringWithFormat:@"选择评级（存入原形 %@）", saveKey] :
             @"选择评级（1–5 / w / i）";
+        self.lookupRating.hidden = !mapped;
     }
 }
 
@@ -1589,8 +1986,8 @@ static NSString *WDDefinition(NSDictionary *entry) {
     NSString *excerpt = [NSString stringWithFormat:@"%@%@%@", prefix, [text substringWithRange:clip], suffix];
     NSRange hit = NSMakeRange(prefix.length + range.location - clip.location, range.length);
     NSMutableAttributedString *line = [[NSMutableAttributedString alloc] initWithString:excerpt
-        attributes:@{NSFontAttributeName:[UIFont systemFontOfSize:16]}];
-    [line addAttributes:@{NSFontAttributeName:[UIFont boldSystemFontOfSize:16],
+        attributes:@{NSFontAttributeName:[UIFont systemFontOfSize:14]}];
+    [line addAttributes:@{NSFontAttributeName:[UIFont boldSystemFontOfSize:14],
         NSBackgroundColorAttributeName:[UIColor colorWithRed:1 green:0.72 blue:0.12 alpha:0.38],
         NSUnderlineStyleAttributeName:@(NSUnderlineStyleSingle)} range:hit];
     self.lookupExcerpt.attributedText = line;
@@ -1610,6 +2007,7 @@ static NSString *WDDefinition(NSDictionary *entry) {
     if (![self.storage saveRating:rating forWord:key contextSentence:context
                         chapterID:chapterID.integerValue charOffset:range.location]) {
         self.lookupRating.text = @"熟悉度未保存，原评级不变。";
+        self.lookupRating.hidden = NO;
         return;
     }
     // Clear cached summaries so all inflected forms sharing this lemma update immediately.
@@ -1634,12 +2032,21 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.lookupKey = nil;
     self.lookupWordCount = 0;
     self.lookupCard.hidden = YES;
+    self.lookupExpanded = NO;
+    self.lookupExcerptExpanded = NO;
+    self.lookupExcerpt.numberOfLines = 1;
+    self.lookupExcerpt.accessibilityHint = @"轻点展开完整原句";
+    [self updateLookupExpandButton];
     self.lookupEntries = nil;
+    self.lookupTabHeight.constant = 0;
+    self.lookupTabs.hidden = YES;
+    self.lookupSourceBadge.hidden = YES;
     [self.lookupTabs displayEntries:@[] target:self action:@selector(switchDictionary:)];
     self.lookupDefinition.text = @"";
     self.lookupDefinition.accessibilityValue = nil;
     self.lookupExcerpt.attributedText = nil;
     self.lookupExcerpt.accessibilityLabel = nil;
+    self.lookupRating.hidden = YES;
     self.lookupSentence = NSMakeRange(0, 0);
 }
 
@@ -1686,8 +2093,10 @@ static NSString *WDDefinition(NSDictionary *entry) {
     [self showLookup:key range:range count:1 startedAt:started];
     // Count just this explicit word tap, never cache fills, phrase expansion,
     // dictionary tab switches, appearance changes, playback or ratings.
-    if (self.storage.canSaveState && WDHasASCIILetter(key) && ![self.storage recordLookupForWord:key])
+    if (self.storage.canSaveState && WDHasASCIILetter(key) && ![self.storage recordLookupForWord:key]) {
         self.lookupRating.text = @"本次查词次数未保存";
+        self.lookupRating.hidden = NO;
+    }
 }
 
 - (void)extendLookup:(UIButton *)button {
@@ -1719,8 +2128,20 @@ static NSString *WDDefinition(NSDictionary *entry) {
     for (NSDictionary *entry in definitions)
         if (count == 1 || [entry[@"headword"] isEqualToString:key]) [matches addObject:entry];
     self.lookupEntries = matches;
-    self.lookupTabHeight.constant = matches.count ? 44 : 0;
+    BOOL multiDict = matches.count > 1;
+    self.lookupTabHeight.constant = multiDict ? 34 : 0;
     [self.lookupTabs displayEntries:matches target:self action:@selector(switchDictionary:)];
+    self.lookupTabs.hidden = !multiDict;
+    if (matches.count == 1) {
+        NSString *dictTitle = matches[0][@"dictionaryTitle"] ?: @"本书词典";
+        self.lookupSourceBadge.text = [NSString stringWithFormat:@" %@ ", dictTitle];
+        self.lookupSourceBadge.accessibilityLabel = [@"查词来源，" stringByAppendingString:dictTitle];
+        self.lookupSourceBadge.hidden = NO;
+    } else {
+        self.lookupSourceBadge.text = @"";
+        self.lookupSourceBadge.accessibilityLabel = nil;
+        self.lookupSourceBadge.hidden = YES;
+    }
     [self presentDefinitionAtIndex:0];
     [self showLookupContext:range];
     self.extendLeft.enabled = count < WDMaxPhraseWords &&
@@ -1728,7 +2149,11 @@ static NSString *WDDefinition(NSDictionary *entry) {
     self.extendRight.enabled = count < WDMaxPhraseWords &&
         WDNeighbor(self.chapterLayout.text, self.lookupSentence, range, NO).length > 0;
     [self updateRatingLabel:[self currentLookupRating]];
+    [self updateLookupLayoutForWidth:CGRectGetWidth(self.view.bounds)];
+    [self updateLookupCardHeight];
     self.lookupCard.hidden = NO;
+    [self.lookupCard layoutIfNeeded];
+    [self updateLookupShadowPath];
     [WDBenchLogger logEvent:@"lookup" startedAt:started];
     UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, self.lookupWord);
 }
@@ -1744,6 +2169,10 @@ static NSString *WDDefinition(NSDictionary *entry) {
 // Switching source only changes the definition, lemma and frequency. The
 // selected word, original UTF-16 range, sentence and rating always stay put.
 - (void)presentDefinitionAtIndex:(NSUInteger)index {
+    [self presentDefinitionAtIndex:index preservingOffset:NO offset:CGPointZero];
+}
+
+- (void)presentDefinitionAtIndex:(NSUInteger)index preservingOffset:(BOOL)preserve offset:(CGPoint)offset {
     self.lookupTabIndex = index;
     [self.lookupTabs selectTabAtIndex:index];
     NSDictionary *entry = index < self.lookupEntries.count ? self.lookupEntries[index] : nil;
@@ -1759,17 +2188,26 @@ static NSString *WDDefinition(NSDictionary *entry) {
     NSNumber *rank = standaloneRank ?: entry[@"freq_rank"];
     BOOL ranked = [rank isKindOfClass:[NSNumber class]] && rank.integerValue > 0;
     self.lookupRank.hidden = !ranked;
-    self.lookupRank.text = ranked ? [NSString stringWithFormat:@"  词频 #%@  ", rank] : @"";
+    self.lookupRank.text = ranked ? [NSString stringWithFormat:@" 词频 #%@ ", rank] : @"";
     self.lookupRank.accessibilityLabel = ranked ? [NSString stringWithFormat:@"词频排名 %@", rank] : nil;
     NSString *text = self.lookupWordCount > 1 && !entry ?
         @"词典未收录此短语。可参考上方原句，直接标记。" : WDDefinition(entry);
-    UIColor *ink = self.lookupWord.textColor, *accent = self.lookupCard.tintColor;
-    NSAttributedString *formatted = WDStyledDefinition(text, [entry[@"detail_text"] length] > 0, ink, accent);
+    CGFloat defFontSize = (CGFloat)self.lookupFontSize;
+    UIColor *ink = self.lookupDefinition.textColor ?: self.lookupWord.textColor;
+    UIColor *accent = self.lookupCard.tintColor;
+    self.lookupDefinition.font = [UIFont systemFontOfSize:defFontSize];
+    NSAttributedString *formatted = WDStyledDefinitionWithFontSize(text, [entry[@"detail_text"] length] > 0, defFontSize, ink, accent);
     NSString *brief = entry[@"brief_zh"];
-    self.lookupDefinition.attributedText = formatted ?: WDStyledDefinition(
-        brief.length ? brief : @"暂无可显示的释义，可直接标记。", NO, ink, accent);
+    self.lookupDefinition.attributedText = formatted ?: WDStyledDefinitionWithFontSize(
+        brief.length ? brief : @"暂无可显示的释义，可直接标记。", NO, defFontSize, ink, accent);
     self.lookupDefinition.accessibilityValue = self.lookupDefinition.text;
-    [self.lookupDefinition setContentOffset:CGPointZero animated:NO];
+    if (preserve) {
+        [self.lookupDefinition layoutIfNeeded];
+        CGFloat maxOffset = MAX(0, self.lookupDefinition.contentSize.height - CGRectGetHeight(self.lookupDefinition.bounds));
+        [self.lookupDefinition setContentOffset:CGPointMake(0, MIN(MAX(0, offset.y), maxOffset)) animated:NO];
+    } else {
+        [self.lookupDefinition setContentOffset:CGPointZero animated:NO];
+    }
 }
 
 @end

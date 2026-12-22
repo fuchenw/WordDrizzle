@@ -1,3 +1,4 @@
+#import "AppDelegate.h"
 #import "WDStatsViewController.h"
 #import "WDStorage.h"
 #import <QuartzCore/QuartzCore.h>
@@ -66,14 +67,10 @@ static NSInteger WDIndexAtPoint(CGPoint p, CGRect plot, NSInteger count, BOOL he
 - (instancetype)initWithChart:(WDChart)kind night:(BOOL)night {
     if ((self = [super initWithFrame:CGRectZero])) {
         _kind = kind;
-        _ink = WDColor(night ? 0xF8FAFC : 0x111827);
-        _subtle = WDColor(night ? 0xCBD5E1 : 0x475569);
-        _rule = WDColor(night ? 0x475569 : 0xE2E8F0);
         self.contentMode = UIViewContentModeRedraw;
-        self.backgroundColor = WDColor(night ? 0x1F2937 : 0xFFFFFF);
         self.layer.cornerRadius = 12;
         self.layer.borderWidth = 1.0 / UIScreen.mainScreen.scale;
-        self.layer.borderColor = _rule.CGColor;
+        [self applyTheme:night];
         self.isAccessibilityElement = YES;
         self.accessibilityIdentifier = @[@"wd.stats.overview", @"wd.stats.trend", @"wd.stats.distribution", @"wd.stats.activity"][kind];
         self.accessibilityLabel = @[@"学习概览", @"词汇掌握变化", @"当前评级分布", @"近十二周阅读活跃度"][kind];
@@ -84,6 +81,16 @@ static NSInteger WDIndexAtPoint(CGPoint p, CGRect plot, NSInteger count, BOOL he
         }
     }
     return self;
+}
+
+- (void)applyTheme:(BOOL)night {
+    self.ink = WDColor(night ? 0xF8FAFC : 0x111827);
+    self.subtle = WDColor(night ? 0xCBD5E1 : 0x475569);
+    self.rule = WDColor(night ? 0x475569 : 0xE2E8F0);
+    self.backgroundColor = WDColor(night ? 0x1F2937 : 0xFFFFFF);
+    self.layer.borderColor = self.rule.CGColor;
+    if (self.kind == WDRing) [self setNeedsLayout];
+    [self setNeedsDisplay];
 }
 
 - (NSArray *)overviewValues {
@@ -305,6 +312,7 @@ static NSInteger WDIndexAtPoint(CGPoint p, CGRect plot, NSInteger count, BOOL he
 @property (nonatomic, strong) UISegmentedControl *period;
 @property (nonatomic, copy) NSArray<WDStatsCard *> *cards;
 @property (nonatomic) NSUInteger generation;
+@property (nonatomic) BOOL night;
 @end
 
 @implementation WDStatsViewController
@@ -355,8 +363,28 @@ static NSInteger WDIndexAtPoint(CGPoint p, CGRect plot, NSInteger count, BOOL he
         [self.scroll addSubview:card];
     }
     self.cards = cards;
+    [self applyTheme];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(dayChanged:)
         name:UIApplicationSignificantTimeChangeNotification object:nil];
+}
+
+- (UIStatusBarStyle)preferredStatusBarStyle {
+    return self.night ? UIStatusBarStyleLightContent : UIStatusBarStyleDefault;
+}
+
+- (void)applyTheme {
+    NSInteger theme = WDCurrentReaderTheme();
+    BOOL night = (theme == 2);
+    self.night = night;
+    self.view.backgroundColor = WDColor(night ? 0x111827 : theme == 1 ? 0xF9FAFB : 0xF5F0E6);
+    self.view.tintColor = WDColor(night ? 0x93C5FD : 0x2563EB);
+    self.scroll.backgroundColor = self.view.backgroundColor;
+    self.notice.textColor = WDColor(night ? 0xF8FAFC : 0x111827);
+    self.period.tintColor = self.view.tintColor;
+    for (WDStatsCard *card in self.cards) [card applyTheme:night];
+    WDApplyNavigationBarTheme(self.navigationController.navigationBar, theme);
+    [self setNeedsStatusBarAppearanceUpdate];
+    [self.navigationController setNeedsStatusBarAppearanceUpdate];
 }
 
 - (void)dealloc {
@@ -369,6 +397,7 @@ static NSInteger WDIndexAtPoint(CGPoint p, CGRect plot, NSInteger count, BOOL he
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    [self applyTheme];
     [self refresh];
 }
 

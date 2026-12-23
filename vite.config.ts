@@ -15,7 +15,7 @@ export default defineConfig({
     name: 'local-dictionary-preview',
     configurePreviewServer(server) {
       // Preview serves dist only. Expose just the local lookup files, never personal exports.
-      const files = new Set(['data/coca20000.json', ...AVAILABLE_STARDICTS.flatMap(
+      const files = new Set(['data/frequency.json', 'data/coca20000.json', ...AVAILABLE_STARDICTS.flatMap(
         d => ['idx', 'dict'].map(ext => d.folder + '/' + d.baseName + '.' + ext)
       )]);
       server.middlewares.use('/public', (req, res) => {

@@ -1,4 +1,5 @@
 import { contextNodes } from './context';
+import { FrequencyTable, resolveWordLevel } from './dictionary';
 import { resolveLemma } from './lemmatizer';
 import { DictEntry, KnownWordsMap, KnownWordStatus, WordLevel } from '../types';
 
@@ -71,10 +72,13 @@ export const applyWordDecoration = (
   ruby: HTMLElement,
   status: KnownWordStatus | undefined,
   entry: DictEntry | undefined,
-  userLevel: WordLevel,
-  mode = 1
+  userLevel: WordLevel | -1,
+  mode = 1,
+  frequencyTable?: FrequencyTable | null
 ) => {
-  const level = !status && entry && entry.level > userLevel ? String(entry.level) : '';
+  const surface = ruby.dataset.surface || ruby.dataset.word || '';
+  const resolvedLevel = !status ? resolveWordLevel(surface, entry, frequencyTable) : undefined;
+  const level = !status && resolvedLevel !== undefined && resolvedLevel > userLevel ? String(resolvedLevel) : '';
   ruby.className = 'dialect-word' + (status ? ' known-' + status : level ? ' level-' + level : '');
   ruby.dataset.level = level;
   ruby.dataset.knownStatus = status || '';
@@ -102,11 +106,12 @@ export const applyWordDecoration = (
 export const processNode = async (
   node: Node,
   knownWords: KnownWordsMap,
-  userLevel: WordLevel,
+  userLevel: WordLevel | -1,
   doc: Document,
   dictionary: Record<string, DictEntry>,
-  onWordClick: (word: string, rect: DOMRect, context: string) => void,
-  mode = 1
+  onWordClick: (word: string, rect: DOMRect, context: string, surface?: string) => void,
+  mode = 1,
+  frequencyTable?: FrequencyTable | null
 ) => {
   const treeWalker = doc.createTreeWalker(node, NodeFilter.SHOW_TEXT);
   const nodesToReplace: { textNode: Text; words: string[] }[] = [];
@@ -131,7 +136,7 @@ export const processNode = async (
     event.preventDefault();
     event.stopPropagation();
     const rb = ruby.firstElementChild as HTMLElement;
-    onWordClick(ruby.dataset.word, ruby.getBoundingClientRect(), extractSentenceContext(doc, ruby, rb));
+    onWordClick(ruby.dataset.word, ruby.getBoundingClientRect(), extractSentenceContext(doc, ruby, rb), ruby.dataset.surface);
   });
   let start = performance.now();
   for (const { textNode, words } of nodesToReplace) {
@@ -153,6 +158,7 @@ export const processNode = async (
 
       const ruby = doc.createElement('ruby');
       ruby.dataset.word = cleanWord;
+      ruby.dataset.surface = segment.toLowerCase();
       ruby.style.cursor = 'pointer';
       ruby.style.transition = 'all 0.2s';
 
@@ -162,7 +168,7 @@ export const processNode = async (
 
       ruby.appendChild(rb);
 
-      applyWordDecoration(ruby, knownStatus, dictEntry, userLevel, mode);
+      applyWordDecoration(ruby, knownStatus, dictEntry, userLevel, mode, frequencyTable);
 
       fragment.appendChild(ruby);
     }

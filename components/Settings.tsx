@@ -22,7 +22,7 @@ import { getStarDictStatus, getStarDictStatusMessage } from '../services/stardic
 import Button from './Button';
 import { Book, HighlightPalette, UserSettings, VocabWord, WordLevel, WordStatus } from '../types';
 
-const FREQUENCY_LEVEL_LABELS = ['1', '2', '3', '4', '5'];
+const FREQUENCY_LEVEL_LABELS = ['1–3k', '3–6k', '6–10k', '10–20k', '20k+ / unlisted'];
 const WORDBOOK_LEVEL_LABELS = ['1', '2', '3', '4', '5', 'w', 'i'];
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
@@ -457,11 +457,12 @@ const Settings: React.FC = () => {
   };
 
   const levelOptions = [
-    { value: WordLevel.Foundational, label: 'Foundational (0-2k)' },
-    { value: WordLevel.Intermediate, label: 'Intermediate (2-5k)' },
-    { value: WordLevel.Advanced, label: 'Advanced (5-9k)' },
-    { value: WordLevel.Expert, label: 'Expert (9-15k)' },
-    { value: WordLevel.Rare, label: 'Rare (15k+)' }
+    { value: -1, label: 'Show all' },
+    { value: WordLevel.Foundational, label: '3k+' },
+    { value: WordLevel.Intermediate, label: '6k+' },
+    { value: WordLevel.Advanced, label: '10k+' },
+    { value: WordLevel.Expert, label: '20k+ / unlisted' },
+    ...(settings.userLevel === WordLevel.Rare ? [{ value: WordLevel.Rare, label: 'Hide all (legacy)' }] : [])
   ];
 
   const highlightPalettes: HighlightPalette[] = [
@@ -539,11 +540,11 @@ const Settings: React.FC = () => {
         <h2 className="text-lg font-semibold mb-4">Reading Preferences</h2><Preferences settings={settings}/>
         <div className="grid gap-4 sm:grid-cols-2">
           <label className="text-sm font-medium text-gray-700">
-            Word Level
+            Frequency threshold
             <select
               className="mt-2 w-full border border-gray-300 rounded-md px-3 py-2 text-sm"
               value={settings.userLevel}
-              onChange={(e) => handleSettingChange({ userLevel: Number(e.target.value) as WordLevel })}
+              onChange={(e) => handleSettingChange({ userLevel: Number(e.target.value) as UserSettings['userLevel'] })}
             >
               {levelOptions.map((option) => (
                 <option key={option.value} value={option.value}>

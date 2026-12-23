@@ -10,11 +10,11 @@ export interface Book {
 }
 
 export enum WordLevel {
-  Foundational = 0, // 0-2k
-  Intermediate = 1, // 2-5k
-  Advanced = 2,     // 5-9k
-  Expert = 3,       // 9-15k
-  Rare = 4          // 15k+
+  Foundational = 0, // 1-3k
+  Intermediate = 1, // 3-6k
+  Advanced = 2,     // 6-10k
+  Expert = 3,       // 10-20k
+  Rare = 4          // 20k+ or unranked
 }
 
 export type KnownWordStatus = '1' | '2' | '3' | '4' | '5' | 'w' | 'i';
@@ -66,7 +66,7 @@ export interface UserSettings {
   speechAccent: 'en-US' | 'en-GB';
   speechRate: number;
   lastCsvExportAt: number;
-  userLevel: WordLevel; // User ignores words below this level
+  userLevel: WordLevel | -1; // Hide through this band. -1 shows all bands.
   showRuby: boolean;
   showHighlights: boolean;
   showKnownHighlights: boolean;

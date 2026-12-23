@@ -10,7 +10,8 @@ import {
   syncWordVocabStatus,
   updateUserSettings
 } from '../db';
-import { WordStatus } from '../../types';
+import { WordLevel, WordStatus } from '../../types';
+import { getFrequencyRank, rankToWordLevel, resolveWordLevel } from '../dictionary';
 import { normalizeSettings } from '../settings';
 import { parseWordbookFile, formatWordbookYaml } from '../wordbook';
 import { getLemma, truncateDefinition } from '../textProcessor';
@@ -198,4 +199,32 @@ test('vocab status sync populates per-book learning exports and updates known/ig
   const settings = await getUserSettings();
   assert.equal(settings.knownWords.ephemeral, 'i');
   assert.equal(settings.knownWords['brand-new'], '1');
+});
+
+test('frequency rank maps nonlinearly to 0-4 tiers and unranked words fall into tier 4', () => {
+  assert.equal(rankToWordLevel(1), WordLevel.Foundational);
+  assert.equal(rankToWordLevel(3000), WordLevel.Foundational);
+  assert.equal(rankToWordLevel(3001), WordLevel.Intermediate);
+  assert.equal(rankToWordLevel(6000), WordLevel.Intermediate);
+  assert.equal(rankToWordLevel(6001), WordLevel.Advanced);
+  assert.equal(rankToWordLevel(10000), WordLevel.Advanced);
+  assert.equal(rankToWordLevel(10001), WordLevel.Expert);
+  assert.equal(rankToWordLevel(20000), WordLevel.Expert);
+  assert.equal(rankToWordLevel(20001), WordLevel.Rare);
+  assert.equal(rankToWordLevel(50000), WordLevel.Rare);
+  assert.equal(rankToWordLevel(undefined), WordLevel.Rare);
+  assert.equal(rankToWordLevel(0), WordLevel.Rare);
+
+  const table = { the: 1, colours: 976, obscure: 15000, ephemeral: 21845 };
+  assert.equal(getFrequencyRank('Colours', table), 976);
+  assert.equal(getFrequencyRank('unlistedword', table), undefined);
+  assert.equal(resolveWordLevel('Colours', undefined, table), WordLevel.Foundational);
+  assert.equal(resolveWordLevel('obscure', undefined, table), WordLevel.Expert);
+  assert.equal(resolveWordLevel('ephemeral', undefined, table), WordLevel.Rare);
+  assert.equal(resolveWordLevel('unlistedword', undefined, table), WordLevel.Rare);
+  // When frequency.json is absent, fall back gracefully to dictionary entry level.
+  assert.equal(
+    resolveWordLevel('dog', { lemma: 'dog', level: WordLevel.Expert, definition: '犬' }, {}),
+    WordLevel.Expert
+  );
 });

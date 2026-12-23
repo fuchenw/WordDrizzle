@@ -17,7 +17,10 @@ try {
   });
   page.on('request', (request) => requests.push(request.url()));
   await page.route('**/public/data/coca20000.json', (route) =>
-    route.fulfill({ json: { dog: { lemma: 'dog', level: 3, definition: '犬' } } })
+    route.fulfill({ json: { dog: { lemma: 'dog', level: 3, rank: 12345, definition: '犬' } } })
+  );
+  await page.route('**/public/data/frequency.json', (route) =>
+    route.fulfill({ json: { dog: 12, dogs: 6001, the: 1 } })
   );
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
   async function download(button) {
@@ -35,12 +38,16 @@ try {
   const frame = page.frameLocator('iframe').first();
   const dog = frame.locator('[data-word="dog"]');
   await dog.waitFor();
+  assert.equal(await dog.getAttribute('data-level'), '2');
+  assert.equal(await frame.locator('[data-surface="river"]').getAttribute('data-level'), '4');
   assert.ok(!requests.some((url) => /\.(dict|idx)$/.test(url)));
   await page.getByTitle('Toggle translations').click();
   await frame.locator('body.hide-ruby').waitFor();
   await dog.click();
+  await page.getByText('词频 #6001', { exact: true }).waitFor();
   await page.getByRole('button', { name: '3', exact: true }).click();
   await frame.locator('.known-3').waitFor();
+  assert.equal(await dog.getAttribute('data-level'), '');
   const csv = await download(page.getByTitle("Export this book's vocabulary"));
   assert.match(csv, /^\ufeffWord,Rating,LookupCount,Brief,ContextSentence,BookTitle,UpdatedAt/);
   assert.match(csv, /dog,3,1,犬,The dogs walk along the river\.,Morning,/);

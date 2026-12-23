@@ -17,7 +17,7 @@ import {
 } from '../services/db';
 import { exportVocabCsv } from '../services/export';
 import { applyWordDecoration, processNode, truncateDefinition } from '../services/textProcessor';
-import { loadDictionary } from '../services/dictionary';
+import { FrequencyTable, getFrequencyRank, hasFrequencyEntries, loadDictionary, loadFrequencyTable } from '../services/dictionary';
 import { getStarDictStatus, loadStarDict, lookupStarDictDefinition } from '../services/stardict';
 import { ArrowLeft, Bookmark, Download, Highlighter, Languages, X } from 'lucide-react';
 import { AVAILABLE_STARDICTS, DEFAULT_SETTINGS } from '../constants';
@@ -38,9 +38,9 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
   // epubjs works best with 'undefined' or a string CFI for initial location.
   const [location, setLocation] = useState<string | number | undefined>(book.lastCfi || undefined);
   const knownWordsRef = useRef<KnownWordsMap>({});
-  const knownWordsAppliedRef = useRef<{ map:KnownWordsMap; mode:number; version: number; level: number; dictionary: Record<string, DictEntry> | null; rendition: any } | null>(null);
+  const knownWordsAppliedRef = useRef<{ map:KnownWordsMap; mode:number; version: number; level: number; dictionary: Record<string, DictEntry> | null; frequencyTable: FrequencyTable | null; rendition: any } | null>(null);
   const [rendition, setRendition] = useState<any>(null);
-  const [selectedWord, setSelectedWord] = useState<{ word: string; rect: DOMRect; context: string } | null>(null);
+  const [selectedWord, setSelectedWord] = useState<{ word: string; rect: DOMRect; context: string; surface?: string } | null>(null);
   const [selectedPhrase, setSelectedPhrase] = useState<{ text: string; cfiRange: string; word: string; context: string } | null>(null);
   const [selectedDefinition, setSelectedDefinition] = useState<string | null>(null);
   const [definitionStatus, setDefinitionStatus] = useState<'idle' | 'loading' | 'ready' | 'empty' | 'error'>('idle');
@@ -90,6 +90,8 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
   const processingCountRef = useRef(0);
   const [dictionary, setDictionary] = useState<Record<string, DictEntry> | null>(null);
   const dictionaryRef = useRef<Record<string, DictEntry> | null>(null);
+  const [frequencyTable, setFrequencyTable] = useState<FrequencyTable | null>(null);
+  const frequencyTableRef = useRef<FrequencyTable | null>(null);
   const renditionRef = useRef<any>(null);
   const bookIdRef = useRef<number | undefined>(book.id);
   const currentSectionIndexRef = useRef<number | null>(null);
@@ -123,6 +125,10 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
   useEffect(() => {
     dictionaryRef.current = dictionary;
   }, [dictionary]);
+
+  useEffect(() => {
+    frequencyTableRef.current = frequencyTable;
+  }, [frequencyTable]);
 
   useEffect(() => {
     renditionRef.current = rendition;
@@ -233,9 +239,10 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
   useEffect(() => {
     let active = true;
     setIsDictionaryLoading(true);
-    loadDictionary().then((data) => {
+    Promise.all([loadDictionary(), loadFrequencyTable()]).then(([data, freq]) => {
       if (!active) return;
       setDictionary(data);
+      setFrequencyTable(freq);
       setIsDictionaryLoading(false);
     });
     return () => {
@@ -284,11 +291,11 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
     }
   };
 
-  const handleWordClick = (word: string, rect: DOMRect, context: string) => {
+  const handleWordClick = (word: string, rect: DOMRect, context: string, surface?: string) => {
     setSelectedPhrase(null);
     activity.current();
     void recordLookup(word);
-    setSelectedWord({ word, rect, context });
+    setSelectedWord({ word, rect, context, surface });
   };
 
   const showToast = (message: string) => {
@@ -438,7 +445,7 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
       doc.querySelectorAll<HTMLElement>('.dialect-word[data-word="'+CSS.escape(word)+'"]').forEach(ruby=>{
         const before=ruby.childElementCount;
         const current=settingsRef.current;
-        applyWordDecoration(ruby,status,dictionaryRef.current?.[word],current.userLevel,current.glossHideMode);
+        applyWordDecoration(ruby,status,dictionaryRef.current?.[word],current.userLevel,current.glossHideMode,frequencyTableRef.current);
         resize ||= before!==ruby.childElementCount;
       });
       if(resize)scheduleOverlapUpdate(doc);
@@ -631,9 +638,7 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
           settingsRef.current.userLevel,
           doc,
           dictionaryMap,
-          (w, r, c) => {
-            handleWordClick(w, r, c);
-          }, settingsRef.current.glossHideMode
+          handleWordClick, settingsRef.current.glossHideMode, frequencyTableRef.current
         );
         if(!doc.defaultView)return;
         scheduleOverlapUpdate(doc);
@@ -706,12 +711,12 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
     if (!dictionary || !rendition) return;
     const version = settings.knownWordsUpdatedAt ?? 0;
     const applied = knownWordsAppliedRef.current;
-    if (applied && applied.mode===settings.glossHideMode && applied.version === version && applied.level === settings.userLevel && applied.dictionary === dictionary && applied.rendition === rendition) {
+    if (applied && applied.mode===settings.glossHideMode && applied.version === version && applied.level === settings.userLevel && applied.dictionary === dictionary && applied.frequencyTable === frequencyTable && applied.rendition === rendition) {
       return;
     }
-    knownWordsAppliedRef.current = { map:settings.knownWords,mode:settings.glossHideMode,version, level: settings.userLevel, dictionary, rendition };
+    knownWordsAppliedRef.current = { map:settings.knownWords,mode:settings.glossHideMode,version, level: settings.userLevel, dictionary, frequencyTable, rendition };
     const knownMap = settings.knownWords;
-    const full=!applied||applied.mode!==settings.glossHideMode||applied.level!==settings.userLevel||applied.dictionary!==dictionary||applied.rendition!==rendition;
+    const full=!applied||applied.mode!==settings.glossHideMode||applied.level!==settings.userLevel||applied.dictionary!==dictionary||applied.frequencyTable!==frequencyTable||applied.rendition!==rendition;
     const changed=full?[]:[...new Set([...Object.keys(knownMap),...Object.keys(applied.map)])].filter(k=>knownMap[k]!==applied.map[k]);
     if(!full&&!changed.length)return;
     const selector=full||changed.length>10?'.dialect-word':changed.map(k=>'.dialect-word[data-word="'+CSS.escape(k)+'"]').join(',');
@@ -721,12 +726,12 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
       doc.querySelectorAll<HTMLElement>(selector).forEach(ruby=>{
         const word=ruby.dataset.word;
         const before=ruby.childElementCount;
-        applyWordDecoration(ruby,Object.hasOwn(knownMap,word)?knownMap[word]:undefined,dictionary[word],settings.userLevel,settings.glossHideMode);
+        applyWordDecoration(ruby,Object.hasOwn(knownMap,word)?knownMap[word]:undefined,dictionary[word],settings.userLevel,settings.glossHideMode,frequencyTable);
         resize ||= before!==ruby.childElementCount;
       });
       if(resize)scheduleOverlapUpdate(doc);
     }
-  }, [dictionary, rendition, settings.knownWordsUpdatedAt, settings.userLevel,settings.glossHideMode]);
+  }, [dictionary, frequencyTable, rendition, settings.knownWordsUpdatedAt, settings.userLevel,settings.glossHideMode]);
 
   useEffect(() => {
     const lookupWord = selectedWord?.word || selectedPhrase?.text;
@@ -838,6 +843,10 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
   };
 
   const popupWord = selectedWord?.word || selectedPhrase?.text || '';
+  const useFrequencyTable = !!selectedWord && hasFrequencyEntries(frequencyTable);
+  const popupRank = useFrequencyTable
+    ? getFrequencyRank(selectedWord.surface || popupWord, frequencyTable)
+    : dictionary?.[popupWord]?.rank;
   const popupContext = selectedWord?.context || selectedPhrase?.context || '';
   const fallbackDefinition = dictionary?.[popupWord]?.definition || '';
   const popupDefinition = selectedDefinition || fallbackDefinition;
@@ -984,8 +993,8 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
             <div className="flex justify-between items-start mb-4">
               <div>
                 <h3 className="text-2xl font-serif font-bold text-gray-900 capitalize">{popupWord}</h3>
-                {dictionary?.[popupWord]?.rank && (
-                  <p className="text-sm font-medium text-blue-800">COCA 词频 #{dictionary[popupWord].rank}</p>
+                {(useFrequencyTable || !!popupRank) && (
+                  <p className="text-sm font-medium text-blue-800">词频 {popupRank ? '#' + popupRank : '未收录'}</p>
                 )}
                 <button onClick={()=>updateUserSettings({lookupFontSize:settings.lookupFontSize-1})}>A−</button> · <button onClick={()=>updateUserSettings({lookupFontSize:settings.lookupFontSize+1})}>A+</button>
                 <Speak settings={settings} word={popupWord} context={popupContext}/>

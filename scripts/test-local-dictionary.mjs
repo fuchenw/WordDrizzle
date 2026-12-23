@@ -21,7 +21,7 @@ try {
     assert.equal(response.status(), 206);
     const definition = (await response.body()).toString('utf8').trim();
     assert.ok(definition && !definition.includes('<!doctype'));
-    await page.getByText(/COCA 词频 #[1-9][0-9]*/).waitFor();
+    await page.getByText(/词频 #[1-9][0-9]*/).waitFor();
     await page.locator('p.italic').filter({ hasText: definition.split('\n')[0].trim() }).waitFor();
     await page.getByRole('button', { name: '3', exact: true }).click();
   }

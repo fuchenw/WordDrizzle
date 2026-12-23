@@ -665,7 +665,7 @@ static UIColor *WDSecondary(BOOL night) { return WDShelfColor(night ? 0xCBD5E1 :
                 [shelf reloadFolder:shelf.currentFolder[@"folderID"]];
                 NSString *rule = [result[@"level"] integerValue] ?
                     [NSString stringWithFormat:@"未评且超出 %@ 或无词频", result[@"level"]] :
-                    [NSString stringWithFormat:@"门槛为全部，按 %@ 基准并排除基础功能词", result[@"threshold"] ?: @2000];
+                    [NSString stringWithFormat:@"门槛为全部，按 %@ 基准并排除基础功能词", result[@"threshold"] ?: @3000];
                 note = [NSString stringWithFormat:@"抽样 %@ 词次，预估生词 %@ 次。计入 1–4 级、%@；不计 5/w/i。",
                     result[@"total"], result[@"candidates"], rule];
             }

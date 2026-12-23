@@ -120,8 +120,9 @@ extern NSString * const WDDictionaryCatalogChangedNotification;
 + (NSArray<NSString *> *)headwordCandidatesForWord:(NSString *)word;
 
 // Optional standalone frequency table at Documents/WordDrizzle/frequency.json
-// (max 32 MiB). Priority: frequency.json > brief dictionary > book dictionary.
+// (max 32 MiB). An active table owns all ranks, including misses.
 + (nullable NSNumber *)frequencyRankForWord:(NSString *)word;
++ (BOOL)hasFrequencyTable;
 + (NSDictionary<NSString *, id> *)frequencyTableStatus;
 + (BOOL)validateFrequencyJSONAtURL:(NSURL *)url
                              count:(NSUInteger * _Nullable)count

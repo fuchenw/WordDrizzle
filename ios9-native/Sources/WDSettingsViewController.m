@@ -203,7 +203,7 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
         @"wd.speech.rate": @(0.48f), @"wd.speech.accent": @"en-US"
     }];
     UIStackView *reading = [self addCard:@"阅读偏好" toStack:stack];
-    [self addChoice:@"词频门槛" key:@"wd.reader.userLevel" choices:@[@"全部", @"2k+", @"5k+", @"9k+", @"15k+"] to:reading];
+    [self addChoice:@"词频门槛" key:@"wd.reader.userLevel" choices:@[@"全部", @"3k+", @"6k+", @"10k+", @"20k+"] to:reading];
     [self addSwitch:@"译 · 行间译文" key:@"wd.reader.gloss" to:reading];
     [self addSwitch:@"频 · 词频底色" key:@"wd.reader.freq" to:reading];
     [self addSwitch:@"词 · 生词底色" key:@"wd.reader.vocab" to:reading];
@@ -239,7 +239,7 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
     [frequency addArrangedSubview:freqStatus];
     self.frequencyStatusLabel = freqStatus;
     [frequency addArrangedSubview:[self label:
-        @"可将 Web 版 coca20000.json、精简 {\"word\": rank} 或数组格式 JSON 上传为 Documents/WordDrizzle/frequency.json。优先级：独立词频表 > 行间词典 > 书内词典。"
+        @"可将精简 {\"word\": rank}、coca20000.json 或数组格式 JSON 上传为 Documents/WordDrizzle/frequency.json。启用后未收录的词归入第 4 档。无独立词频表时使用词典排名。手动评分独立保存。"
         size:14]];
     UIButton *reloadFreq = [UIButton buttonWithType:UIButtonTypeSystem];
     reloadFreq.accessibilityIdentifier = @"wd.settings.frequency.reload";
@@ -735,7 +735,15 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
 }
 
 static NSArray<NSNumber *> *WDLevels(void) {
-    return @[@0, @2000, @5000, @9000, @15000];
+    return @[@0, @3000, @6000, @10000, @20000];
+}
+
+static NSInteger WDNormalizedSettingsLevel(NSInteger level) {
+    if (level == 2000 || level == 3000) return 3000;
+    if (level == 5000 || level == 6000) return 6000;
+    if (level == 9000 || level == 10000) return 10000;
+    if (level == 15000 || level == 20000) return 20000;
+    return 0;
 }
 
 static NSArray<NSNumber *> *WDSpeechRates(void) {
@@ -846,7 +854,7 @@ static NSArray<NSString *> *WDSpeechAccents(void) {
     control.accessibilityLabel = title;
     NSInteger index = [[NSUserDefaults standardUserDefaults] integerForKey:key];
     if ([key isEqualToString:@"wd.reader.userLevel"]) {
-        index = (NSInteger)[WDLevels() indexOfObject:@(index)];
+        index = (NSInteger)[WDLevels() indexOfObject:@(WDNormalizedSettingsLevel(index))];
     } else if ([key isEqualToString:@"wd.reader.glossHideMode"]) {
         id stored = [[NSUserDefaults standardUserDefaults] objectForKey:key];
         index = [stored isKindOfClass:[NSNumber class]] ? [stored integerValue] : 1;
@@ -916,7 +924,7 @@ static NSArray<NSString *> *WDSpeechAccents(void) {
     preview.spacing = 6;
     [preview.heightAnchor constraintEqualToConstant:50].active = YES;
     NSArray *labels = vocab ? @[@"1", @"2", @"3", @"4", @"5", @"w", @"i"] :
-                              @[@"0–2k", @"2k–5k", @"5k–9k", @"9k–15k", @"15k+"];
+                              @[@"1–3k", @"3k–6k", @"6k–10k", @"10k–20k", @"20k+"];
     for (NSUInteger i = 0; i < labels.count; ++i) {
         UIButton *swatch = [UIButton buttonWithType:UIButtonTypeCustom];
         [swatch setTitle:labels[i] forState:UIControlStateNormal];

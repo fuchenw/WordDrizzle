@@ -2,27 +2,27 @@
 
 一款在浏览器本地运行的英文 EPUB 阅读器。阅读时可以点词查义、标记熟悉度、给短语加高亮，也可以带着自己的词书换一本书继续读。
 
-[项目现状、iPad 实测与 Windows 原生开发方案](docs/WordDrizzle.md)
+[系统架构文档](docs/ARCHITECTURE.md) · [跨端数据规范](docs/specs/cross-platform-schema-v1.md) · [原生制库、传书与同步指南](docs/guides/ios9-native-build-and-sync.md)
 
 | 分支 | 使用场景 |
 | --- | --- |
-| [main](https://github.com/fuchenw/WordDrizzle/tree/main) | 现代浏览器，完整的 EPUB 阅读、进度、注音和词书管理（PC Web 主干） |
+| [main](https://github.com/fuchenw/WordDrizzle/tree/main) | 现代浏览器，完整的 EPUB 阅读、独立生词本与离线 SRS 复习、统计页、Web Speech 朗读与 JSON v2 同步（PC Web 主干） |
 | [ipad-ios9](https://github.com/fuchenw/WordDrizzle/tree/ipad-ios9) | 面向 iOS 9.0 Safari / 离线查看器的轻量文字版，生成单文件 HTML |
-| [ios9-native](https://github.com/fuchenw/WordDrizzle/tree/ios9-native) | 面向越狱 iPad iOS 9.0 的 Objective-C / UIKit / TextKit / SQLite 原生 App（当前 **v0.8.0**），支持多格式直导图文、多词典双轨、矢量学习统计与局域网传书 |
+| [ios9-native](https://github.com/fuchenw/WordDrizzle/tree/ios9-native) | 面向越狱 iPad iOS 9.0 的 Objective-C / UIKit / TextKit / SQLite 原生 App（当前 **v0.8.2**），支持多格式直导图文、独立词频表、多词典双轨、任意短语划词、离线 SRS、矢量学习统计与局域网传书 |
 
-## iOS 9.0 原生 App（`ios9-native` · v0.8.0）
+## iOS 9.0 原生 App（`ios9-native` · v0.8.2）
 
-面向越狱 iPad（iOS 9.0+ / arm64）的零第三方依赖原生 Objective-C 应用（UIKit / TextKit / CoreGraphics / ImageIO / AVFoundation / SQLite / libz），离线运行，数据完全本地化。
+面向越狱 iPad（iOS 9.0+ / arm64）的零第三方依赖原生 Objective-C 应用（UIKit / TextKit / CoreGraphics / ImageIO / AVFoundation / QuartzCore / SQLite / libz），离线运行，数据完全本地化。
 
-### 核心功能（v0.8.0）
+### 核心功能（v0.8.2）
 
-- **Web 风格网格书架与文件夹**：响应式 `UICollectionView` 卡片网格（横屏 4 列 / 竖屏 3 列，纸色/纯白/夜间自适应），支持封面缩略图、阅读进度与预估生词率徽标、文件夹新建/重命名/删除与长按归类。
-- **独立完整设置页**：对齐 PC Web 版设置体系，支持词频门槛（`全部 / 2k+ / 5k+ / 9k+ / 15k+`）、译/频/词三开关、译文字号与颜色、词频与生词 `1–5/w/i` 双调色板（含自定义 Hex 编辑）、点击翻页/连续滚动双模式与沉浸全屏。
-- **原生直导 EPUB（含图文）/ HTML / MD**：支持系统「用 WordDrizzle 打开」、收件箱自动扫描与后台分章流式入库；正文插图采用 `ImageIO` 降采样 + LRU 缓存防 OOM，支持点击大图缩放预览。
-- **MDX 转库与多词典双轨切换**：电脑端 `scripts/prepare-native-db.mjs`（Node 24 内置 `node:sqlite`，零原生编译依赖）可将 EPUB、StarDict 或 MDX 转为标准 `.sqlite`；iPad 端支持「行间极简词典（单选保 60fps）」与「点击详查词典（多选排序切换）」双轨分离。
-- **阅读与复习全链路增强**：短语扩选查词与多词高亮、离线单词/原句朗读（`AVSpeechSynthesizer`）、查词频次与顽固词排序、书内全文检索与书签、生词本搜索与抽认卡自测、单书预估生词率体检。
+- **Web 风格网格书架与实机文件夹同步**：响应式 `UICollectionView` 卡片网格（横屏 4 列 / 竖屏 3 列，纸色/纯白/夜间自适应并同步导航栏/状态栏主题），支持封面缩略图、阅读进度与预估生词率徽标、书架文件夹与 `books/` 子目录双向同步及删书（保留已学生词）。
+- **独立完整设置页**：对齐 PC Web 版设置体系，支持词频门槛（`全部 / 3k+ / 6k+ / 10k+ / 20k+`，对应非线性 0–4 档且未收录直落 4 档）、译/频/词三开关、按评级隐藏行间译文（`仅 w/i`、`5/w/i`、`3–5/w/i`）、译文与查词卡字号/颜色、词频与生词 `1–5/w/i` 双调色板（含自定义 Hex 编辑）、点击翻页/连续滚动双模式与沉浸全屏。
+- **原生直导 EPUB（含图文）/ HTML / MD**：支持系统「用 WordDrizzle 打开」、收件箱自动扫描与后台分章流式入库；兼容 `<svg><image>` 封面插图与常见 HTML4 命名实体；正文插图采用 `ImageIO` 降采样 + LRU 缓存防 OOM，支持点击大图缩放预览。
+- **独立词频解耦、统一词形与多词典双轨**：支持独立 `frequency.json`（兼容 Web 版 `coca20000.json`，与词典彻底解耦）；内置与 Web 端逐项一致的 336 项不规则词表规则词形引擎；电脑端 `scripts/prepare-native-db.mjs`（Node 24 内置 `node:sqlite`，零原生编译依赖）可将 EPUB、StarDict 或 MDX 转为标准 `.sqlite`；iPad 端支持「行间极简词典（单选保 60fps）」与「点击详查词典（多选排序切换，异步详查缓存）」双轨分离。
+- **阅读与学习闭环增强**：长按 0.35s 自由划选任意长度短语（上限 512 UTF-16 代码单元）高亮并自动复制原文、最多 3 条去重多例句与来源书名保留、离线单词/原句朗读（`AVSpeechSynthesizer`，支持美/英口音与语速）、查词频次与顽固词排序、轻量无表结构改动的离线 SRS 间隔复习与抽认卡自测、书内全文检索与书签、单书预估生词率体检。
 - **学习进度可视化**：纯 `CoreGraphics` + `CAShapeLayer` 矢量自绘统计页（KPI 概览、7/30/90 天词汇掌握变化堆叠面积图、评级分布环形图、12 周阅读活跃热力图）。
-- **局域网 Wi-Fi 传书与跨端同步**：设置页一键开启局域网 HTTP 传书服务，浏览器拖拽上传 `.epub` / `.html` / `.md` / `.sqlite` / `wordbook.yaml` / `import.json` 自动归类入库；支持跨端同步协议 JSON v2（100% 向下兼容 v1）、PC `wordbook.yaml` 导入与 CSV 导出（导入前自动备份）。
+- **局域网 Wi-Fi 传书与严格 JSON v2 同步**：设置页一键开启局域网 HTTP 传书服务（4 位数字 PIN 或可选局域网免口令），浏览器拖拽上传 `.epub` / `.html` / `.md` / `.sqlite` / `frequency.json` / `coca20000.json` / `wordbook.yaml` / `import.json` 自动归类入库；支持严格跨端同步协议 **JSON v2**（含 `book_title`，已移除 v1）、Web 兼容 `wordbook.yaml` 导入与导出、以及 7 列过滤/增量 Anki CSV 导出（导入前强制自动备份）。
 
 ### 电脑端预处理与打包
 

@@ -18,7 +18,15 @@ static NSArray<NSString *> *WDRatings(void) {
 }
 
 static NSArray<NSNumber *> *WDWordLevels(void) {
-    return @[@0, @2000, @5000, @9000, @15000];
+    return @[@0, @3000, @6000, @10000, @20000];
+}
+
+static NSInteger WDNormalizedWordLevel(NSInteger level) {
+    if (level == 2000 || level == 3000) return 3000;
+    if (level == 5000 || level == 6000) return 6000;
+    if (level == 9000 || level == 10000) return 10000;
+    if (level == 15000 || level == 20000) return 20000;
+    return 0;
 }
 
 static BOOL WDHasASCIILetter(NSString *word) {
@@ -279,8 +287,7 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
     self.pointSize = MIN(32, MAX(15, [defaults integerForKey:@"wd.reader.size"]));
     NSInteger lookupSize = [defaults integerForKey:@"wd.lookup.fontSize"];
     self.lookupFontSize = (lookupSize >= 14 && lookupSize <= 26) ? lookupSize : 17;
-    NSInteger level = [defaults integerForKey:@"wd.reader.userLevel"];
-    self.userLevel = [WDWordLevels() containsObject:@(level)] ? level : 0;
+    self.userLevel = WDNormalizedWordLevel([defaults integerForKey:@"wd.reader.userLevel"]);
     NSInteger size = [defaults integerForKey:@"wd.reader.glossSize"];
     self.glossSize = size >= 0 && size <= 2 ? size : 1;
     self.glossHideMode = WDNormalizedGlossHideMode(defaults);
@@ -735,7 +742,7 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
     [self addSetting:@"正文字号" key:@"wd.reader.size"
              choices:@[@"缩小", [NSString stringWithFormat:@"%ld pt", (long)self.pointSize], @"放大"]
             selected:1 action:@selector(changeBodySize:) to:stack];
-    [self addSetting:@"词频门槛" key:@"wd.reader.userLevel" choices:@[@"全部显示", @"2k+", @"5k+", @"9k+", @"15k+"]
+    [self addSetting:@"词频门槛" key:@"wd.reader.userLevel" choices:@[@"全部显示", @"3k+", @"6k+", @"10k+", @"20k+"]
             selected:(NSInteger)[WDWordLevels() indexOfObject:@(self.userLevel)] action:@selector(changeLevel:) to:stack];
     [self addSetting:@"译文字号" key:@"wd.reader.glossSize" choices:@[@"小", @"中", @"大"]
             selected:self.glossSize action:@selector(changeGlossSize:) to:stack];
@@ -1732,11 +1739,13 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
     NSDictionary *item = [self.summaries objectForKey:key];
     if (item) return item;
     // Skip the English dictionary on non-Latin runs, but keep saved vocabulary colors.
-    NSDictionary *entry = WDHasASCIILetter(key) ? [self.storage summaryForWord:key] : nil;
+    BOOL asciiWord = WDHasASCIILetter(key);
+    NSDictionary *entry = asciiWord ? [self.storage summaryForWord:key] : nil;
     id rank = entry[@"freq_rank"];
     item = @{@"forms":[WDStorage headwordCandidatesForWord:key], @"lemma":entry[@"lemma"] ?: @"", @"rating":[self.storage ratingForWord:key] ?: @"",
              @"gloss":WDShortGloss(entry[@"brief_zh"] ?: @""),
-             @"freq_rank":[rank isKindOfClass:[NSNumber class]] ? rank : @0};
+             @"freq_rank":[rank isKindOfClass:[NSNumber class]] ? rank : @0,
+             @"unranked_rare": @(asciiWord && [WDStorage hasFrequencyTable])};
     if (self.summaries.count >= 1500) [self.summaries removeObjectForKey:self.summaries.keyEnumerator.nextObject];
     [self.summaries setObject:item forKey:key];
     return item;
@@ -1748,6 +1757,7 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
     NSString *rating = item[@"rating"];
     NSString *gloss = item[@"gloss"];
     NSInteger rank = [item[@"freq_rank"] integerValue];
+    BOOL unrankedRare = [item[@"unranked_rare"] boolValue];
     NSInteger grade = rating.integerValue;
     BOOL rated = grade >= 1 && grade <= 5;
     BOOL hidden = [rating isEqualToString:@"w"] || [rating isEqualToString:@"i"] ||
@@ -1761,9 +1771,12 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
     // Custom w/i backgrounds are opt-in only. Neither rank nor translation
     // becomes visible for those words, even if the vocabulary layer is off.
     UIColor *color = rating.length && self.layers[2].selected ? self.vocabColors[rating] : nil;
-    if (!rated && !hidden && self.layers[1].selected && rank > 0) {
+    if (!rated && !hidden && self.layers[1].selected && (rank > 0 || unrankedRare)) {
         // A saved rating owns its layer even when the user turns that layer off.
-        NSUInteger band = rank <= 2000 ? 0 : rank <= 5000 ? 1 : rank <= 9000 ? 2 : rank <= 15000 ? 3 : 4;
+        NSUInteger band = (rank > 0 && rank <= 3000) ? 0 :
+                          (rank > 0 && rank <= 6000) ? 1 :
+                          (rank > 0 && rank <= 10000) ? 2 :
+                          (rank > 0 && rank <= 20000) ? 3 : 4;
         color = self.frequencyColors[band];
     }
     if (color) [self.body addAttribute:NSBackgroundColorAttributeName value:color range:range];
@@ -2341,13 +2354,13 @@ static NSInteger WDNormalizedGlossHideMode(NSUserDefaults *defaults) {
     BOOL showLemma = lemma.length && [lemma caseInsensitiveCompare:key] != NSOrderedSame;
     self.lookupWord.text = showLemma ? [NSString stringWithFormat:@"%@ → %@", word, lemma] : word;
     self.lookupWord.accessibilityLabel = showLemma ? [NSString stringWithFormat:@"%@，原形 %@", word, lemma] : word;
-    // Priority: standalone frequency.json > dictionary entry freq_rank.
-    NSNumber *standaloneRank = (self.lookupWordCount == 1 && key.length) ? [WDStorage frequencyRankForWord:key] : nil;
-    NSNumber *rank = standaloneRank ?: entry[@"freq_rank"];
+    BOOL useTable = self.lookupWordCount == 1 && key.length && [WDStorage hasFrequencyTable];
+    NSNumber *rank = useTable ? [WDStorage frequencyRankForWord:key] : entry[@"freq_rank"];
     BOOL ranked = [rank isKindOfClass:[NSNumber class]] && rank.integerValue > 0;
-    self.lookupRank.hidden = !ranked;
-    self.lookupRank.text = ranked ? [NSString stringWithFormat:@" 词频 #%@ ", rank] : @"";
-    self.lookupRank.accessibilityLabel = ranked ? [NSString stringWithFormat:@"词频排名 %@", rank] : nil;
+    BOOL unrankedRare = useTable && !ranked && WDHasASCIILetter(key);
+    self.lookupRank.hidden = !(ranked || unrankedRare);
+    self.lookupRank.text = ranked ? [NSString stringWithFormat:@" 词频 #%@ ", rank] : (unrankedRare ? @" 词频 未收录 " : @"");
+    self.lookupRank.accessibilityLabel = ranked ? [NSString stringWithFormat:@"词频排名 %@", rank] : (unrankedRare ? @"词频未收录，极低频词" : nil);
     NSString *text = self.lookupWordCount > 1 && !entry ?
         @"词典未收录此短语。可参考上方原句，直接标记。" : WDDefinition(entry);
     CGFloat defFontSize = (CGFloat)self.lookupFontSize;

@@ -1839,7 +1839,11 @@ static NSArray<NSString *> *WDLemmaFallbackCandidates(NSString *key, NSString *e
 static NSUInteger WDCurrentLevel(void)
 {
     NSInteger level = [[NSUserDefaults standardUserDefaults] integerForKey:@"wd.reader.userLevel"];
-    return (level == 2000 || level == 5000 || level == 9000 || level == 15000) ? level : 0;
+    if (level == 2000 || level == 3000) return 3000;
+    if (level == 5000 || level == 6000) return 6000;
+    if (level == 9000 || level == 10000) return 10000;
+    if (level == 15000 || level == 20000) return 20000;
+    return 0;
 }
 
 static NSSet<NSString *> *WDBasicStopwords(void)
@@ -1901,11 +1905,11 @@ static NSNumber *WDFrequencyRankFromLevel(id value)
     if (!WDIsStrictJSONNumber(value)) return nil;
     double d = [value doubleValue];
     if (floor(d) != d) return nil;
-    if (d == 0.0) return @1000;
-    if (d == 1.0) return @3500;
-    if (d == 2.0) return @7000;
-    if (d == 3.0) return @12000;
-    if (d == 4.0) return @20000;
+    if (d == 0.0) return @1500;
+    if (d == 1.0) return @4500;
+    if (d == 2.0) return @8000;
+    if (d == 3.0) return @15000;
+    if (d == 4.0) return @25000;
     return nil;
 }
 
@@ -2262,14 +2266,8 @@ static void WDCopyFrequencySnapshot(NSDictionary<NSString *, NSNumber *> * __str
 static NSNumber *WDLookupFrequencyRankInTable(NSDictionary<NSString *, NSNumber *> *table, NSString *key)
 {
     if (!table.count || !WDIsWordKey(key)) return nil;
-    NSNumber *exact = table[key];
-    if (exact) return exact;
-    for (NSString *candidate in WDHeadwords(key)) {
-        if ([candidate isEqualToString:key]) continue;
-        NSNumber *rank = table[candidate];
-        if (rank) return rank;
-    }
-    return nil;
+    // Inflections are already expanded. Lemma fallback is for ratings and definitions.
+    return table[key];
 }
 
 static NSString *WDLookupFrequencyDefinitionInTable(NSDictionary<NSString *, NSString *> *table, NSString *key)
@@ -2316,7 +2314,7 @@ static NSString *WDLookupFrequencyDefinitionInTable(NSDictionary<NSString *, NSS
     if (error) *error = nil;
     if (!WDBookID(bookID) || cancelled()) return nil;
     NSUInteger level = WDCurrentLevel();
-    NSUInteger threshold = level ? level : 2000;
+    NSUInteger threshold = level ? level : 3000;
     NSSet<NSString *> *stopwords = level ? nil : WDBasicStopwords();
     NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 8;
     BOOL (^stop)(void) = ^BOOL{ return cancelled() || NSProcessInfo.processInfo.systemUptime >= deadline; };
@@ -2369,11 +2367,11 @@ static NSString *WDLookupFrequencyDefinitionInTable(NSDictionary<NSString *, NSS
             }
             if (!rating && freqRanks.count) {
                 NSNumber *standaloneRank = WDLookupFrequencyRankInTable(freqRanks, key);
-                if (standaloneRank) rank = standaloneRank.unsignedIntegerValue;
+                rank = standaloneRank.unsignedIntegerValue; // nil clears the dictionary rank
             }
             // 1–4 need review, 5/w/i are mastered or exempt. Unrated and
             // unranked are potential unknowns; when level is 0 ("全部"), apply
-            // the 2000 baseline and exclude unranked basic function stopwords
+            // the 3000 baseline and exclude unranked basic function stopwords
             // so the badge does not inflate near 99%.
             BOOL unratedCandidate = !rank ? (level != 0 || ![stopwords containsObject:key]) : (rank > threshold);
             BOOL candidate = rating ? (rating.integerValue >= 1 && rating.integerValue <= 4) : unratedCandidate;
@@ -3808,6 +3806,13 @@ static void WDSyncDiskFoldersAndBooks(NSURL *library,
     return WDLookupFrequencyRankInTable(ranks, key);
 }
 
++ (BOOL)hasFrequencyTable
+{
+    NSDictionary<NSString *, NSNumber *> *ranks = nil;
+    WDCopyFrequencySnapshot(&ranks, NULL);
+    return ranks.count > 0;
+}
+
 + (NSDictionary<NSString *, id> *)frequencyTableStatus
 {
     WDRefreshFrequencyTable(YES, NO);
@@ -3979,22 +3984,19 @@ static void WDSyncDiskFoldersAndBooks(NSURL *library,
     WDCopyFrequencySnapshot(&freqRanks, &freqDefs);
     NSNumber *freqRank = WDLookupFrequencyRankInTable(freqRanks, key);
     if (entry) {
-        if (freqRank) {
+        if (freqRanks.count) {
             NSMutableDictionary *merged = [entry mutableCopy];
-            merged[@"freq_rank"] = freqRank;
+            merged[@"freq_rank"] = freqRank ?: [NSNull null];
             return [merged copy];
         }
         return entry;
     }
-    NSString *resolved = @"";
-    for (NSString *candidate in words) {
-        if (freqRanks[candidate] || freqDefs[candidate]) { resolved = candidate; break; }
-    }
     NSString *fallbackBrief = !_dictionaryFiles.count ? WDLookupFrequencyDefinitionInTable(freqDefs, key) : nil;
     if (freqRank || fallbackBrief.length) {
+        // A frequency hit is not dictionary evidence that this form is its own lemma.
         return @{
             @"headword": key,
-            @"lemma": resolved,
+            @"lemma": @"",
             @"freq_rank": freqRank ?: [NSNull null],
             @"brief_zh": fallbackBrief ?: @""
         };

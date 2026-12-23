@@ -22,7 +22,7 @@ S02 和 W04 原文末尾截断，按可见要求和 INDEX 的边界实施。Web 
 
 ### Web
 
-在 F:/CODING/WordDrizzle/runtime/.web-main 运行。
+在 Web 分支的项目根目录运行。
 
 - [x] npm ci --ignore-scripts 使用独立缓存安装锁定依赖。npm run typecheck、npm test、npm run build 通过，104 项通过，零失败、零跳过。构建的 Reader JS 约 392 kB，gzip 约 122 kB。
 - [x] Vite preview 绑定 127.0.0.1:4173 且 strictPort 开启，APP_URL 指向该地址，npm run test:browser 在最终构建上连续两轮通过。
@@ -34,7 +34,7 @@ S02 和 W04 原文末尾截断，按可见要求和 INDEX 的边界实施。Web 
 
 ### 原生分支
 
-在 F:/CODING/WordDrizzle 运行。
+在原生分支的项目根目录运行。
 
 - [x] npm run typecheck 通过。npm test 最终连续两轮各 34 通过、零失败、1 跳过。Windows 缺少 Apple Foundation，跳过执行实际 WDHeadwords 的 macOS 测试。
 - [x] SQL 测试执行 WDStorage.m 中的迁移和写入语句，验证旧库二次升级、完整性、原评级及书名保持、user_version = 1。Web 与原生分支 services/nativeSync.ts 内容相同。

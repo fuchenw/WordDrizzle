@@ -1,6 +1,6 @@
 # WordDrizzle 跨端 SQLite / JSON v2
 
-N1 在单书内容库和个人状态库之外增加一份可选的共享词典，不改变单书表结构或书籍 ID 算法。自 N05 起，跨端 JSON 交换格式**仅保留 JSON v2（`format_version: 2`）并已废弃 JSON v1**；SQLite 的 `PRAGMA user_version = 1`、表名与 `book_id` 哈希前缀 `worddrizzle.epub-text.v1\n` 保持不变。云端只用合成书和合成词条；个人书籍、词典、状态库与导出 JSON 不进入仓库或公开验收附件。以下是离线制库与原生端的接口约定，不代表已在 iPad 上安装或验证。
+原生端在单书内容库和个人状态库之外，支持多本可选共享词典与独立词频表，不改变单书核心表结构或书籍 ID 算法。自 N05 起，跨端 JSON 交换格式**仅保留 JSON v2（`format_version: 2`）并已废弃 JSON v1**；SQLite 的 `PRAGMA user_version = 1`、核心表名与 `book_id` 哈希前缀 `worddrizzle.epub-text.v1\n` 保持不变。仓库与云端测试只使用合成书和合成词条；个人书籍、词典、状态库与导出 JSON 不进入仓库或公开验收附件。
 
 ## 原生端目录与读写边界
 
@@ -8,10 +8,10 @@ N1 在单书内容库和个人状态库之外增加一份可选的共享词典�
 
 | 沙盒路径 | application_id | 读写与替换规则 |
 | --- | --- | --- |
-| `Documents/WordDrizzle/books/*.sqlite` | `WDCT`（`0x57444354`） | 每书一个只读内容库，单独增删、替换；文件名不是书籍身份 |
-| `Documents/WordDrizzle/dictionary.sqlite` | `WDDI`（`0x57444449`） | 全部书共享的只读大词典，可缺省；没有词典或查无此词时回退到当前书内词表 |
+| `Documents/WordDrizzle/books/*.sqlite` 及直接子目录 `books/<folder>/*.sqlite` | `WDCT`（`0x57444354`） | 每书一个只读内容库，单独增删、替换；支持一级物理子目录与书架文件夹双向同步；文件名不是书籍身份 |
+| `Documents/WordDrizzle/dictionary.sqlite` 及 `dictionaries/*.sqlite`（上限 16 本） | `WDDI`（`0x57444449`） | 全部书共享的只读大词典，支持行间极简单选与点击详查多选排序；缺省或未命中时回退到当前书内词表 |
 | `Documents/WordDrizzle/frequency.json` | 无（UTF-8 JSON） | 可选的独立词频表，上限 32 MiB；与词典解耦，用于词频底色、门槛过滤、查词卡徽章与单书生词率体检 |
-| `Documents/WordDrizzle/user_state.sqlite` | `WDST`（`0x57445354`） | 唯一可写的学习库；按 `word_key` 跨书共享评级和原句，按 `book_id` 分开保存阅读位置 |
+| `Documents/WordDrizzle/user_state.sqlite` | `WDST`（`0x57445354`） | 唯一可写的学习库；按 `word_key` 跨书共享评级、来源书名和原句，按 `book_id` 分开保存阅读位置 |
 
 原生端以只读方式打开内容库和大词典，不在其中保存进度。换书时仍用同一个状态库；从电脑补书或换词典时，只传新内容库或词典，**不要用电脑新建的空状态库覆盖设备上的学习记录**。例如 A、B 两书都出现 `river`，只保留一条词汇记录（原句对应的书和位置随该记录保存），但可以同时保留 A、B 两条阅读进度。书籍缺失时不得把旧锚点移到同名新书。
 
@@ -23,11 +23,12 @@ N1 在单书内容库和个人状态库之外增加一份可选的共享词典�
 node scripts/prepare-native-db.mjs --sample --content ../wd-demo/books/walk.sqlite --state ../wd-demo/user_state.sqlite
 node scripts/prepare-native-db.mjs --epub ../wd-demo/coast.epub --dict ../wd-demo/mini.json --content ../wd-demo/books/coast.sqlite --state ../wd-demo/user_state.sqlite
 node scripts/prepare-native-db.mjs --idx ../wd-demo/demo.idx --dict ../wd-demo/demo.dict --dictionary ../wd-demo/dictionary.sqlite --frequency ../wd-demo/coca.json
+node scripts/prepare-native-db.mjs --mdx ../wd-demo/demo.mdx --dictionary ../wd-demo/dictionaries/demo.sqlite --frequency ../wd-demo/coca.json
 npm run test:sqlite
 ```
 
 - **制书**：`--sample` 与 `--epub` 二选一；可选的 `--dict mini.json` 是对象数组，字段对应书内 `dictionary` 表。为每本书指定不同的 `--content`，重复传入相同的 `--state`。已初始化的 v1 状态库不重写。
-- **制词典**：`--idx` 与 `--dict` 是配对的二进制索引和词条文件，`--dictionary` 指定独立数据库输出。此模式不制书、不初始化状态库。可省略 `--frequency`。
+- **制词典**：支持 StarDict（配对的 `--idx` + `--dict`）或未加密 MDX 1.2/2.0（`--mdx`），通过 `--dictionary` 指定独立 `WDDI` 数据库输出。此模式不制书、不初始化状态库。可省略 `--frequency`。
 
 替换前先关闭正在使用的数据库。不要混用三类输出路径，也不要用未知库作为输出目标。
 
@@ -55,12 +56,13 @@ iOS 原生端支持可选的 `Documents/WordDrizzle/frequency.json`（UTF-8 JSON
 
 兼容以下三种 JSON 格式：
 
-1. **Web 版原生 `coca20000.json` 格式**：`{"word": {"lemma": "word", "level": 0..4, "definition": "..."}}`（若含正整数 `rank` 或 `freq_rank` 则优先采用；否则按 `level` 映射代表排名：`0→1000`、`1→3500`、`2→7000`、`3→12000`、`4→20000`）。当设备未安装任何外部词典且书内词典未命中时，`definition` 还可作为极简行间释义兜底。
+1. **兼容旧版 `coca20000.json`**。iOS 优先使用正整数 `rank` 或 `freq_rank`，仅有 `level` 时按 `0→1500`、`1→4500`、`2→8000`、`3→15000`、`4→25000` 映射代表排名。当设备未安装任何外部词典且书内词典未命中时，`definition` 还可作为极简行间释义兜底。
 2. **精简键值排名格式**：`{"river": 1450, "abandon": 2810}`（与 `prepare-native-db.mjs --frequency` 格式一致）。
 3. **数组格式**：`[{"headword": "dogs", "lemma": "dog", "freq_rank": 950}]`（同时兼容 `word` / `rank` / `level` 字段）。
 
-- **词频优先级**：独立 `frequency.json` > 行间词典 `freq_rank` > 书内词典 `freq_rank`。未安装 `frequency.json` 时行为 100% 回退至词典自带 `freq_rank`。
-- **查询与安全规则**：仅对单字词（不含空白）按规范化精确键与离线英文原形回退查询；读取遵循 `lstat`、`O_RDONLY | O_NOFOLLOW`、单链接普通文件与 32 MiB 上限，并按 `(dev, ino, size, mtime)` 在内存中缓存不可变词频快照。
+- **双端词频**。Web 读取 `public/data/frequency.json`，iOS 导入同一份精简键值表。启用后按原文单词转小写精确查询。第 0–3 档的排名上限依次为 3000、6000、10000、20000，超过 20000 或未收录均属第 4 档。仅在没有可用独立表时使用词典词频。
+- **手动熟悉度**。评分和词频分开保存。已标记词按用户标记显示，查词卡仍可查看原排名。iOS 生词率先看评分，1–4 计入，5、w、i 排除，未标记时才参考词频。词频命中不参与选取评分词元。
+- **iOS 文件读取**。读取遵循 `lstat`、`O_RDONLY | O_NOFOLLOW`、单链接普通文件与 32 MiB 上限，并按 `(dev, ino, size, mtime)` 在内存中缓存不可变词频快照。
 - **Wi-Fi 传书直传**：支持上传 `frequency.json` 或 `coca20000.json`（上限 32 MiB），经 iPad 确认并校验 JSON 有效性后原子替换写入 `Documents/WordDrizzle/frequency.json`，绝不修改 `user_state.sqlite`。
 
 ## 单书内容库 `books/*.sqlite`

@@ -124,7 +124,7 @@ const nativeSources = [
   'WDDictionaryUI.h', 'WDDictionaryUI.m', 'WDExchange.h', 'WDExchange.m',
   'WDGlossLayoutManager.h', 'WDGlossLayoutManager.m',
   'WDImagePreviewViewController.h', 'WDImagePreviewViewController.m',
-  'WDOfflineSpeech.h', 'WDOfflineSpeech.m', 'WDReaderNavigator.h', 'WDReaderNavigator.m', 'WDReaderViewController.h', 'WDReaderViewController.m', 'WDStorage.h', 'WDStorage.m',
+  'WDOfflineSpeech.h', 'WDOfflineSpeech.m', 'WDReaderNavigator.h', 'WDReaderNavigator.m', 'WDReaderViewController.h', 'WDReaderViewController.m', 'WDStorage.h', 'WDStorage.m', 'WDLearningStore.h', 'WDLearningStore.m',
   'WDSettingsViewController.h', 'WDSettingsViewController.m', 'WDSettingsExchange.h', 'WDSettingsExchange.m',
   'WDStatsViewController.h', 'WDStatsViewController.m', 'WDTextLayout.h', 'WDTextLayout.m', 'WDVocabViewController.h', 'WDVocabViewController.m',
   'WDWiFiTransferInbox.h', 'WDWiFiTransferInbox.m', 'WDWiFiTransferServer.h', 'WDWiFiTransferServer.m',
@@ -140,7 +140,7 @@ const requiredNative = [
   nativeRoot + '/Makefile', nativeRoot + '/control', nativeRoot + '/Resources/Info.plist',
   samplePath,
   nativeRoot + '/scripts/audit-ios9-deb.mjs', nativeRoot + '/scripts/smoke-guard.mjs',
-  nativeRoot + '/tests/nativeSync.test.ts', nativeRoot + '/tests/reference/v2.ts',
+  nativeRoot + '/tests/nativeSync.test.ts', nativeRoot + '/tests/learning-storage.test.mjs', nativeRoot + '/tests/reference/v2.ts',
   nativeRoot + '/tests/package.json', nativeRoot + '/tests/package-lock.json',
   nativeRoot + '/tests/README.md',
   ...nativeSources.map(name => nativeRoot + '/Sources/' + name)

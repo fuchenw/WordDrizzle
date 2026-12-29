@@ -13,12 +13,12 @@
 | 07 | [验收单主干并收回旧入口](issues/07-integrate.md) | 03、04、05、06 | 云端通过；本机切换待终验 |
 | 08 | [锁定 V3 学习数据边界](issues/08-contract.md) | 02 | 云端通过 |
 | 09 | [Web 升级本地学习库](issues/09-web-storage.md) | 03、08 | 云端进行中 |
-| 10 | [iOS 升级本地学习库](issues/10-ios-storage.md) | 04、08 | 云端进行中 |
+| 10 | [iOS 升级本地学习库](issues/10-ios-storage.md) | 04、08 | 云端通过；设备待终验 |
 | 11 | [Web 仅交换 V3 学习数据](issues/11-web-exchange.md) | 09 | 待实施 |
-| 12 | [iOS 仅交换 V3 学习数据](issues/12-ios-exchange.md) | 10 | 待实施 |
+| 12 | [iOS 仅交换 V3 学习数据](issues/12-ios-exchange.md) | 10 | 云端进行中 |
 | 13 | [验证双端离线合并](issues/13-roundtrip.md) | 11、12 | 待实施 |
 | 14 | [Web 个人语料卡片](issues/14-web-corpus.md) | 09 | 待实施 |
-| 15 | [iOS 个人语料卡片](issues/15-ios-corpus.md) | 10 | 待实施 |
+| 15 | [iOS 个人语料卡片](issues/15-ios-corpus.md) | 10 | 云端进行中 |
 | 16 | [Web 原句优先复习](issues/16-web-review.md) | 14 | 待实施 |
 | 17 | [iOS 原句优先复习](issues/17-ios-review.md) | 15 | 待实施 |
 | 18 | [验收 v0.9 双端交付](issues/18-release.md) | 07、13、16、17 | 待实施 |

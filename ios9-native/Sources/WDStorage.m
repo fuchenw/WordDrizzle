@@ -1,3 +1,4 @@
+#import "WDLearningStore.h"
 #import "WDStorage.h"
 #import <UIKit/UIKit.h>
 #import <sqlite3.h>
@@ -460,7 +461,7 @@ static sqlite3 *WDOpenState(NSURL *folder, BOOL writable)
         if (!created) return NULL;
     }
     sqlite3 *db = WDOpenExisting(target, WDStateID, writable);
-    if (db && !WDPrepareState(db, writable)) {
+    if (db && (!WDPrepareState(db, writable) || (writable && !WDLearningPrepare(db)))) {
         sqlite3_close(db);
         return NULL;
     }
@@ -1531,7 +1532,7 @@ static NSString *WDMergeContextSentences(NSString *existing, NSString *incoming)
 // same write lock; sync/import and lookup-only changes never enter this path.
 // A review has no new anchor, so retain its sentence even for an offline book.
 static BOOL WDEditRating(sqlite3 *db, NSString *key, NSString *rating, NSString *book,
-                         NSString *sentence, NSInteger chapter, NSUInteger offset, NSString *title)
+                         NSString *sentence, NSInteger chapter, NSUInteger offset, NSString *title, NSString *learningKind)
 {
     if (!db || !key.length || !WDRating(rating) || ![WDWordKey(key) isEqual:key] ||
         sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) return NO;
@@ -1541,7 +1542,8 @@ static BOOL WDEditRating(sqlite3 *db, NSString *key, NSString *rating, NSString 
     if (status == SQLITE_OK && WDBindText(stmt, 1, key)) status = sqlite3_step(stmt);
     NSString *old = nil, *source = book, *oldSentence = nil;
     sqlite3_int64 stamp = WDNowMilliseconds();
-    BOOL ok = status == SQLITE_DONE && book;
+    BOOL absent = status == SQLITE_DONE;
+    BOOL ok = absent && (book != nil || [learningKind isEqual:@"review"]);
     if (status == SQLITE_ROW) {
         old = WDText(stmt, 0);
         if (!book && sqlite3_column_type(stmt, 1) != SQLITE_NULL) source = WDText(stmt, 1);
@@ -1553,7 +1555,7 @@ static BOOL WDEditRating(sqlite3 *db, NSString *key, NSString *rating, NSString 
     }
     sqlite3_finalize(stmt);
     BOOL change = ![old isEqual:rating];
-    if (ok && (book || change)) {
+    if (ok && (book || change || [learningKind isEqual:@"review"])) {
         ok = stamp <= WDMaxEpoch;
         if (ok && book) {
             NSString *mergedSentence = WDMergeContextSentences(oldSentence, sentence);
@@ -1563,6 +1565,12 @@ static BOOL WDEditRating(sqlite3 *db, NSString *key, NSString *rating, NSString 
                 "COALESCE((SELECT lookup_count FROM pending_lookups WHERE word_key=?1),0)),COALESCE(?8,(SELECT book_title FROM vocab WHERE word_key=?1)))",
                 @[key, rating, mergedSentence ?: NSNull.null, book, @(chapter), @(offset), @(stamp), title.length ? title : NSNull.null], YES) &&
                 WDShelfWrite(db, "DELETE FROM pending_lookups WHERE word_key=?1", @[key], NO);
+        } else if (ok && absent) {
+            ok = WDShelfWrite(db,
+                "INSERT INTO vocab(word_key,rating,updated_at,lookup_count)"
+                " VALUES(?1,?2,?3,COALESCE((SELECT lookup_count FROM pending_lookups WHERE word_key=?1),0))",
+                @[key,rating,@(stamp)],YES) &&
+                WDShelfWrite(db,"DELETE FROM pending_lookups WHERE word_key=?1",@[key],NO);
         } else if (ok) {
             ok = WDShelfWrite(db, "UPDATE vocab SET rating=?1,updated_at=?2 WHERE word_key=?3",
                               @[rating, @(stamp), key], YES);
@@ -1574,6 +1582,8 @@ static BOOL WDEditRating(sqlite3 *db, NSString *key, NSString *rating, NSString 
                 sqlite3_last_insert_rowid(db) <= WDMaxEpoch;
         }
     }
+    if (ok && (book || change || [learningKind isEqual:@"review"]))
+        ok = WDLearningRecordRating(db,key,rating,learningKind,WDNowMilliseconds(),book ? sentence : nil,book ? title : nil,book,chapter,offset);
     ok = ok && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
     if (!ok) sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
     return ok;
@@ -2531,10 +2541,51 @@ static NSString *WDLookupFrequencyDefinitionInTable(NSDictionary<NSString *, NSS
 {
     if (error) *error = nil;
     sqlite3 *db = WDOpenState(WDLibrary(), YES);
-    BOOL ok = WDEditRating(db, key, rating, nil, nil, 0, 0, nil);
+    BOOL ok = WDEditRating(db, key, rating, nil, nil, 0, 0, nil, @"rating");
     sqlite3_close(db);
     if (!ok) WDStateError(error, 6, @"未能更新评级，请刷新生词本后重试。");
     return ok;
+}
+
++ (NSDictionary *)learningSnapshotWithError:(NSError **)error
+{
+    if(error)*error=nil;
+    sqlite3 *db=WDOpenState(WDLibrary(),YES);NSDictionary *out=nil;
+    if(db&&sqlite3_exec(db,"BEGIN",NULL,NULL,NULL)==SQLITE_OK) {
+        out=WDLearningSnapshot(db);
+        if(!out||sqlite3_exec(db,"COMMIT",NULL,NULL,NULL)!=SQLITE_OK) {
+            sqlite3_exec(db,"ROLLBACK",NULL,NULL,NULL);out=nil;
+        }
+    }
+    sqlite3_close(db);if(!out)WDStateError(error,3,@"V3 学习库暂不可读。");return out;
+}
++ (NSArray *)learningSentencesForWord:(NSString *)word error:(NSError **)error
+{
+    if(error)*error=nil;sqlite3 *db=WDOpenState(WDLibrary(),YES);
+    NSArray *out=db?WDLearningSentences(db,word):nil;sqlite3_close(db);
+    if(!out)WDStateError(error,3,@"例句暂不可读。");return out;
+}
++ (BOOL)setLearningSentenceID:(NSString *)identifier favorite:(BOOL)favorite error:(NSError **)error
+{
+    if(error)*error=nil;sqlite3 *db=WDOpenState(WDLibrary(),YES);
+    BOOL ok=db&&sqlite3_exec(db,"BEGIN IMMEDIATE",NULL,NULL,NULL)==SQLITE_OK&&
+      WDLearningFavorite(db,identifier,favorite,WDNowMilliseconds())&&sqlite3_exec(db,"COMMIT",NULL,NULL,NULL)==SQLITE_OK;
+    if(db&&!ok)sqlite3_exec(db,"ROLLBACK",NULL,NULL,NULL);sqlite3_close(db);
+    if(!ok)WDStateError(error,5,@"未能更改收藏。");return ok;
+}
++ (BOOL)deleteLearningSentenceID:(NSString *)identifier error:(NSError **)error
+{
+    if(error)*error=nil;sqlite3 *db=WDOpenState(WDLibrary(),YES);
+    BOOL ok=db&&sqlite3_exec(db,"BEGIN IMMEDIATE",NULL,NULL,NULL)==SQLITE_OK&&
+      WDLearningDeleteSentence(db,identifier)&&sqlite3_exec(db,"COMMIT",NULL,NULL,NULL)==SQLITE_OK;
+    if(db&&!ok)sqlite3_exec(db,"ROLLBACK",NULL,NULL,NULL);sqlite3_close(db);
+    if(!ok)WDStateError(error,5,@"未能删除例句。");return ok;
+}
++ (BOOL)updateLearningReviewRating:(NSString *)rating forWord:(NSString *)key error:(NSError **)error
+{
+    if(error)*error=nil;sqlite3 *db=WDOpenState(WDLibrary(),YES);
+    BOOL ok=WDEditRating(db,key,rating,nil,nil,0,0,nil,@"review");sqlite3_close(db);
+    if(!ok)WDStateError(error,6,@"未能保存复习结果。");return ok;
 }
 
 + (NSTimeInterval)srsIntervalSecondsForRating:(NSString *)rating lookupCount:(NSUInteger)lookupCount
@@ -4129,7 +4180,7 @@ static void WDSyncDiskFoldersAndBooks(NSURL *library,
             "VALUES(?1,MIN(COALESCE((SELECT lookup_count FROM pending_lookups WHERE word_key=?1),0)+1,?2))",
             @[key, @(WDMaxEpoch)], YES);
     }
-    ok = ok && sqlite3_exec(_state, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+    ok = ok && WDLearningRecordLookup(_state,key,WDNowMilliseconds()) && sqlite3_exec(_state, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
     if (!ok) sqlite3_exec(_state, "ROLLBACK", NULL, NULL, NULL);
     return ok;
 }
@@ -4139,7 +4190,7 @@ static void WDSyncDiskFoldersAndBooks(NSURL *library,
 {
     NSString *key = WDWordKey(word);
     BOOL ok = charOffset <= WDMaxEpoch && [self validChapter:chapterID offset:charOffset] &&
-        WDEditRating(_state, key, rating, _bookID, contextSentence, chapterID, charOffset, _title);
+        WDEditRating(_state, key, rating, _bookID, contextSentence, chapterID, charOffset, _title, @"rating");
     if (ok) [self indexPhrase:key rating:rating];
     return ok;
 }
@@ -4215,7 +4266,7 @@ static void WDSyncDiskFoldersAndBooks(NSURL *library,
         consumed = end;
         assigned = chars;
     } while (ok && consumed < seconds);
-    ok = ok && sqlite3_exec(_state, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+    ok = ok && WDLearningRecordReading(_state,start,seconds,characters,calendar.timeZone) && sqlite3_exec(_state, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
     if (!ok) sqlite3_exec(_state, "ROLLBACK", NULL, NULL, NULL);
     return ok;
 }

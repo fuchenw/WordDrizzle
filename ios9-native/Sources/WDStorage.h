@@ -28,6 +28,12 @@ extern NSString * const WDDictionaryCatalogChangedNotification;
 + (BOOL)updateRating:(NSString *)rating
              forWord:(NSString *)key
                error:(NSError * _Nullable * _Nullable)error;
+// V3 learning-only detached data; local_locations returned only by corpus API.
++ (nullable NSDictionary *)learningSnapshotWithError:(NSError **)error;
++ (nullable NSArray *)learningSentencesForWord:(NSString *)word error:(NSError **)error;
++ (BOOL)setLearningSentenceID:(NSString *)identifier favorite:(BOOL)favorite error:(NSError **)error;
++ (BOOL)deleteLearningSentenceID:(NSString *)identifier error:(NSError **)error;
++ (BOOL)updateLearningReviewRating:(NSString *)rating forWord:(NSString *)word error:(NSError **)error;
 // Lightweight in-memory SRS helpers based on existing v2 vocab fields
 // (rating, lookup_count, updated_at in Unix milliseconds). No schema changes.
 // Returns 0 for ratings outside 1–4 (e.g. 5/w/i).

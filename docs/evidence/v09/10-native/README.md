@@ -1,0 +1,17 @@
+# 10 · Native V3 learning storage
+
+Feature base e6c26df. WDST remains user_version 1, same Documents/WordDrizzle/user_state.sqlite, application_id, package ID and existing book/progress/bookmark tables. Added independent wd3_* tables. A write lock precedes a consistent SQLite backup through a separate read connection into `.learning-backups/<UUID>/user_state.sqlite` (verified integrity, app ID/version and old row counts before publication); failures abort the new schema/data transaction, preserving old tables and verified backup for manual recovery. To recover, close the app and restore the verified file into a separate copy before replacing any original; do not treat V3 wire as full-device backup. The pending marker is committed with all newly migrated rows.
+
+Legacy ratings, history, lookup totals and pending counts migrate in deterministic order using the shared framing/occurrence IDs; only actual timestamps are carried (out-of-range legacy timestamp is unknown). Combined context preserves a local raw record as well as split sentences when exact separator pieces are valid; no last-known title is assigned to a composite row. New lookup, rating/review and reading events are inserted in the same legacy writer transactions, preserving no-book review and protecting progress. Location details are separate and must be checked against actual book and text before jumping. V3 snapshot excludes location and raw rows. Sentence deletion removes payload and favorite/location rows with a permanent tombstone. Existing V2 exchange is not removed here; 12 owns strict exchange and legacy-facing imported projection.
+
+Native API:
+- WDStorage +learningSnapshotWithError: (consistent detached V3 table snapshot).
+- +learningSentencesForWord:error: (independent sentence records; favorite and local_locations are UI-only, local jump requires verifying book identity & anchor).
+- +setLearningSentenceID:favorite:error:, +deleteLearningSentenceID:error: transaction-based.
+- +updateLearningReviewRating:forWord:error: one review event per successful call, including same rating.
+
+Cloud results:
+- Host Node SQLite: 4 synthetic tests on actual extracted DDL, source hash framing parity vs V3 fixture, lock-protected backup into fresh file + integrity/old anchors/old bookmarks, interrupted transaction rollback/retry, empty DB, synthetic record insertion, tombstone re-collection refusal, duplicate event rejection. These do not execute Objective-C/Foundation runtime on Linux; no live UIKit is claimed.
+- Original native regression 24/24, including old state migration SQL/SQLite, dictionary/EPUB and old V2 oracle; first integrated run 27/27 with three storage tests, subsequent fourth test separately passed.
+- Full 25-unit cross-compile then recompile two changed units/relink (iPhoneOS9.3 SDK clang11, min iOS9.0), signed gzip arm64 package and static audit passed. Artifact SHA in audit report; SDK stub platform warnings same as baseline. Initial linker found unsupported 128-bit division helper; replaced with quotient/remainder proportional allocation and rebuilt successfully.
+- Real Objective-C migration behavior, device SQLite backup on iPad, startup, read/review and navigation still require final local acceptance. Intermediate dual-write code must not be released before 12 projection/exchange integrated and local validation. Legacy original records retained intentionally; no real library accessed.

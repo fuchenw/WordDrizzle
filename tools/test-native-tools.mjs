@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -47,7 +47,8 @@ try {
   writeFileSync(file('words.dict'), Buffer.concat(definitions));
   writeFileSync(file('ranks.json'), JSON.stringify([{ headword: 'dog', lemma: 'dog', freq_rank: 42 }]));
   const rows = [], stats = [], dictionaries = [];
-  for (const [index, cli] of [canonical, ...(baseline ? [baseline] : []), wrapper].entries()) {
+  const candidates = [canonical, ...(baseline ? [baseline] : []), ...(existsSync(wrapper) ? [wrapper] : [])];
+  for (const [index, cli] of candidates.entries()) {
     const output = file('book-' + index + '.sqlite');
     const state = file('state-' + index + '.sqlite');
     const dict = file('dictionary-' + index + '.sqlite');
@@ -88,5 +89,5 @@ try {
     assert.deepEqual(dictionaries[index], dictionaries[0]);
   }
   console.log('Native tools: EPUB identity, chapters, paragraph offsets, dictionary, frequency, and preserved synthetic state PASS (' +
-    (baseline ? 'historic + canonical + wrapper' : 'canonical + wrapper') + ')');
+    ['canonical', ...(baseline ? ['historic'] : []), ...(existsSync(wrapper) ? ['wrapper'] : [])].join(' + ') + ')');
 } finally { rmSync(scratch, { recursive: true, force: true }); }

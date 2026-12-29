@@ -34,7 +34,7 @@ node tools/prepare-native-db.mjs --mdx /path/to/words.mdx --dictionary /path/to/
 
 - 电子书可用 `--sample` 替代 `--epub` 生成合成内容；可选 `--dict` 是原生小词典 JSON 数组（`headword, lemma, freq_rank, brief_zh, detail_json`），不同于 COCA Web 对象。StarDict/MDX 的 `--frequency` 接受上节的 rank-only JSON 或原生带 `freq_rank` 的数组，不要将 Web COCA 词义对象当作排名。
 - 原命令在生成 WDCT 内容数据库时会初始化指定的空 WDST 状态库，已初始化的旧库不会重写。**始终将这里的 `--state` 指向新目录里专用的空样本路径；不要传真实用户库。** 词典转换只写 WDDI 资源，不要求状态库。输入输出角色、路径保护、别名检测、原子替换、book_id 身份算法均保留原版。没有引入 V3 或旧同步兼容层。
-- 迁移期 `python scripts/build_coca_dictionary.py`、`python scripts/build_frequency.py`、`node scripts/prepare-native-db.mjs` 是旧命令转发入口。07 收口后以本页的新入口为准。
+- 旧根 `scripts/` 转发入口已在 07 收回；现在只使用本页 `tools/` 下的入口。
 
 ## 合成自测与源版本对照（根目录）
 

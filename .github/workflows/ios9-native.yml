@@ -2,26 +2,39 @@ name: iOS 9 native audit
 
 on:
   pull_request:
-    branches: [ios9-native, ipad-ios9]
+    branches: [main]
     paths:
       - 'ios9-native/**'
-      - 'docs/guides/gpt_dot_task_queue.md'
-      - 'scripts/prepare-native-db.mjs'
-      - 'scripts/audit-ios9-deb.mjs'
-      - 'scripts/smoke-guard.mjs'
-      - '.github/workflows/ios9-native.yml'
+      - 'tools/**'
+      - 'shared/**'
+      - 'web/services/**'
+      - 'web/types.ts'
+      - 'web/constants.ts'
+      - 'web/package*.json'
+      - 'Makefile'
+      - '.gitignore'
+      - '.gitattributes'
+      - '.github/workflows/**'
+      - 'tests/migration/**'
   push:
-    branches: [ios9-native, ipad-ios9]
+    branches: [main]
     paths:
       - 'ios9-native/**'
-      - 'scripts/prepare-native-db.mjs'
-      - 'scripts/audit-ios9-deb.mjs'
-      - 'scripts/smoke-guard.mjs'
-      - '.github/workflows/ios9-native.yml'
+      - 'tools/**'
+      - 'shared/**'
+      - 'web/services/**'
+      - 'web/types.ts'
+      - 'web/constants.ts'
+      - 'web/package*.json'
+      - 'Makefile'
+      - '.gitignore'
+      - '.gitattributes'
+      - '.github/workflows/**'
+      - 'tests/migration/**'
   workflow_dispatch:
     inputs:
       build_package:
-        description: 'Build an audited arm64 .deb on a non-main branch with the pinned Theos SDK'
+        description: 'Build an audited arm64 .deb from a selected mainline or feature revision with the pinned Theos SDK'
         type: boolean
         default: true
 
@@ -51,9 +64,10 @@ jobs:
             /ios9-native/control
             /ios9-native/Resources/Info.plist
             /ios9-native/Resources/sample_content.sqlite
-            /scripts/smoke-guard.mjs
-            /scripts/audit-ios9-deb.mjs
-            /scripts/prepare-native-db.mjs
+            /ios9-native/scripts/smoke-guard.mjs
+            /ios9-native/scripts/audit-ios9-deb.mjs
+            /ios9-native/tests/
+            /tools/prepare-native-db.mjs
 
       - name: Setup Node.js 24 without dependency installation
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -62,10 +76,10 @@ jobs:
 
       - name: Check DB tool syntax, N1–N4 sources, permissions, plist and bundled sample
         run: |
-          node --check scripts/prepare-native-db.mjs
-          node scripts/smoke-guard.mjs
+          node --check tools/prepare-native-db.mjs
+          node ios9-native/scripts/smoke-guard.mjs
           mkdir -p "$RUNNER_TEMP/worddrizzle-source-audit"
-          node scripts/audit-ios9-deb.mjs --source-only --report "$RUNNER_TEMP/worddrizzle-source-audit/build-audit.md"
+          node ios9-native/scripts/audit-ios9-deb.mjs --source-only --report "$RUNNER_TEMP/worddrizzle-source-audit/build-audit.md"
           cat "$RUNNER_TEMP/worddrizzle-source-audit/build-audit.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Recheck Debian control with Windows line endings
@@ -73,9 +87,9 @@ jobs:
           # Exercise the same audit on the same sparse inputs, not the package worktree.
           fixture=$(mktemp -d "$RUNNER_TEMP/worddrizzle-crlf.XXXXXX")
           cp -R --parents ios9-native/{Sources,Makefile,control,Resources/Info.plist,Resources/sample_content.sqlite,layout/DEBIAN/preinst} \
-            scripts/audit-ios9-deb.mjs "$fixture/"
+            ios9-native/scripts/audit-ios9-deb.mjs "$fixture/"
           sed -i 's/\r$//;s/$/\r/' "$fixture/ios9-native/control"
-          node "$fixture/scripts/audit-ios9-deb.mjs" --source-only --report "$fixture/crlf-audit.md"
+          node "$fixture/ios9-native/scripts/audit-ios9-deb.mjs" --source-only --report "$fixture/crlf-audit.md"
           cmp "$RUNNER_TEMP/worddrizzle-source-audit/build-audit.md" "$fixture/crlf-audit.md"
           echo 'Debian control: CRLF source audit matches the original checkout.' >> "$GITHUB_STEP_SUMMARY"
 
@@ -87,18 +101,36 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  data-tests:
+    name: Native synthetic data tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            tools/package-lock.json
+            ios9-native/tests/package-lock.json
+      - run: npm ci --prefix tools
+      - run: npm ci --prefix ios9-native/tests
+      - run: npm --prefix ios9-native/tests test
+
   package:
     name: Build and audit iOS 9 arm64 package
-    needs: source-only
+    needs: [source-only, data-tests]
     if: >-
       github.repository == 'fuchenw/WordDrizzle' &&
       ((github.event_name == 'workflow_dispatch' &&
         inputs.build_package &&
-        startsWith(github.ref, 'refs/heads/') &&
-        github.ref != 'refs/heads/main') ||
+        startsWith(github.ref, 'refs/heads/')) ||
        (github.event_name == 'pull_request' &&
         github.event.pull_request.head.repo.full_name == 'fuchenw/WordDrizzle' &&
-        github.base_ref == 'ios9-native'))
+        github.base_ref == 'main'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -170,8 +202,9 @@ jobs:
             /ios9-native/control
             /ios9-native/Resources/Info.plist
             /ios9-native/Resources/sample_content.sqlite
-            /scripts/smoke-guard.mjs
-            /scripts/audit-ios9-deb.mjs
+            /ios9-native/scripts/smoke-guard.mjs
+            /ios9-native/scripts/audit-ios9-deb.mjs
+            /ios9-native/tests/
 
       - name: Setup Node.js 24 for binary audit
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -213,7 +246,7 @@ jobs:
 
       - name: Cross-build and pseudo-sign only the sample app
         run: |
-          node scripts/smoke-guard.mjs
+          node ios9-native/scripts/smoke-guard.mjs
           private="$RUNNER_TEMP/worddrizzle-ios9-private"
           test -d "$private/sdks/iPhoneOS9.3.sdk"
           printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<plist version="1.0"><dict/></plist>' \
@@ -241,7 +274,7 @@ jobs:
           [[ "${#packages[@]}" == 1 && -f "${packages[0]}" && ! -L "${packages[0]}" ]]
           out="$audit/WordDrizzle-ios9-arm64.deb"
           install -m 0644 "${packages[0]}" "$out"
-          node scripts/audit-ios9-deb.mjs --deb "$out" --report "$audit/build-audit.md"
+          node ios9-native/scripts/audit-ios9-deb.mjs --deb "$out" --report "$audit/build-audit.md"
           (cd "$audit" && sha256sum WordDrizzle-ios9-arm64.deb > WordDrizzle-ios9-arm64.deb.sha256)
           cat "$audit/build-audit.md" >> "$GITHUB_STEP_SUMMARY"
 

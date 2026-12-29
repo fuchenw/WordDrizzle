@@ -1,5 +1,7 @@
 """Exercise both sides of the migration boundary in a disposable checkout."""
 import json
+import fnmatch
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -27,15 +29,13 @@ class Migration(unittest.TestCase):
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(data, encoding="utf-8")
 
-    def test_web_prefers_migrated_client(self):
+    def test_web_routes_only_to_canonical_client(self):
         self.put("index.html", "<!doctype html>")
-        for folder, marker in [("", "OLD_WEB"), ("web/", "NEW_WEB")]:
-            self.put(folder + "package.json", json.dumps({"scripts": {
-                "build": f'node -e "console.log(\'{marker}\')"' }}))
-            run = self.cmd("make", "web")
-            self.assertIn(marker, run.stdout)
-            if folder:
-                self.assertNotIn("OLD_WEB", run.stdout)
+        self.put("package.json", json.dumps({"scripts":{"build":"node -e \"console.log('OLD_WEB')\""}}))
+        self.put("web/package.json", json.dumps({"scripts":{"build":"node -e \"console.log('NEW_WEB')\""}}))
+        run = self.cmd("make", "web")
+        self.assertIn("NEW_WEB", run.stdout)
+        self.assertNotIn("OLD_WEB", run.stdout)
 
     def test_missing_client_does_not_recurse_into_root_wrapper(self):
         self.put("package.json", json.dumps({"scripts": {"build": "make web"}}))
@@ -46,7 +46,7 @@ class Migration(unittest.TestCase):
     def test_native_routes_only_to_native(self):
         missing = self.cmd("make", "native", check=False)
         self.assertNotEqual(missing.returncode, 0)
-        self.assertIn("a11b5bb", missing.stderr)
+        self.assertIn("No native client found", missing.stderr)
         self.put("ios9-native/Makefile", "package:\n\t@echo PACKAGE=$(FINALPACKAGE)\n")
         self.assertIn("PACKAGE=1", self.cmd("make", "native").stdout)
 
@@ -57,7 +57,7 @@ class Migration(unittest.TestCase):
                    "tools/local_private/seed.png", "private/test.epub", "sample.dict.dz",
                    "tools/temp/reader.sqlite-wal", "owner/export.json",
                    "ios9-native/Resources/owner.sqlite", "tools/sdks/dev.bin",
-                   "x/iPhoneOS9.sdk/lib/a", "ios9-native/.theos/test.o",
+                   "x/iPhoneOS9.sdk/lib/a", "ios9-native/.theos/test.o", "ios9-native/.obj/test.o", "x/.obj/generic.o",
                    "ios9-native/packages/new-file", "tools/build/result", "dist-ipad/app.html",
                    "release/test.deb", "release/test.ipa"],
             False: ["shared/fixtures/valid/synthetic.json", "shared/schema/exchange.json",
@@ -73,6 +73,34 @@ class Migration(unittest.TestCase):
                     r = self.cmd("git", "check-ignore", "--no-index", "-q", "--", path,
                                  check=False)
                     self.assertEqual(r.returncode, 0 if ignored else 1)
+
+    def test_ci_path_matrix(self):
+        # Parse only the simple path lists used in both event declarations.
+        # Do not require a YAML dependency in the root smoke entrypoint.
+        filters = {}
+        for kind, name in [("web", "web-ci.yml"), ("native", "ios9-native.yml")]:
+            source = (ROOT / ".github/workflows" / name).read_text()
+            events = re.findall(r"^  (push|pull_request):\n    branches: \[main\]\n    paths:\n((?:      - '[^']+'\n)+)", source, re.M)
+            self.assertEqual({e[0] for e in events}, {"push", "pull_request"})
+            lists = [re.findall(r"      - '([^']+)'", body) for _, body in events]
+            self.assertEqual(lists[0], lists[1])
+            filters[kind] = lists[0]
+        for path, expected in {
+            "web/components/Reader.tsx": {"web"},
+            "ios9-native/Sources/WDStorage.m": {"native"},
+            "web/services/textProcessor.ts": {"web", "native"},
+            "tools/prepare-native-db.mjs": {"web", "native"},
+            "shared/schema/v3.json": {"web", "native"},
+            "Makefile": {"web", "native"},
+            ".gitignore": {"web", "native"},
+            ".gitattributes": {"web", "native"},
+            ".github/workflows/web-ci.yml": {"web", "native"},
+            "docs/archive/legacy-ipad-html.md": set(),
+        }.items():
+            with self.subTest(path=path):
+                self.assertEqual({kind for kind, patterns in filters.items()
+                    if any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)}, expected)
+
 
 
 if __name__ == "__main__":

@@ -25,14 +25,15 @@ def test_coca(scratch):
     canonical = scratch / "canonical.json"
     wrapper = scratch / "wrapper.json"
     run(ROOT / "tools/build_coca_dictionary.py", "--source", source, "--output", canonical, cwd=scratch)
-    run(ROOT / "scripts/build_coca_dictionary.py", "--source", source, "--output", wrapper, cwd=scratch)
+    if (ROOT / "scripts/build_coca_dictionary.py").is_file():
+        run(ROOT / "scripts/build_coca_dictionary.py", "--source", source, "--output", wrapper, cwd=scratch)
+        assert canonical.read_bytes() == wrapper.read_bytes()
     expected = {
         "dog": {"rank": 1, "lemma": "dog", "level": 0, "definition": "狗; 犬"},
         "dogs": {"rank": 2, "lemma": "dogs", "level": 0, "definition": "复数"},
         "river": {"rank": 4, "lemma": "river", "level": 0, "definition": "河流"},
     }
     assert json.loads(canonical.read_text(encoding="utf-8")) == expected
-    assert canonical.read_bytes() == wrapper.read_bytes()
     if BASELINE:
         # Original CLI has fixed relative input and output; create those in a disposable cwd.
         original = scratch / "original"
@@ -59,7 +60,9 @@ def test_frequency(scratch):
     (stubs / "breame.py").write_text(
         "class spelling:\n    BRITISH_ENGLISH_SPELLINGS={'colour':'color'}\n"
         "    AMERICAN_ENGLISH_SPELLINGS={'color':'colour'}\n")
-    scripts = [ROOT / "tools/build_frequency.py", ROOT / "scripts/build_frequency.py"]
+    scripts = [ROOT / "tools/build_frequency.py"]
+    if (ROOT / "scripts/build_frequency.py").is_file():
+        scripts.append(ROOT / "scripts/build_frequency.py")
     if BASELINE:
         scripts.append(BASELINE / "scripts/build_frequency.py")
     for i, script in enumerate(scripts):

@@ -74,6 +74,7 @@ build/
 sdks/
 *.sdk/
 obj/
+.obj/
 ios9-native/packages/
 *.deb
 *.ipa

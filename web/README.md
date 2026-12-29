@@ -12,7 +12,7 @@ npm run build
 npm run preview
 ```
 
-迁移期间根目录的 `npm ci` 会安装 web 依赖，根目录的 `npm run dev/build/typecheck/test/test:browser/test:dictionary/preview` 转发相同命令；`make web` 仍可用。真正的依赖锁在 web/，构建产物在 web/dist/。
+根目录运行 `npm ci --prefix web` 后可直接执行 `make web`；其余命令请在 web/ 下运行，或使用 `npm --prefix web run <命令>`。迁移时期的根 npm 转发器已收回。依赖锁在 web/，构建产物在 web/dist/。
 
 **原有数据不移动、不重置。** 同一个浏览器配置保持原协议、域名、端口（开发默认 http://127.0.0.1:3000，预览默认 4173），继续读 OpenDialectDB。自行换域名、端口或浏览器仍然会进入其他来源的数据；学习导出不是整机备份。
 

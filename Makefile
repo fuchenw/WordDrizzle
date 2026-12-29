@@ -1,17 +1,16 @@
-# Root dispatcher; keep the two clients' dependencies and build systems separate.
-WEB_DIR := $(if $(wildcard web/package.json),web,$(if $(and $(wildcard package.json),$(wildcard index.html)),.))
+# Two independent client build entrypoints; install each client's dependencies first.
 .PHONY: web native
 
 web:
-ifeq ($(WEB_DIR),)
-	$(error No Web client found: expected web/package.json or the pre-migration root client)
+ifeq ($(wildcard web/package.json),)
+	$(error No Web client found: expected web/package.json)
 else
-	npm --prefix "$(WEB_DIR)" run build
+	npm --prefix web run build
 endif
 
 native:
 ifeq ($(wildcard ios9-native/Makefile),)
-	$(error Native has not migrated yet. Build ios9-native at a11b5bb in a separate checkout; see docs/migration/entrypoints.md)
+	$(error No native client found: expected ios9-native/Makefile)
 else
 	$(MAKE) -C ios9-native package FINALPACKAGE=1
 endif

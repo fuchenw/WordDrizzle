@@ -2,8 +2,26 @@ name: Web CI
 on:
   push:
     branches: [main]
+    paths:
+      - 'web/**'
+      - 'tools/**'
+      - 'shared/**'
+      - 'Makefile'
+      - '.gitignore'
+      - '.gitattributes'
+      - '.github/workflows/**'
+      - 'tests/migration/**'
   pull_request:
     branches: [main]
+    paths:
+      - 'web/**'
+      - 'tools/**'
+      - 'shared/**'
+      - 'Makefile'
+      - '.gitignore'
+      - '.gitattributes'
+      - '.github/workflows/**'
+      - 'tests/migration/**'
 permissions:
   contents: read
 jobs:
@@ -11,11 +29,46 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '24'
           cache: npm
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm test
-      - run: npm run build
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --prefix web
+      - run: npm --prefix web run typecheck
+      - run: npm --prefix web test
+      - run: make web
+      - run: python3 tests/migration/test_entrypoints.py
+      - name: Browser smoke on production preview
+        run: |
+          cd web
+          npx playwright install --with-deps chromium
+          node node_modules/vite/bin/vite.js preview --host 127.0.0.1 --port 3000 --strictPort &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 40); do
+            curl -fsS http://127.0.0.1:3000 >/dev/null && break
+            sleep 1
+          done
+          BROWSER_CHANNEL=bundled APP_URL=http://127.0.0.1:3000 npm run test:browser
+  offline-tools:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: tools/package-lock.json
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065b
+        with:
+          python-version: '3.12'
+      - run: npm ci --prefix tools
+      - run: python -m pip install -r tools/requirements.in
+      - run: node tools/test-native-tools.mjs
+      - run: python tools/test-python-tools.py

@@ -10,7 +10,7 @@
 | 04 | [迁入 iOS 9 原生客户端](issues/04-native.md) | 02 | 云端通过；设备待终验 |
 | 05 | [迁移离线制库工具](issues/05-tools.md) | 02 | 云端通过 |
 | 06 | [封存轻量 HTML 版](issues/06-legacy.md) | 01 | 云端通过；iPad 真机未复验 |
-| 07 | [验收单主干并收回旧入口](issues/07-integrate.md) | 03、04、05、06 | 云端进行中 |
+| 07 | [验收单主干并收回旧入口](issues/07-integrate.md) | 03、04、05、06 | 云端通过；本机切换待终验 |
 | 08 | [锁定 V3 学习数据边界](issues/08-contract.md) | 02 | 独立云端进行中 |
 | 09 | [Web 升级本地学习库](issues/09-web-storage.md) | 03、08 | 待实施 |
 | 10 | [iOS 升级本地学习库](issues/10-ios-storage.md) | 04、08 | 待实施 |

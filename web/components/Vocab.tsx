@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db, getUserSettings, syncWordVocabStatus, updateUserSettings } from '../services/db';
+import { db, readLearningVocab, getUserSettings, syncWordVocabStatus, updateUserSettings } from '../services/db';
 import { overdue } from '../services/srs';
 import { csvRows, exportVocabCsv } from '../services/export';
 import { generateHeadwordCandidates } from '../services/lemmatizer';
@@ -9,7 +9,7 @@ import { KnownWordStatus, VocabWord } from '../types';
 import { Speak } from './Preferences';
 
 export default function Vocab() {
-  const words = useLiveQuery(() => db.vocab.toArray(), [], []);
+  const words = useLiveQuery(readLearningVocab, [], []);
   const settings = useLiveQuery(getUserSettings);
   const [query, search] = useState(''),
     [rating, filter] = useState(''),
@@ -50,11 +50,11 @@ export default function Vocab() {
         ? due(b) - due(a)
         : sort === 'Lookups'
           ? b.lookupCount - a.lookupCount
-          : b.updatedAt - a.updatedAt
+          : (b.updatedAt??0) - (a.updatedAt??0)
     );
   const first = list[0];
   async function rate(w: VocabWord, r: KnownWordStatus) {
-    await syncWordVocabStatus(w.word, r);
+    await syncWordVocabStatus(w.word, r, undefined, quiz?'review':'rating');
     show('');
     if (quiz) skip((prev) => [...prev, w.word]);
   }
@@ -147,7 +147,7 @@ export default function Vocab() {
       {!list.length && <p className="my-8">No words left in this view.</p>}
       {list.slice(0, quiz ? 1 : limit).map((w) => (
         <article key={w.word} className="rounded-xl border p-5 bg-white my-3 break-words">
-          <span className="float-right text-blue-700">Rating {w.rating}</span>
+          <span className="float-right text-blue-700">Rating {w.rating??'—'}</span>
           <strong className="text-xl font-serif">{w.word}</strong>
           <p className="text-sm text-slate-500">
             {w.bookTitle} · {w.lookupCount} lookups ·{' '}
@@ -165,9 +165,9 @@ export default function Vocab() {
               {w.contextSentence && (
                 <details open={quiz}>
                   <summary>Examples</summary>
-                  {w.contextSentence.split(' | ').map((sentence) => (
-                    <p key={sentence}>{sentence}</p>
-                  ))}
+                  {w.learningSentences.length ? w.learningSentences.map(row => (
+                    <p key={row.id}>{row.text}{row.source_title&&<small> · {row.source_title}</small>}</p>
+                  )) : <p>{w.contextSentence}</p>}
                 </details>
               )}
               <Speak settings={settings} word={w.word} context={w.contextSentence} />

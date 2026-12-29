@@ -7,7 +7,9 @@ export type Bookmark = {
   note: string;
   createdAt: number;
 };
-import Dexie, { Table } from 'dexie';
+import Dexie, { Table, type Transaction } from 'dexie';
+import { captureMigrationBackup, migrateLearning, inferRating, oldTables, localLearningTables } from './learningMigration';
+import { compareLearningEvents, learningTables, makeSentence, makeTerm, newEventId, isRating, normalizeTerm, knownTime, knownCount, type Term, type Sentence, type RatingEvent, type LookupBaseline, type LookupEvent, type ReadingEvent, type FavoriteEvent, type SentenceDeletion, type SentenceLocation, type LearningRows } from './learning';
 import { SETTINGS_ID, normalizeSettings } from './settings';
 import {
   Annotation,
@@ -21,8 +23,19 @@ import {
 } from '../types';
 import { normalizeWordKey, type VocabRow } from './nativeSync';
 
-class WordDrizzleDB extends Dexie {
-  books!: Table<Book>;
+export class WordDrizzleDB extends Dexie {
+  terms!: Table<Term,string>;
+  sentences!: Table<Sentence,string>;
+  rating_events!: Table<RatingEvent,string>;
+  lookup_baselines!: Table<LookupBaseline,string>;
+  lookup_events!: Table<LookupEvent,string>;
+  reading_events!: Table<ReadingEvent,string>;
+  favorite_events!: Table<FavoriteEvent,string>;
+  sentence_deletions!: Table<SentenceDeletion,string>;
+  sentenceLocations!: Table<SentenceLocation, [string,number,string]>;
+  migrationBackup!: Table<{table:string;key:any;row:any},number>;
+  legacyAmbiguities!: Table<{table:string;key:string;reason:string;value:unknown},number>;
+  books!: Table<Book,number>;
   vocab!: Table<VocabWord>;
   settings!: Table<UserSettingsRecord>;
   annotations!: Table<Annotation>;
@@ -32,9 +45,9 @@ class WordDrizzleDB extends Dexie {
   bookmarks!: Table<Bookmark, number>;
   pending!: Table<{ word: string; count: number }, string>;
   ratings!: Table<{ word: string; rating: KnownWordStatus; stamp: number }, string>;
-  constructor() {
+  constructor(name='OpenDialectDB', migrationHook?: (tx: Transaction)=>Promise<void>) {
     // Keep existing libraries accessible after the rename.
-    super('OpenDialectDB');
+    super(name);
     // Version 2: Ensure clean schema initialization
     this.version(2).stores({
       books: '++id, &hash, title, lastCfi, addedDate',
@@ -74,12 +87,23 @@ class WordDrizzleDB extends Dexie {
                   ? Number(w.level) === 5
                     ? '5'
                     : 'w'
-                  : (String(w.level || 1) as KnownWordStatus);
+                  : inferRating(w) ?? undefined;
             w.bookTitle = titles.get(w.bookId);
             w.lookupCount = 0;
-            w.updatedAt = w.addedDate;
+            w.updatedAt = knownTime(w.addedDate) ?? undefined;
           });
       });
+    this.version(5).stores({
+      terms: 'id,&text,kind', sentences: 'id,term_id', rating_events: 'id,term_id',
+      lookup_baselines: 'term_id', lookup_events: 'id,term_id', reading_events: 'id,day',
+      favorite_events: 'id,sentence_id', sentence_deletions: 'sentence_id',
+      sentenceLocations: '[sentence_id+bookId+cfi],sentence_id,bookId',
+      migrationBackup: '++id,table', legacyAmbiguities: '++id,table'
+    }).upgrade(async tx => {
+      await captureMigrationBackup(tx);
+      await migrateLearning(tx);
+      if(migrationHook) await migrationHook(tx); // test-only failure injection
+    });
   }
 }
 
@@ -103,20 +127,25 @@ export const getUserSettings = async () => {
 
 type SettingsPatch = Partial<UserSettingsRecord>;
 export const updateUserSettings = (patch: SettingsPatch | ((current: UserSettingsRecord) => SettingsPatch)) =>
-  db.transaction('rw', db.settings, db.ratings, async () => {
+  db.transaction('rw', [db.settings, db.ratings, db.terms, db.rating_events], async () => {
     const current = await getUserSettings();
     const updates = typeof patch === 'function' ? patch(current) : patch;
     const next = normalizeSettings({ ...current, ...updates });
     if ('knownWords' in updates && updates.knownWordsUpdatedAt === undefined) {
       next.knownWordsUpdatedAt = Math.max(Date.now(), current.knownWordsUpdatedAt + 1);
     }
+    if('knownWords' in updates)for(const [word,rating] of Object.entries(next.knownWords)) {
+      if(isRating(rating)&&current.knownWords[word]!==rating) {
+        const term=await ensureTerm(word);
+        await db.rating_events.add({id:newEventId(),term_id:term.id,at_ms:Date.now(),rating,kind:'rating'});
+      }
+    }
     await db.settings.put(next);
     await db.ratings.clear();
     return next;
   });
 
-export const setWordStatus = (word: string, status: KnownWordStatus) =>
-  db.ratings.put({ word, rating: status, stamp: Date.now() });
+export const setWordStatus = (word: string, status: KnownWordStatus) => syncWordVocabStatus(word,status);
 
 export const addBookToLibrary = async (
   file: File,
@@ -141,61 +170,14 @@ export const updateBookProgress = async (id: number, cfi: string) => {
   await db.books.update(id, { lastCfi: cfi });
 };
 
-export const markWordAsKnown = async (word: string) => {
-  const existing = await db.vocab.where('word').equals(word).first();
-  if (existing) {
-    if (existing.id) await db.vocab.update(existing.id, { status: WordStatus.Known });
-  } else {
-    await db.vocab.add({
-      word,
-      level: 0,
-      status: WordStatus.Known,
-      addedDate: Date.now()
-    });
-  }
+export const markWordAsKnown = (word:string)=>syncWordVocabStatus(word,'w');
+// Learning terms have no destructive bulk removal. Legacy helper removes
+// only its local display row; immutable history is retained.
+export const removeKnownWord=async(word:string)=>{
+  const old=await db.vocab.get({word});if(old?.id&&old.status===WordStatus.Known)await db.vocab.delete(old.id);
 };
-
-export const removeKnownWord = async (word: string) => {
-  const existing = await db.vocab.where('word').equals(word).first();
-  if (!existing?.id) return;
-  if (existing.status === WordStatus.Known) {
-    await db.vocab.delete(existing.id);
-  }
-};
-
-export const addWordToLearning = async (
-  word: string,
-  level: number,
-  translation: string,
-  context: string,
-  bookId: number
-) => {
-  await db.transaction('rw', db.vocab, async () => {
-    const existing = await db.vocab.where('word').equals(word).first();
-    if (existing) {
-      if (existing.id) {
-        await db.vocab.update(existing.id, {
-          status: WordStatus.Learning,
-          translation: translation || existing.translation,
-          contextSentence: context || existing.contextSentence,
-          bookId,
-          level,
-          addedDate: Date.now()
-        });
-      }
-    } else {
-      await db.vocab.add({
-        word,
-        level,
-        status: WordStatus.Learning,
-        translation,
-        contextSentence: context,
-        bookId,
-        addedDate: Date.now()
-      });
-    }
-  });
-};
+export const addWordToLearning=(word:string,level:number,translation:string,context:string,bookId:number)=>
+  syncWordVocabStatus(word,isRating(String(level))?String(level) as KnownWordStatus:'1',{translation,context,bookId});
 
 export function mergeContextSentences(existing = '', incoming = '', maxCount = 3, maxLength = 600) {
   const unique = new Map<string, string>();
@@ -210,27 +192,102 @@ export function mergeContextSentences(existing = '', incoming = '', maxCount = 3
     .replace(/[\uD800-\uDBFF]$/, '');
 }
 
-export const recordLookup = (word: string) =>
-  db.transaction('rw', db.vocab, db.pending, async () => {
-    word = normalizeWordKey(word);
+export type LearningContext = { translation?: string; context?: string; bookId?: number; bookTitle?: string; cfi?: string };
+const contextTables=[db.terms,db.sentences,db.sentence_deletions,db.sentenceLocations,db.books,db.legacyAmbiguities];
+const metaValid=(s:unknown)=>typeof s==='string'&&!!s.trim();
+async function ensureTerm(raw:string) {
+  const term=makeTerm(raw);
+  await db.terms.put(term);
+  return term;
+}
+async function saveSentenceInTransaction(term:Term, context:LearningContext, time:number|null) {
+  if(!context.context?.trim())return null;
+  const book=context.bookId===undefined?undefined:await db.books.get(context.bookId);
+  let sentence:Sentence;
+  try{sentence=makeSentence(term.id,context.context,context.bookTitle??book?.title??null,time);}
+  catch {await db.legacyAmbiguities.add({table:'sentences',key:term.id,reason:'unrepresentable local context',value:context.context});return null;}
+  if(await db.sentence_deletions.get(sentence.id)) return null;
+  const old=await db.sentences.get(sentence.id);
+  if(old) sentence.created_at_ms=old.created_at_ms===null?time:time===null?old.created_at_ms:Math.min(old.created_at_ms,time);
+  await db.sentences.put(sentence);
+  if(book?.hash && book.id!==undefined && context.cfi) await db.sentenceLocations.put({
+    sentence_id:sentence.id,bookId:book.id,bookHash:book.hash,cfi:context.cfi
+  });
+  return sentence;
+}
+export const saveLearningSentence=(raw:string,context:LearningContext,at_ms=Date.now())=>
+  db.transaction('rw',contextTables,async()=>{
+    if(!metaValid(context.context))throw new Error('Sentence not available');
+    const term=await ensureTerm(raw);
+    const row=await saveSentenceInTransaction(term,context,at_ms);
+    if(!row)throw new Error('Sentence empty or already deleted');
+    return row;
+  });
+export const setLearningFavorite=(sentence_id:string,favorite:boolean)=>
+  db.transaction('rw',[db.sentences,db.sentence_deletions,db.favorite_events],async()=>{
+    if(!await db.sentences.get(sentence_id)||await db.sentence_deletions.get(sentence_id))throw new Error('Sentence not available');
+    const row={id:newEventId(),sentence_id,at_ms:Date.now(),favorite};
+    await db.favorite_events.add(row);return row;
+  });
+export const deleteLearningSentence=(sentence_id:string)=>
+  db.transaction('rw',[db.sentences,db.sentence_deletions,db.favorite_events,db.sentenceLocations],async()=>{
+    if(!await db.sentences.get(sentence_id)&&!await db.sentence_deletions.get(sentence_id))throw new Error('Sentence not available');
+    await db.sentence_deletions.put({sentence_id});
+    await db.sentences.delete(sentence_id);
+    await db.favorite_events.where('sentence_id').equals(sentence_id).delete();
+    await db.sentenceLocations.where('sentence_id').equals(sentence_id).delete();
+  });
+export const recordLookup = (raw: string, meta?:LearningContext) =>
+  db.transaction('rw', [db.vocab, db.pending,db.lookup_baselines,db.lookup_events,...contextTables], async () => {
+    const term=await ensureTerm(raw);
+    const current=(await db.lookup_baselines.get(term.id))?.count??0;
+    const oldCount=(await db.lookup_events.where('term_id').equals(term.id).toArray()).reduce((n,r)=>n+r.count,current);
+    if(!Number.isSafeInteger(oldCount+1))throw new Error('Learning lookup total exceeds safe integer');
+    await db.lookup_events.add({id:newEventId(),term_id:term.id,at_ms:Date.now(),count:1});
+    if(meta) await saveSentenceInTransaction(term,meta,Date.now());
+    const word=term.text;
     const w = await db.vocab.get({ word });
     if (w) await db.vocab.update(w.id, { lookupCount: (w.lookupCount ?? 0) + 1 });
     else await db.pending.put({ word, count: ((await db.pending.get(word))?.count ?? 0) + 1 });
   });
-
+export const recordLearningLookup=recordLookup;
+export const readLearningRows=()=>db.transaction('r',learningTables.map(n=>db.table(n)),async()=>{
+  const result={format_version:3} as LearningRows;
+  for(const name of learningTables) (result[name] as any)=await db.table(name).toArray();
+  return result;
+});
+export const recordLearningReading=(row:Omit<ReadingEvent,'id'>,legacy?:Omit<ReadingSessionRow,'id'>)=>
+  db.transaction('rw',[db.reading_events,db.readingSessions],async()=>{
+    if(knownTime(row.at_ms)===null || row.day===null || row.utc_offset_min===null ||
+       !Number.isInteger(row.utc_offset_min)||Math.abs(row.utc_offset_min)>840 ||
+       knownCount(row.duration_ms)===null||row.duration_ms>86400000||knownCount(row.chars_read)===null||
+       (!row.duration_ms&&!row.chars_read))throw new Error('Invalid reading activity');
+    const shifted=row.at_ms+row.utc_offset_min*60000, end=shifted+Math.max(row.duration_ms-1,0);
+    if(shifted<0||end>253402300799999||Math.floor(shifted/86400000)!==Math.floor(end/86400000)||
+      new Date(shifted).toISOString().slice(0,10)!==row.day)throw new Error('Unsplit or inconsistent reading interval');
+    const prior=await db.reading_events.where('day').equals(row.day).toArray();
+    if(!Number.isSafeInteger(prior.reduce((n,r)=>n+r.duration_ms,row.duration_ms))||
+       !Number.isSafeInteger(prior.reduce((n,r)=>n+r.chars_read,row.chars_read)))throw new Error('Daily reading total exceeds safe integer');
+    const event={id:newEventId(),...row};await db.reading_events.add(event);
+    if(legacy) await db.readingSessions.add(legacy as ReadingSessionRow);
+    return event;
+  });
 export const syncWordVocabStatus = async (
   raw: string,
   rating: KnownWordStatus,
-  meta?: { translation?: string; context?: string; bookId?: number; bookTitle?: string; cfi?: string }
+  meta?: LearningContext, kind: 'rating'|'review'='rating'
 ) => {
-  const word = normalizeWordKey(raw.replace(/\s+/g, ' '));
-  if (!word) return;
+  const word = normalizeTerm(raw);
   return db.transaction(
     'rw',
-    [db.vocab, db.ratings, db.vocabEvents, db.pending, db.annotations],
+    [db.vocab, db.ratings, db.vocabEvents, db.pending, db.annotations, db.rating_events,...contextTables],
     async () => {
       const old = await db.vocab.get({ word });
-      const stamp = Math.max(Date.now(), (old?.updatedAt ?? 0) + 1);
+      const at_ms=Date.now();
+      const stamp = Math.max(at_ms, (old?.updatedAt ?? 0) + 1);
+      const term=await ensureTerm(raw);
+      await db.rating_events.add({id:newEventId(),term_id:term.id,at_ms,rating,kind});
+      if(meta)await saveSentenceInTransaction(term,meta,at_ms);
       const next: VocabWord = {
         ...old,
         word,
@@ -266,6 +323,8 @@ export const syncWordVocabStatus = async (
     }
   );
 };
+
+export const recordLearningRating=syncWordVocabStatus;
 
 const ratingToWordStatus = (rating: KnownWordStatus): WordStatus => {
   if (rating === '1' || rating === '2' || rating === '3' || rating === '4') {
@@ -434,3 +493,72 @@ export const addAnnotation = async (
     addedDate: Date.now()
   });
 };
+
+// Full local migration snapshot, not an exchange file. Old tables remain in
+// place after upgrading. An explicit restore should only be used before any
+// new activity; do not clear or overwrite later reader records implicitly.
+export const readMigrationBackup=()=>db.migrationBackup.toArray();
+export async function restoreMigrationBackup(target:WordDrizzleDB, source=db) {
+  if(target.name===source.name)throw new Error('Restore into a separate empty database only');
+  const saved=await source.migrationBackup.toArray();
+  if(!saved.length)throw new Error('No stored migration backup');
+  await target.transaction('rw', [...oldTables,...learningTables,...localLearningTables].map(n=>target.table(n)),async(tx)=>{
+    for(const name of [...oldTables,...learningTables,...localLearningTables])
+      if(await tx.table(name).count())throw new Error('Recovery database must be empty');
+    for(const name of oldTables) {
+      for(const row of saved.filter(r=>r.table===name)) await tx.table(name).add(row.row);
+    }
+    await captureMigrationBackup(tx);
+    await migrateLearning(tx);
+  });
+}
+export function projectLearningVocab(rows:LearningRows,old:VocabWord[]) {
+  const byTerm=new Map<string,VocabWord>();
+  for(const w of old) {try {byTerm.set(makeTerm(w.word).id,w);}catch{/* unrepresentable legacy row remains stored */}}
+  const ratings=new Map<string,RatingEvent>();
+  for(const event of rows.rating_events) {
+    const prior=ratings.get(event.term_id);
+    if(!prior||compareLearningEvents(prior,event)<0)ratings.set(event.term_id,event);
+  }
+  const counts=new Map(rows.lookup_baselines.map(r=>[r.term_id,r.count]));
+  for(const event of rows.lookup_events)counts.set(event.term_id,(counts.get(event.term_id)??0)+event.count);
+  const sentences=new Map<string,Sentence[]>();
+  for(const row of rows.sentences) {const list=sentences.get(row.term_id)??[];list.push(row);sentences.set(row.term_id,list);}
+  const projection=rows.terms.map(term=>{
+    const prev=byTerm.get(term.id),winner=ratings.get(term.id),rating=winner?.rating;
+    const list=sentences.get(term.id)??[];
+    return {...prev,word:term.text,rating,status:rating?ratingToWordStatus(rating):WordStatus.Unknown,
+      level:rating?ratingToWordLevel(rating):prev?.level??WordLevel.Rare,lookupCount:counts.get(term.id)??0,
+      updatedAt:winner?.at_ms??undefined,addedDate:prev?.addedDate??0,
+      contextSentence:list.map(s=>s.text).join(' | '),bookTitle:list[0]?.source_title??undefined,learningSentences:list} as VocabWord & {learningSentences:Sentence[]};
+  });
+  const canonical=new Set(rows.terms.map(t=>t.id));
+  return [...projection,...old.filter(w=>{try{return !canonical.has(makeTerm(w.word).id);}catch{return true;}}).map(w=>({...w,learningSentences:[] as Sentence[]}))];
+}
+export const readLearningVocab=()=>db.transaction('r',[db.vocab, ...learningTables.map(n=>db.table(n))],async()=>
+  projectLearningVocab(await readLearningRows(),await db.vocab.toArray()));
+
+// 11 calls after replacing/merging the eight canonical stores, inside its
+// existing transaction (must include vocab, settings and ratings). No network,
+// no wire parsing, and local book/CFI/translation fields survive projection.
+export async function refreshLearningCompatibility(tx:Transaction,rows:LearningRows) {
+  const table=tx.table('vocab'),existing=await table.toArray() as VocabWord[];
+  const projected=projectLearningVocab(rows,existing);
+  const exactWords=new Map(existing.map(w=>[w.word,w]));
+  const termIds=new Set(rows.terms.map(t=>t.id));
+  const knownWords:KnownWordsMap=Object.create(null);
+  for(const item of projected) {
+    let id:string;try{id=makeTerm(item.word).id;}catch{continue;}
+    if(!termIds.has(id))continue;
+    const {learningSentences:_,...record}=item;
+    if(isRating(record.rating))knownWords[record.word]=record.rating;
+    const exact=exactWords.get(record.word);
+    // Keep legacy duplicate raw-word originals, but prefer an existing exact
+    // row to avoid the unique word index when canonicalizing an alias.
+    if(exact?.id!==undefined)record.id=exact.id;
+    await table.put(record);
+  }
+  const settings=normalizeSettings(await tx.table('settings').get(SETTINGS_ID));
+  await tx.table('settings').put({...settings,knownWords});
+  await tx.table('ratings').clear();
+}

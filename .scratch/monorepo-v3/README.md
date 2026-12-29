@@ -12,9 +12,9 @@
 | 06 | [封存轻量 HTML 版](issues/06-legacy.md) | 01 | 云端通过；iPad 真机未复验 |
 | 07 | [验收单主干并收回旧入口](issues/07-integrate.md) | 03、04、05、06 | 云端通过；本机切换待终验 |
 | 08 | [锁定 V3 学习数据边界](issues/08-contract.md) | 02 | 云端通过 |
-| 09 | [Web 升级本地学习库](issues/09-web-storage.md) | 03、08 | 云端进行中 |
+| 09 | [Web 升级本地学习库](issues/09-web-storage.md) | 03、08 | 云端通过 |
 | 10 | [iOS 升级本地学习库](issues/10-ios-storage.md) | 04、08 | 云端通过；设备待终验 |
-| 11 | [Web 仅交换 V3 学习数据](issues/11-web-exchange.md) | 09 | 待实施 |
+| 11 | [Web 仅交换 V3 学习数据](issues/11-web-exchange.md) | 09 | 云端进行中 |
 | 12 | [iOS 仅交换 V3 学习数据](issues/12-ios-exchange.md) | 10 | 云端进行中 |
 | 13 | [验证双端离线合并](issues/13-roundtrip.md) | 11、12 | 待实施 |
 | 14 | [Web 个人语料卡片](issues/14-web-corpus.md) | 09 | 待实施 |

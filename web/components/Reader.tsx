@@ -294,7 +294,7 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
   const handleWordClick = (word: string, rect: DOMRect, context: string, surface?: string) => {
     setSelectedPhrase(null);
     activity.current();
-    void recordLookup(word);
+    void recordLookup(word,{context,bookId:bookIdRef.current,bookTitle:book.title});
     setSelectedWord({ word, rect, context, surface });
   };
 
@@ -353,7 +353,7 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
       selectionPendingRef.current = null;
       setSelectedWord(null);
       activity.current();
-      void recordLookup(pending.text.replace(/\s+/g,' '));
+      void recordLookup(pending.text.replace(/\s+/g,' '),{context:pending.context,bookId:bookIdRef.current,bookTitle:book.title,cfi:pending.cfiRange});
       setSelectedPhrase({
         text: pending.text,
         cfiRange: pending.cfiRange,

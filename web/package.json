@@ -9,6 +9,7 @@
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test services/__tests__/*.test.ts",
     "test:browser": "node scripts/test-browser.mjs",
+    "test:review": "node scripts/test-sentence-review-browser.mjs",
     "test:corpus": "node scripts/test-corpus-browser.mjs",
     "test:dictionary": "node scripts/test-local-dictionary.mjs",
     "preview": "vite preview"

@@ -120,7 +120,7 @@
 @end
 
 typedef NS_ENUM(NSInteger, WDSyncAction) {
-    WDSyncExportV2 = 1, WDSyncExportCSV, WDSyncImportJSON, WDSyncImportYAML, WDSyncExportYAML
+    WDSyncExportV3 = 1, WDSyncExportCSV, WDSyncImportJSON, WDSyncImportYAML, WDSyncExportYAML
 };
 
 @implementation WDSettingsViewController (Exchange)
@@ -163,10 +163,10 @@ typedef NS_ENUM(NSInteger, WDSyncAction) {
     syncHelp.numberOfLines = 0;
     syncHelp.font = [UIFont systemFontOfSize:15];
     syncHelp.textColor = self.secondary;
-    syncHelp.text = @"用于双端同步与完整备份（JSON v2），保留生词本数据、文件夹、书签、查词次数与学习历史。合并请将 import.json 放入 Documents/WordDrizzle/（兼容原有文件名），合并前先备份。";
+    syncHelp.text = @"仅同步学习记录（JSON V3）：词汇、独立原句、评级与复习、查词和阅读历史；不含书籍、书签、位置或设备设置。将 import.json 放入 Documents/WordDrizzle/，先预览后确认。旧 V2 不支持。";
     [syncCard addArrangedSubview:syncHelp];
     NSArray *syncActions = @[
-        @[@(WDSyncExportV2), @"导出学习记录 (JSON)", @"export.v2"],
+        @[@(WDSyncExportV3), @"导出学习记录 (JSON)", @"export.v3"],
         @[@(WDSyncImportJSON), @"合并学习记录 (JSON)", @"import.json"]
     ];
     for (NSArray *item in syncActions) {
@@ -185,7 +185,7 @@ typedef NS_ENUM(NSInteger, WDSyncAction) {
     status.numberOfLines = 0;
     status.font = [UIFont systemFontOfSize:15];
     status.accessibilityIdentifier = @"wd.settings.sync.status";
-    status.text = @"导出与备份保存在 exports/，含学习原句，请妥善保管。";
+    status.text = @"导出保存在 exports/；确认导入前创建完整 SQLite 备份于 .learning-backups/，请妥善保管。";
     [syncCard addArrangedSubview:status];
     self.exchangeStatus = status;
 }
@@ -221,22 +221,21 @@ typedef NS_ENUM(NSInteger, WDSyncAction) {
         NSDictionary *result = nil;
         NSURL *file = nil;
         switch (action) {
-            case WDSyncExportV2: file = [WDExchange exportWithError:&error]; break;
+            case WDSyncExportV3: file = [WDExchange exportWithError:&error]; break;
             case WDSyncExportYAML: file = [WDExchange exportWordbookYAMLWithError:&error]; break;
             case WDSyncExportCSV: file = [WDExchange exportCSVForBookID:bookID
                                                          learningOnly:learningOnly
                                                          stubbornOnly:stubbornOnly
                                                           incremental:incremental
                                                                 error:&error]; break;
-            case WDSyncImportJSON: result = [WDExchange importWithError:&error]; break;
+            case WDSyncImportJSON: break; // JSON uses the reviewed-plan flow below.
             case WDSyncImportYAML: result = [WDExchange importWordbookWithError:&error]; break;
         }
         NSString *message = nil;
         if (result) {
             message = [NSString stringWithFormat:
-                @"%@完成。冲突 %@ 条：采用导入 %@ 条，保留本地 %@ 条。\n导入前备份：exports/%@",
-                action == WDSyncImportJSON ? @"合并" : @"导入",
-                result[@"conflicts"], result[@"incomingWins"], result[@"localWins"], result[@"backup"]];
+                @"导入完成。新增 %@、更新 %@、跳过 %@、删除 %@、冲突 %@。\n完整备份：%@",
+                result[@"added"],result[@"updated"],result[@"skipped"],result[@"removed"],result[@"conflicts"],result[@"backup"]];
         } else if (file) {
             if (action == WDSyncExportYAML) {
                 message = [@"已导出词汇评级到 Documents/WordDrizzle/exports/" stringByAppendingString:file.lastPathComponent];
@@ -311,20 +310,46 @@ typedef NS_ENUM(NSInteger, WDSyncAction) {
     }];
 }
 
+- (void)previewLearningImport {
+    self.exchangeBusy=YES;self.navigationItem.prompt=@"正在校验 V3 并预览…";
+    __weak typeof(self) weakSelf=self;
+    [self.catalogQueue addOperationWithBlock:^{
+        NSError *error=nil;NSDictionary *plan=[WDExchange previewImportFromURL:nil error:&error];
+        [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+            WDSettingsViewController *settings=weakSelf;
+            if(!settings)return;
+            [settings finishExchange:plan?@"请核对合并预览。":(error.localizedDescription?:@"V3 校验失败。") forVocab:NO];
+            if(!plan||settings.presentedViewController||settings.navigationController.topViewController!=settings)return;
+            NSString *message=[NSString stringWithFormat:@"新增 %@、更新 %@、跳过 %@、删除 %@、冲突 %@。\n确认后先备份完整 SQLite；位置、书架和设备设置不变。",plan[@"added"],plan[@"updated"],plan[@"skipped"],plan[@"removed"],plan[@"conflicts"]];
+            UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"V3 合并预览" message:message preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+            [alert addAction:[UIAlertAction actionWithTitle:@"备份并合并" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
+                WDSettingsViewController *owner=weakSelf;if(!owner||owner.exchangeBusy)return;
+                owner.exchangeBusy=YES;owner.navigationItem.prompt=@"正在备份并合并…";
+                void (^refresh)(void)=[owner.onLibraryChanged copy];
+                [owner.catalogQueue addOperationWithBlock:^{
+                    NSError *applyError=nil;NSDictionary *result=[WDExchange applyImportPlan:plan error:&applyError];
+                    NSString *text=result?[NSString stringWithFormat:@"V3 合并完成。完整备份：%@",result[@"backup"]]: (applyError.localizedDescription?:@"未合并。");
+                    [[NSOperationQueue mainQueue] addOperationWithBlock:^{if(result&&refresh)refresh();[weakSelf finishExchange:text forVocab:NO];}];
+                }];
+            }]];
+            [settings presentViewController:alert animated:YES completion:nil];
+        }];
+    }];
+}
+
 - (void)chooseSyncAction:(UIButton *)button {
     if (self.exchangeBusy || self.presentedViewController || self.navigationController.topViewController != self) return;
     WDSyncAction action = button.tag;
     if (action == WDSyncExportCSV) { [self chooseCSVScope]; return; }
-    if (action == WDSyncExportV2 || action == WDSyncExportYAML) {
+    if (action == WDSyncExportV3 || action == WDSyncExportYAML) {
         [self runSyncAction:action bookID:nil learningOnly:NO stubbornOnly:NO incremental:NO];
         return;
     }
+    if(action==WDSyncImportJSON){[self previewLearningImport];return;}
     NSString *message;
     NSString *confirmTitle;
-    if (action == WDSyncImportJSON) {
-        message = @"从 import.json 合并学习记录（仅支持 JSON v2）。评级与进度取较新的记录，时间相同时保留本地。";
-        confirmTitle = @"备份并合并";
-    } else if (action == WDSyncImportYAML) {
+    if (action == WDSyncImportYAML) {
         message = @"从 wordbook.yaml 补入词汇评级，已有评级与原句不变。";
         confirmTitle = @"备份并导入";
     } else return;

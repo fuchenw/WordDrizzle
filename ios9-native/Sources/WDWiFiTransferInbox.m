@@ -56,6 +56,7 @@ static void WDRemoveUpload(NSURL *url, const struct stat *original) {
 @implementation WDWiFiTransferInbox {
     NSURL *_file;
     struct stat _identity;
+    NSDictionary *_learningPlan;
 }
 
 - (instancetype)initWithTemporaryFile:(NSURL *)file name:(NSString *)name {
@@ -90,10 +91,24 @@ static void WDRemoveUpload(NSURL *url, const struct stat *original) {
     if (_file) WDRemoveUpload(_file, &_identity);
 }
 
+- (NSDictionary *)previewLearningImportWithError:(NSError **)error {
+    if(self.cancelled||![_name isEqual:@"import.json"]||!WDSameUpload(_file,&_identity,YES))return nil;
+    _learningPlan=[WDExchange previewImportFromURL:_file error:error];
+    if(self.cancelled||!WDSameUpload(_file,&_identity,YES))_learningPlan=nil;
+    return _learningPlan;
+}
 - (NSString *)installConfirmed:(BOOL)confirmed changed:(BOOL *)changed {
     *changed = NO;
     if (self.cancelled || !WDSameUpload(_file, &_identity, YES)) return @"未导入，文件已失效。";
     if (_requiresConfirmation && !confirmed) return @"未确认，未合并。";
+    if([_name isEqual:@"import.json"]){
+        if(!_learningPlan)return @"未完成 V3 预览，未合并。";
+        if(self.cancelled||!WDSameUpload(_file,&_identity,YES))return @"已取消。";
+        NSError *error=nil;NSDictionary *result=[WDExchange applyImportPlan:_learningPlan error:&error];
+        _learningPlan=nil;WDRemoveUpload(_file,&_identity);_file=nil;
+        *changed=result!=nil;
+        return result?[@"已合并，完整备份：" stringByAppendingString:result[@"backup"]]:(error.localizedDescription?:@"未合并。");
+    }
     BOOL isFrequency = [_name isEqual:@"frequency.json"] || [_name isEqual:@"coca20000.json"];
     if (isFrequency) {
         if (self.cancelled || !WDSameUpload(_file, &_identity, YES)) return @"已取消。";
@@ -149,10 +164,9 @@ static void WDRemoveUpload(NSURL *url, const struct stat *original) {
     NSString *status;
     if (_requiresConfirmation) {
         NSError *error = nil;
-        NSDictionary *result = [_name isEqual:@"wordbook.yaml"] ?
-            [WDExchange importWordbookWithError:&error] : [WDExchange importWithError:&error];
+        NSDictionary *result = [WDExchange importWordbookWithError:&error];
         *changed = result != nil;
-        status = result ? [@"已合并，导入前备份：exports/" stringByAppendingString:result[@"backup"]] :
+        status = result ? [@"已合并，完整备份：" stringByAppendingString:result[@"backup"]] :
                           (error.localizedDescription ?: @"未合并，请检查格式与空间。");
     } else {
         NSUInteger count = 0;

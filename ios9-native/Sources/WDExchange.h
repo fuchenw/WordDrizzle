@@ -5,11 +5,11 @@ NS_ASSUME_NONNULL_BEGIN
 // Synchronous. Use the shelf's serial worker, not the UIKit thread.
 // Exchange files stay in the app’s WordDrizzle folder. Never exchange SQLite files.
 @interface WDExchange : NSObject
-// Default export and import backups always include the full v2 state.
-+ (nullable NSURL *)exportWithError:(NSError * _Nullable * _Nullable)error;
-// Accepts strict JSON v2 only (rejects v1). Missing rows and tables never imply deletion.
-// On success: conflicts, incomingWins, localWins, ties (counts), backup (basename).
-+ (nullable NSDictionary *)importWithError:(NSError * _Nullable * _Nullable)error;
+// Only version 3 learning data. The immutable reviewed plan contains a baseline;
+// apply rechecks it inside BEGIN IMMEDIATE and verifies the full SQLite backup.
++ (nullable NSURL *)exportWithError:(NSError **)error;
++ (nullable NSDictionary *)previewImportFromURL:(nullable NSURL *)url error:(NSError **)error;
++ (nullable NSDictionary *)applyImportPlan:(NSDictionary *)plan error:(NSError **)error;
 // Fixed basenames only; selection is explicit even when both files exist.
 + (NSArray<NSString *> *)availableImportFiles;
 + (nullable NSDictionary *)importWordbookWithError:(NSError * _Nullable * _Nullable)error;

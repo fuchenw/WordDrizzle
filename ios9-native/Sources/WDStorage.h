@@ -15,21 +15,16 @@ extern NSString * const WDDictionaryCatalogChangedNotification;
 @property(nonatomic, readonly, copy, nullable) NSURL *bookURL;
 @property(nonatomic, readonly) BOOL canSaveState;
 
-// Detached full v2 rows for the whole library (including lookup_count and all five
-// extension arrays, even when empty), not just the current book. Each call opens and
-// closes its own state connection. Missing records never mean delete.
-// Keep this exact snapshot for the compare-and-apply step, after saving its backup.
-+ (nullable NSDictionary *)stateSnapshotWithError:(NSError * _Nullable * _Nullable)error;
-// Same v2 vocabulary rows without loading unrelated history into the review UI.
+// Legacy-compatible vocabulary projection for reader/CSV/YAML.
 + (nullable NSArray<NSDictionary *> *)vocabularyWithError:(NSError * _Nullable * _Nullable)error;
-+ (BOOL)applyState:(NSDictionary *)merged
-       ifUnchanged:(NSDictionary *)baseline
-             error:(NSError * _Nullable * _Nullable)error;
++ (nullable NSString *)applyLearningPlan:(NSDictionary *)plan error:(NSError **)error;
 + (BOOL)updateRating:(NSString *)rating
              forWord:(NSString *)key
                error:(NSError * _Nullable * _Nullable)error;
 // V3 learning-only detached data; local_locations returned only by corpus API.
 + (nullable NSDictionary *)learningSnapshotWithError:(NSError **)error;
++ (nullable NSArray<NSString *> *)learningCorpusMatchingTermIDsForQuery:(NSString *)query error:(NSError **)error;
++ (nullable NSArray *)learningCorpusTermsWithError:(NSError **)error;
 + (nullable NSArray *)learningSentencesForWord:(NSString *)word error:(NSError **)error;
 + (BOOL)setLearningSentenceID:(NSString *)identifier favorite:(BOOL)favorite error:(NSError **)error;
 + (BOOL)deleteLearningSentenceID:(NSString *)identifier error:(NSError **)error;

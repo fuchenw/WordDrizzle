@@ -1,4 +1,5 @@
 #import "WDLearningStore.h"
+#import "WDV3Exchange.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <sys/stat.h>
 #import <math.h>
@@ -220,16 +221,16 @@ static BOOL W3OrdinaryDirectory(NSString *path) {
 }
 // A consistent SQLite backup of the pre-V3 database while the main handle
 // holds BEGIN IMMEDIATE, but has not changed any learning data.
-static BOOL W3Backup(sqlite3 *db) {
-    const char *filename=sqlite3_db_filename(db,"main");if(!filename||!*filename)return NO;
-    NSString *source=[NSString stringWithUTF8String:filename];if(!source)return NO;
+NSString *WDLearningBackup(sqlite3 *db) {
+    const char *filename=sqlite3_db_filename(db,"main");if(!filename||!*filename)return nil;
+    NSString *source=[NSString stringWithUTF8String:filename];if(!source)return nil;
     NSString *base=[[source stringByDeletingLastPathComponent] stringByAppendingPathComponent:@".learning-backups"];
     NSFileManager *fm=NSFileManager.defaultManager;
     if(!W3OrdinaryDirectory(base)) {
-        if(![fm createDirectoryAtPath:base withIntermediateDirectories:NO attributes:@{NSFilePosixPermissions:@0700} error:NULL]||!W3OrdinaryDirectory(base))return NO;
+        if(![fm createDirectoryAtPath:base withIntermediateDirectories:NO attributes:@{NSFilePosixPermissions:@0700} error:NULL]||!W3OrdinaryDirectory(base))return nil;
     }
     NSString *folder=[base stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
-    if(![fm createDirectoryAtPath:folder withIntermediateDirectories:NO attributes:@{NSFilePosixPermissions:@0700} error:NULL]||!W3OrdinaryDirectory(folder))return NO;
+    if(![fm createDirectoryAtPath:folder withIntermediateDirectories:NO attributes:@{NSFilePosixPermissions:@0700} error:NULL]||!W3OrdinaryDirectory(folder))return nil;
     NSString *tmp=[folder stringByAppendingPathComponent:@"pending.sqlite"];
     NSString *dest=[folder stringByAppendingPathComponent:@"user_state.sqlite"];
     sqlite3 *old=NULL,*copy=NULL;
@@ -245,7 +246,9 @@ static BOOL W3Backup(sqlite3 *db) {
         ok=check.count==1&&[check.firstObject[@"integrity_check"] isEqual:@"ok"]&&
           [W3Rows(copy,"PRAGMA application_id",@[]).firstObject[@"application_id"] isEqual:@1464095572]&&
           [W3Rows(copy,"PRAGMA user_version",@[]).firstObject[@"user_version"] isEqual:@1];
-        for(NSString *table in @[@"vocab",@"vocab_events",@"reading_sessions",@"reading_progress",@"bookmarks",@"pending_lookups"]) {
+        NSArray *tables=@[@"vocab",@"vocab_events",@"reading_sessions",@"reading_progress",@"bookmarks",@"pending_lookups",@"folders",@"book_meta"];
+        if(W3Prepared(old))tables=[tables arrayByAddingObjectsFromArray:@[@"wd3_meta",@"wd3_terms",@"wd3_sentences",@"wd3_rating_events",@"wd3_lookup_baselines",@"wd3_lookup_events",@"wd3_reading_events",@"wd3_favorite_events",@"wd3_sentence_deletions",@"wd3_sentence_locations",@"wd3_legacy_context"]];
+        for(NSString *table in tables) {
             NSString *sql=[@"SELECT count(*) AS n FROM " stringByAppendingString:table];
             NSArray *a=W3Rows(old,sql.UTF8String,@[]),*b=W3Rows(copy,sql.UTF8String,@[]);
             if(!a||![a isEqual:b])ok=NO;
@@ -256,13 +259,13 @@ static BOOL W3Backup(sqlite3 *db) {
     if(ok)ok=[fm moveItemAtPath:tmp toPath:dest error:NULL];
     // Never erase a successfully verified backup on later migration failure.
     if(!ok)[fm removeItemAtPath:tmp error:NULL];
-    return ok;
+    return ok?[NSString stringWithFormat:@".learning-backups/%@/user_state.sqlite",folder.lastPathComponent]:nil;
 }
 BOOL WDLearningPrepare(sqlite3 *db) {
     if(!db)return NO;
     if(W3Prepared(db))return YES;
     if(!W3Exec(db,"BEGIN IMMEDIATE"))return NO;
-    BOOL ok=W3Prepared(db)||(W3Backup(db)&&W3Exec(db,WDL3Schema)&&W3Migrate(db)&&
+    BOOL ok=W3Prepared(db)||(WDLearningBackup(db)!=nil&&W3Exec(db,WDL3Schema)&&W3Migrate(db)&&
         W3Exec(db,"INSERT INTO wd3_meta VALUES(3)"));
     ok=ok&&W3Exec(db,"COMMIT");
     if(!ok)W3Exec(db,"ROLLBACK");
@@ -345,6 +348,17 @@ BOOL WDLearningRecordReading(sqlite3 *db,NSDate *start,NSUInteger seconds,NSUInt
     }while(done<duration);
     return YES;
 }
+BOOL WDLearningHasTerm(sqlite3 *db,NSString *word) {
+ NSDictionary *term=WDLearningTerm(word);return term&&W3Rows(db,"SELECT id FROM wd3_terms WHERE id=?",@[term[@"id"]]).count==1;
+}
+NSArray *WDLearningMatchingTermIDs(sqlite3 *db,NSString *query) {
+ if(!query.length||query.length>1024)return @[];
+ NSArray *rows=W3Rows(db,"SELECT DISTINCT term_id FROM wd3_sentences WHERE instr(lower(text),lower(?1))>0 OR instr(lower(source_title),lower(?1))>0 ORDER BY term_id",@[query]);
+ return rows?[rows valueForKey:@"term_id"]:nil;
+}
+NSArray *WDLearningCorpusTerms(sqlite3 *db) {
+ return W3Rows(db,"SELECT t.id,t.kind,t.text,(SELECT count(*) FROM wd3_sentences s WHERE s.term_id=t.id) AS sentence_count FROM wd3_terms t ORDER BY t.text,t.id",@[]);
+}
 NSArray *WDLearningSentences(sqlite3 *db,NSString *word) {
     NSDictionary *term=WDLearningTerm(word);if(!term)return @[];
     NSArray *rows=W3Rows(db,"SELECT s.id,s.term_id,s.text,s.source_title,s.created_at_ms,"
@@ -372,4 +386,56 @@ BOOL WDLearningDeleteSentence(sqlite3 *db,NSString *sentenceID) {
       W3Write(db,"DELETE FROM wd3_favorite_events WHERE sentence_id=?",@[sentenceID])&&
       W3Write(db,"DELETE FROM wd3_sentence_locations WHERE sentence_id=?",@[sentenceID])&&
       W3Write(db,"DELETE FROM wd3_sentences WHERE id=?",@[sentenceID]);
+}
+
+// All table/column names are code constants. Caller owns write lock, validated
+// merge and full backup. No book/prefs/location fields originate in the wire.
+BOOL WDLearningReplace(sqlite3 *db,NSDictionary *document) {
+    NSDictionary *cols=@{
+      @"terms":@[@"id",@"kind",@"text"],@"sentences":@[@"id",@"term_id",@"text",@"source_title",@"created_at_ms"],
+      @"rating_events":@[@"id",@"term_id",@"at_ms",@"rating",@"kind"],@"lookup_baselines":@[@"term_id",@"count"],
+      @"lookup_events":@[@"id",@"term_id",@"at_ms",@"count"],@"reading_events":@[@"id",@"at_ms",@"day",@"utc_offset_min",@"duration_ms",@"chars_read"],
+      @"favorite_events":@[@"id",@"sentence_id",@"at_ms",@"favorite"],@"sentence_deletions":@[@"sentence_id"]};
+    for(NSString *table in WDV3Tables()){
+        NSArray *columns=cols[table];NSMutableArray *marks=[NSMutableArray array];
+        for(NSString *unused in columns){(void)unused;[marks addObject:@"?"];}
+        NSString *name=[@"wd3_" stringByAppendingString:table];
+        NSString *del=[@"DELETE FROM " stringByAppendingString:name];
+        NSString *insert=[NSString stringWithFormat:@"INSERT INTO %@(%@) VALUES(%@)",name,[columns componentsJoinedByString:@","],[marks componentsJoinedByString:@","]];
+        if(!W3Exec(db,del.UTF8String))return NO;
+        for(NSDictionary *row in document[table]){
+            NSMutableArray *args=[NSMutableArray array];for(NSString *c in columns)[args addObject:row[c]];
+            if(!W3Write(db,insert.UTF8String,args))return NO;
+        }
+    }
+    if(!W3Exec(db,"DELETE FROM wd3_sentence_locations WHERE sentence_id IN (SELECT sentence_id FROM wd3_sentence_deletions)"))return NO;
+    NSMutableDictionary *winners=[NSMutableDictionary dictionary],*counts=[NSMutableDictionary dictionary],*first=[NSMutableDictionary dictionary];
+    for(NSDictionary *r in document[@"rating_events"]){
+        NSString *key=r[@"term_id"];if(!winners[key]||WDV3EventOrder(r,winners[key])>0)winners[key]=r;
+    }
+    for(NSDictionary *r in document[@"lookup_baselines"])counts[r[@"term_id"]]=r[@"count"];
+    for(NSDictionary *r in document[@"lookup_events"]){NSString *key=r[@"term_id"];counts[key]=@([counts[key] longLongValue]+[r[@"count"] longLongValue]);}
+    for(NSDictionary *r in document[@"sentences"]){
+        NSString *key=r[@"term_id"];NSDictionary *old=first[key];
+        long long a=r[@"created_at_ms"]==NSNull.null?-1:[r[@"created_at_ms"] longLongValue],b=old[@"created_at_ms"]==NSNull.null?-1:[old[@"created_at_ms"] longLongValue];
+        if(!old||a>b||(a==b&&[r[@"id"] compare:old[@"id"] options:NSLiteralSearch]>0))first[key]=r;
+    }
+    for(NSDictionary *term in document[@"terms"]){
+        NSString *word=term[@"text"],*identifier=term[@"id"];NSDictionary *rating=winners[identifier],*sentence=first[identifier];
+        NSNumber *count=counts[identifier]?:@0;
+        if(rating){
+            // Compatibility projection only: absent time in V3 remains null;
+            // legacy schema requires int, so zero is the undated sentinel.
+            id stamp=rating[@"at_ms"]==NSNull.null?@0:rating[@"at_ms"];
+            id text=sentence[@"text"]?:NSNull.null, title=sentence[@"source_title"]?:NSNull.null;
+            if(!W3Write(db,"INSERT OR IGNORE INTO vocab(word_key,rating,updated_at,lookup_count,context_sentence,book_title)"
+                " VALUES(?,?,?,?,?,?)",@[word,rating[@"rating"],stamp,count,text,title])||
+               !W3Write(db,"UPDATE vocab SET rating=?,updated_at=?,lookup_count=?,context_sentence=?,book_title=? WHERE word_key=?",
+                @[rating[@"rating"],stamp,count,text,title,word])||
+               !W3Write(db,"DELETE FROM pending_lookups WHERE word_key=?",@[word]))return NO;
+        }else if(count.longLongValue>0){
+            if(!W3Write(db,"INSERT OR REPLACE INTO pending_lookups VALUES(?,?)",@[word,count]))return NO;
+        }
+    }
+    return YES;
 }

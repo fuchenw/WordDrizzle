@@ -327,7 +327,7 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
     [card addArrangedSubview:credentials];
     self.transferCredentialsBox = credentials;
     [card addArrangedSubview:[self label:
-        @"EPUB、HTML、MD 与 WDDI 词典 (.sqlite) 自动导入。frequency.json / coca20000.json 将确认后替换独立词频表；import.json 和 wordbook.yaml 需在此确认备份并合并。"
+        @"EPUB、HTML、MD 与 WDDI 词典 (.sqlite) 自动导入。frequency.json / coca20000.json 将确认后替换独立词频表；import.json 仅支持 V3，需预览后确认；wordbook.yaml 需确认备份后导入。"
         size:15]];
     UILabel *status = [self label:@"" size:15];
     status.accessibilityIdentifier = @"wd.transfer.status";
@@ -456,12 +456,33 @@ NSArray<NSString *> *WDSettingsPalette(BOOL vocab, NSInteger index) {
 }
 
 - (void)confirmTransfer {
-    WDWiFiTransferInbox *first = self.pendingSync.firstObject;
-    if (!first || self.exchangeBusy || self.presentedViewController) return;
+    WDWiFiTransferInbox *first=self.pendingSync.firstObject;
+    if(!first||self.exchangeBusy||self.presentedViewController)return;
+    if([first.name isEqual:@"import.json"]){
+        self.exchangeBusy=YES;__weak typeof(self) weakSelf=self;
+        [self.catalogQueue addOperationWithBlock:^{
+            NSError *error=nil;NSDictionary *plan=[first previewLearningImportWithError:&error];
+            [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+                WDSettingsViewController *settings=weakSelf;if(!settings)return;
+                settings.exchangeBusy=NO;
+                if(settings.pendingSync.firstObject!=first)return;
+                if(!plan){
+                    [settings reportTransfer:error.localizedDescription?:@"V3 学习文件校验失败。"];
+                    [settings.pendingSync removeObjectAtIndex:0];[settings.uploads removeObject:first];[settings updateTransferReview];return;
+                }
+                [settings showTransferConfirmation:first preview:plan];
+            }];
+        }];
+        return;
+    }
+    [self showTransferConfirmation:first preview:nil];
+}
+- (void)showTransferConfirmation:(WDWiFiTransferInbox *)first preview:(NSDictionary *)preview {
+    if(self.pendingSync.firstObject!=first||self.presentedViewController||self.navigationController.topViewController!=self)return;
     BOOL isFrequency = [first.name isEqual:@"frequency.json"] || [first.name isEqual:@"coca20000.json"];
     NSString *message = isFrequency ?
         @"请确认这是你刚刚发送的词频文件。校验通过后将原子替换本地 Documents/WordDrizzle/frequency.json，不会修改学习记录。" :
-        @"请确认这是你刚刚发送的文件。导入前将备份学习记录；JSON 保留较新的记录，YAML 词汇评级只补入新词。";
+        (preview?[NSString stringWithFormat:@"V3 预览：新增 %@、更新 %@、跳过 %@、删除 %@、冲突 %@。\n确认后完整备份并合并，书架和位置不变。",preview[@"added"],preview[@"updated"],preview[@"skipped"],preview[@"removed"],preview[@"conflicts"]]:@"请确认刚发送的 YAML。导入前完整备份，词汇评级只补入未评级词。");
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:first.name
         message:message
         preferredStyle:UIAlertControllerStyleAlert];

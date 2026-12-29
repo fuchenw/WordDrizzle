@@ -121,7 +121,7 @@ const nativeSources = [
   'AppDelegate.h', 'AppDelegate.m', 'WDBenchLogger.h', 'WDBenchLogger.m',
   'WDBookInbox.h', 'WDBookInbox.m', 'WDBookImporter.h', 'WDBookImporter.m', 'WDBookImportContent.h', 'WDBookImportContent.m',
   'WDBookMedia.h', 'WDBookMedia.m', 'WDBookshelfViewController.h', 'WDBookshelfViewController.m',
-  'WDDictionaryUI.h', 'WDDictionaryUI.m', 'WDExchange.h', 'WDExchange.m',
+  'WDDictionaryUI.h', 'WDDictionaryUI.m', 'WDExchange.h', 'WDExchange.m', 'WDV3Exchange.h', 'WDV3Exchange.m',
   'WDGlossLayoutManager.h', 'WDGlossLayoutManager.m',
   'WDImagePreviewViewController.h', 'WDImagePreviewViewController.m',
   'WDOfflineSpeech.h', 'WDOfflineSpeech.m', 'WDReaderNavigator.h', 'WDReaderNavigator.m', 'WDReaderViewController.h', 'WDReaderViewController.m', 'WDStorage.h', 'WDStorage.m', 'WDLearningStore.h', 'WDLearningStore.m',
@@ -140,7 +140,7 @@ const requiredNative = [
   nativeRoot + '/Makefile', nativeRoot + '/control', nativeRoot + '/Resources/Info.plist',
   samplePath,
   nativeRoot + '/scripts/audit-ios9-deb.mjs', nativeRoot + '/scripts/smoke-guard.mjs',
-  nativeRoot + '/tests/nativeSync.test.ts', nativeRoot + '/tests/learning-storage.test.mjs', nativeRoot + '/tests/reference/v2.ts',
+  nativeRoot + '/tests/nativeSync.test.ts', nativeRoot + '/tests/v3-exchange.test.mjs', nativeRoot + '/tests/V3RoundtripHarness.m', nativeRoot + '/tests/learning-storage.test.mjs', nativeRoot + '/tests/reference/v2.ts',
   nativeRoot + '/tests/package.json', nativeRoot + '/tests/package-lock.json',
   nativeRoot + '/tests/README.md',
   ...nativeSources.map(name => nativeRoot + '/Sources/' + name)

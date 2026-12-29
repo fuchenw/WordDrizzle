@@ -1,4 +1,5 @@
 #import "WDLearningStore.h"
+#import "WDV3Exchange.h"
 #import "WDStorage.h"
 #import <UIKit/UIKit.h>
 #import <sqlite3.h>
@@ -1235,12 +1236,6 @@ static BOOL WDStateNumber(id value)
 
 // All SQL identifiers come from this fixed internal schema, never a JSON key.
 // The first field is the primary key.
-static NSArray *WDStateTables(void)
-{
-    return @[@"vocab", @"reading_progress", @"folders", @"book_meta", @"vocab_events",
-             @"reading_sessions", @"bookmarks"];
-}
-
 static NSArray *WDStateFields(NSString *table)
 {
     if ([table isEqual:@"vocab"])
@@ -1302,7 +1297,8 @@ static BOOL WDStateRow(NSDictionary *row, NSString *table, NSArray *fields)
             WDDateKey(row[@"date_key"]) && WDStateNumber(row[@"duration_sec"]) && WDStateNumber(row[@"chars_read"]);
     if ([table isEqual:@"vocab_events"] || [table isEqual:@"vocab"]) {
         NSString *key = row[@"word_key"];
-        if (!WDNonempty(key) || [key compare:WDWordKey(key) options:NSLiteralSearch] != NSOrderedSame) return NO;
+        if (!WDNonempty(key) || ([key compare:WDWordKey(key) options:NSLiteralSearch] != NSOrderedSame &&
+             ![WDLearningTerm(key)[@"text"] isEqual:key])) return NO;
         if ([table isEqual:@"vocab_events"]) {
             id old = row[@"old_rating"], next = row[@"new_rating"];
             return (book == absent || hasBook) && WDStateNumber(row[@"id"]) && [row[@"id"] longLongValue] > 0 &&
@@ -1356,84 +1352,6 @@ static NSArray *WDStateRows(sqlite3 *db, NSString *table, NSArray *fields)
     sqlite3_finalize(statement);
     return status == SQLITE_DONE ? [rows copy] : nil;
 }
-
-static NSDictionary *WDReadState(sqlite3 *db)
-{
-    NSMutableDictionary *state = [NSMutableDictionary dictionary];
-    for (NSString *table in WDStateTables()) {
-        NSArray *rows = WDStateRows(db, table, WDStateFields(table));
-        if (!rows) return nil;
-        state[table] = rows;
-    }
-    return [state copy];
-}
-
-static BOOL WDCanUpdate(NSString *table, NSDictionary *prior, NSDictionary *row)
-{
-    // Event/session IDs are local keys. WDExchange remaps collisions before
-    // entering the transaction. Never allow a merge to rewrite local history.
-    if ([table isEqual:@"vocab_events"] || [table isEqual:@"reading_sessions"]) return NO;
-    if ([table isEqual:@"vocab"] && prior[@"lookup_count"]) {
-        if ([row[@"lookup_count"] longLongValue] < [prior[@"lookup_count"] longLongValue]) return NO;
-        if ([row[@"updated_at"] isEqual:prior[@"updated_at"]]) {
-            // Older remote content may still contribute a larger lookup count.
-            NSMutableDictionary *copy = [prior mutableCopy];
-            copy[@"lookup_count"] = row[@"lookup_count"];
-            if (prior[@"book_title"] == NSNull.null) copy[@"book_title"] = row[@"book_title"];
-            return [copy isEqualToDictionary:row];
-        }
-    }
-    NSString *time = [table isEqual:@"book_meta"] ? @"last_opened_at" :
-        ([table isEqual:@"folders"] || [table isEqual:@"bookmarks"]) ? @"created_at" : @"updated_at";
-    return [row[time] longLongValue] > [prior[time] longLongValue];
-}
-
-// Use two prepared statements instead of SQLite 3.24's UPSERT (absent on
-// iOS 9). Every value is bound, and omitted/duplicate local keys fail closed.
-static BOOL WDApplyRows(sqlite3 *db, NSString *table, NSArray *fields, NSArray *current, NSArray *merged)
-{
-    if (![merged isKindOfClass:[NSArray class]] || merged.count < current.count) return NO;
-    NSString *key = fields.firstObject;
-    NSMutableDictionary *old = [NSMutableDictionary dictionaryWithCapacity:current.count];
-    for (NSDictionary *row in current) old[row[key]] = row;
-    if (old.count != current.count) return NO;
-    NSMutableArray *params = [NSMutableArray array], *changes = [NSMutableArray array];
-    for (NSUInteger i = 0; i < fields.count; i++) {
-        NSString *param = [NSString stringWithFormat:@"?%lu", (unsigned long)(i + 1)];
-        [params addObject:param];
-        if (i) [changes addObject:[NSString stringWithFormat:@"%@=%@", fields[i], param]];
-    }
-    NSString *insert = [NSString stringWithFormat:@"INSERT INTO %@(%@) VALUES(%@)",
-                        table, [fields componentsJoinedByString:@","], [params componentsJoinedByString:@","]];
-    NSString *update = [NSString stringWithFormat:@"UPDATE %@ SET %@ WHERE %@=?1",
-                        table, [changes componentsJoinedByString:@","], key];
-    sqlite3_stmt *add = NULL, *edit = NULL;
-    BOOL ok = sqlite3_prepare_v2(db, insert.UTF8String, -1, &add, NULL) == SQLITE_OK &&
-        sqlite3_prepare_v2(db, update.UTF8String, -1, &edit, NULL) == SQLITE_OK;
-    for (NSDictionary *row in merged) {
-        if (!ok || !WDStateRow(row, table, fields)) { ok = NO; break; }
-        NSDictionary *prior = old[row[key]];
-        if (prior) {
-            [old removeObjectForKey:row[key]];
-            if ([prior isEqualToDictionary:row]) continue;
-            if (!WDCanUpdate(table, prior, row)) { ok = NO; break; }
-        }
-        sqlite3_stmt *statement = prior ? edit : add;
-        ok = sqlite3_reset(statement) == SQLITE_OK;
-        for (int i = 0; ok && i < (int)fields.count; ++i) {
-            id value = row[fields[i]];
-            if (value == [NSNull null]) ok = sqlite3_bind_null(statement, i + 1) == SQLITE_OK;
-            else if ([value isKindOfClass:[NSString class]]) ok = WDBindText(statement, i + 1, value);
-            else if ([fields[i] isEqual:@"vocab_rate"]) ok = sqlite3_bind_double(statement, i + 1, [value doubleValue]) == SQLITE_OK;
-            else ok = sqlite3_bind_int64(statement, i + 1, [value longLongValue]) == SQLITE_OK;
-        }
-        ok = ok && sqlite3_step(statement) == SQLITE_DONE && sqlite3_changes(db) == 1;
-    }
-    sqlite3_finalize(add);
-    sqlite3_finalize(edit);
-    return ok && !old.count;
-}
-
 
 static void WDStateError(NSError **error, NSInteger code, NSString *message)
 {
@@ -1534,7 +1452,7 @@ static NSString *WDMergeContextSentences(NSString *existing, NSString *incoming)
 static BOOL WDEditRating(sqlite3 *db, NSString *key, NSString *rating, NSString *book,
                          NSString *sentence, NSInteger chapter, NSUInteger offset, NSString *title, NSString *learningKind)
 {
-    if (!db || !key.length || !WDRating(rating) || ![WDWordKey(key) isEqual:key] ||
+    if (!db || !key.length || !WDRating(rating) || (![WDWordKey(key) isEqual:key] && ![WDLearningTerm(key)[@"text"] isEqual:key]) ||
         sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) return NO;
     sqlite3_stmt *stmt = NULL;
     int status = sqlite3_prepare_v2(db, "SELECT rating,book_id,updated_at,context_sentence FROM vocab WHERE word_key=?1",
@@ -1543,7 +1461,7 @@ static BOOL WDEditRating(sqlite3 *db, NSString *key, NSString *rating, NSString 
     NSString *old = nil, *source = book, *oldSentence = nil;
     sqlite3_int64 stamp = WDNowMilliseconds();
     BOOL absent = status == SQLITE_DONE;
-    BOOL ok = absent && (book != nil || [learningKind isEqual:@"review"]);
+    BOOL ok = absent && (book != nil || WDLearningHasTerm(db,key));
     if (status == SQLITE_ROW) {
         old = WDText(stmt, 0);
         if (!book && sqlite3_column_type(stmt, 1) != SQLITE_NULL) source = WDText(stmt, 1);
@@ -1609,10 +1527,8 @@ static BOOL WDGradeChanges(sqlite3 *db, WDStudyDay *days)
 {
     sqlite3_stmt *stmt = NULL;
     int status = sqlite3_prepare_v2(db,
-        "SELECT word_key,rating,updated_at,0 FROM vocab UNION ALL "
-        "SELECT e.word_key,e.new_rating,e.created_at,e.id FROM vocab_events e "
-        "JOIN vocab v ON v.word_key=e.word_key WHERE e.created_at<v.updated_at "
-        "ORDER BY 1,3,4", -1, &stmt, NULL);
+        "SELECT t.text,e.rating,COALESCE(e.at_ms,0),e.id FROM wd3_rating_events e JOIN wd3_terms t ON t.id=e.term_id "
+        "ORDER BY 1,COALESCE(e.at_ms,-1),CASE WHEN length(e.id)=32 THEN 2 WHEN e.kind='snapshot' THEN 1 ELSE 0 END,e.id", -1, &stmt, NULL);
     NSString *previous = nil;
     NSUInteger old = NSNotFound;
     if (status == SQLITE_OK) {
@@ -1669,8 +1585,8 @@ static NSDictionary *WDStudyStats(sqlite3 *db)
 
     sqlite3_stmt *stmt = NULL;
     int status = sqlite3_prepare_v2(db,
-        "SELECT date_key,duration_sec,chars_read FROM reading_sessions "
-        "WHERE date_key<=?1 AND (duration_sec>0 OR chars_read>0) ORDER BY date_key DESC",
+        "SELECT day,SUM(duration_ms)/1000,SUM(chars_read) FROM wd3_reading_events "
+        "WHERE day<=?1 AND (duration_ms>0 OR chars_read>0) GROUP BY day ORDER BY day DESC",
         -1, &stmt, NULL);
     sqlite3_int64 seconds = 0;
     NSUInteger streak = 0;
@@ -2459,24 +2375,6 @@ static NSString *WDLookupFrequencyDefinitionInTable(NSDictionary<NSString *, NSS
     return ok;
 }
 
-+ (nullable NSDictionary *)stateSnapshotWithError:(NSError **)error
-{
-    if (error) *error = nil;
-    NSURL *folder = WDLibrary();
-    sqlite3 *db = WDOpenState(folder, YES);
-    NSDictionary *state = nil;
-    if (db && sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) == SQLITE_OK) {
-        state = WDReadState(db);
-        if (!state || sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
-            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
-            state = nil;
-        }
-    }
-    sqlite3_close(db);
-    if (!state) WDStateError(error, 3, @"学习记录暂不可读，无法生成完整快照。");
-    return state;
-}
-
 + (NSArray<NSDictionary *> *)vocabularyWithError:(NSError **)error
 {
     if (error) *error = nil;
@@ -2504,37 +2402,25 @@ static NSString *WDLookupFrequencyDefinitionInTable(NSDictionary<NSString *, NSS
     return snapshot;
 }
 
-+ (BOOL)applyState:(NSDictionary *)merged ifUnchanged:(NSDictionary *)baseline error:(NSError **)error
++ (NSString *)applyLearningPlan:(NSDictionary *)plan error:(NSError **)error
 {
-    if (error) *error = nil;
-    sqlite3 *db = WDOpenState(WDLibrary(), YES);
-    BOOL ok = NO;
-    if (db && [merged isKindOfClass:[NSDictionary class]] && [baseline isKindOfClass:[NSDictionary class]] &&
-        sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK) {
-        // A reader may have saved between backup creation and the write lock.
-        // Compare the raw snapshot from this storage layer, not a re-sorted wire document.
-        NSDictionary *current = WDReadState(db);
-        if (![current isEqualToDictionary:baseline]) {
-            WDStateError(error, 4, @"学习记录已变化或无法读取，请重新导入。");
-        } else {
-            ok = YES;
-            for (NSString *table in WDStateTables()) {
-                ok = WDApplyRows(db, table, WDStateFields(table), current[table], merged[table]);
-                if (!ok) break;
-            }
-            // Imported ratings can make local-only counters eligible for v2.
-            // Merge with MAX just like WDExchange; never add on repeated import.
-            ok = ok && sqlite3_exec(db,
-                "UPDATE vocab SET lookup_count=MAX(lookup_count,(SELECT lookup_count FROM pending_lookups "
-                "WHERE word_key=vocab.word_key)) WHERE word_key IN (SELECT word_key FROM pending_lookups);"
-                "DELETE FROM pending_lookups WHERE word_key IN (SELECT word_key FROM vocab);"
-                "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+    if(error)*error=nil;sqlite3 *db=WDOpenState(WDLibrary(),YES);NSString *backup=nil;
+    BOOL ok=db&&sqlite3_exec(db,"BEGIN IMMEDIATE",NULL,NULL,NULL)==SQLITE_OK;
+    if(ok){
+        NSDictionary *now=WDV3Validate(WDLearningSnapshot(db),error),*base=WDV3Validate(plan[@"baseline"],error);
+        NSDictionary *merged=WDV3Validate(plan[@"merged"],error);
+        if(!now||!base||!merged||![now isEqual:base]) {
+            WDStateError(error,4,@"学习记录已变化或无法读取，请重新预览。");ok=NO;
+        }else{
+            backup=WDLearningBackup(db);
+            ok=backup!=nil&&WDLearningReplace(db,merged)&&
+                [WDV3Validate(WDLearningSnapshot(db),error) isEqual:merged]&&sqlite3_exec(db,"COMMIT",NULL,NULL,NULL)==SQLITE_OK;
         }
-        if (!ok) sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
     }
+    if(db&&!ok)sqlite3_exec(db,"ROLLBACK",NULL,NULL,NULL);
     sqlite3_close(db);
-    if (!ok && error && !*error) WDStateError(error, 5, @"未能合并学习记录，未保存更改。");
-    return ok;
+    if(!ok&&(!error||!*error))WDStateError(error,5,@"未能确认完整备份或合并，学习记录未修改。");
+    return ok?backup:nil;
 }
 
 + (BOOL)updateRating:(NSString *)rating forWord:(NSString *)key error:(NSError **)error
@@ -2558,6 +2444,18 @@ static NSString *WDLookupFrequencyDefinitionInTable(NSDictionary<NSString *, NSS
         }
     }
     sqlite3_close(db);if(!out)WDStateError(error,3,@"V3 学习库暂不可读。");return out;
+}
++ (NSArray<NSString *> *)learningCorpusMatchingTermIDsForQuery:(NSString *)query error:(NSError **)error
+{
+    if(error)*error=nil;sqlite3 *db=WDOpenState(WDLibrary(),YES);
+    NSArray *out=db?WDLearningMatchingTermIDs(db,query):nil;sqlite3_close(db);
+    if(!out)WDStateError(error,3,@"语料搜索暂不可读。");return out;
+}
++ (NSArray *)learningCorpusTermsWithError:(NSError **)error
+{
+    if(error)*error=nil;sqlite3 *db=WDOpenState(WDLibrary(),YES);
+    NSArray *out=db?WDLearningCorpusTerms(db):nil;sqlite3_close(db);
+    if(!out)WDStateError(error,3,@"语料词条暂不可读。");return out;
 }
 + (NSArray *)learningSentencesForWord:(NSString *)word error:(NSError **)error
 {

@@ -10,6 +10,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) BOOL requiresConfirmation;
 @property (nonatomic, readonly) BOOL dictionary;
 @property (atomic) BOOL cancelled;
+- (nullable NSDictionary *)previewLearningImportWithError:(NSError **)error;
 // Run once on the shelf's serial catalog queue. Returns an on-device status.
 - (NSString *)installConfirmed:(BOOL)confirmed changed:(BOOL *)changed;
 @end

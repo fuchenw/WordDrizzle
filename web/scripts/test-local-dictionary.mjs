@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { sampleBook } from './fixture.mjs';
 
-const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'chrome' });
+const options = process.env.BROWSER_CHANNEL === 'bundled' ? {} : { channel: process.env.BROWSER_CHANNEL || 'chrome' };
+const browser = await chromium.launch(options);
 try {
   const page = await browser.newPage();
   page.setDefaultTimeout(15000);

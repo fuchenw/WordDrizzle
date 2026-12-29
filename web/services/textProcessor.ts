@@ -1,3 +1,4 @@
+import { rememberSourceText, inheritSourceText, sourceWordCfi } from './sourceCfi';
 import { contextNodes } from './context';
 import { FrequencyTable, resolveWordLevel } from './dictionary';
 import { resolveLemma } from './lemmatizer';
@@ -27,7 +28,7 @@ export const truncateDefinition = (definition: string, maxSegments = 2): string 
   return trimmed.replace(/;/g, '\uFF1B');
 };
 
-const extractSentenceContext = (doc: Document, ruby: HTMLElement, rb: HTMLElement) => {
+export const extractSentenceContext = (doc: Document, ruby: HTMLElement, rb: HTMLElement) => {
   const contextRoot = ruby.closest('p, li, blockquote') || ruby.closest('div') || doc.body;
 
   let fullText = '';
@@ -109,9 +110,10 @@ export const processNode = async (
   userLevel: WordLevel | -1,
   doc: Document,
   dictionary: Record<string, DictEntry>,
-  onWordClick: (word: string, rect: DOMRect, context: string, surface?: string) => void,
+  onWordClick: (word: string, rect: DOMRect, context: string, surface?: string, sourceCfi?: string) => void,
   mode = 1,
-  frequencyTable?: FrequencyTable | null
+  frequencyTable?: FrequencyTable | null,
+  rawCfi?: (range:Range)=>string
 ) => {
   const treeWalker = doc.createTreeWalker(node, NodeFilter.SHOW_TEXT);
   const nodesToReplace: { textNode: Text; words: string[] }[] = [];
@@ -122,6 +124,7 @@ export const processNode = async (
       continue;
     }
 
+    if(rawCfi)rememberSourceText(textNode,rawCfi);
     // Only process if it contains words
     if (/[a-zA-Z]/.test(textNode.textContent || '')) {
       const words = (textNode.textContent || '').split(/(\b[a-zA-Z]+[']?[a-zA-Z]*\b)/g);
@@ -136,12 +139,12 @@ export const processNode = async (
     event.preventDefault();
     event.stopPropagation();
     const rb = ruby.firstElementChild as HTMLElement;
-    onWordClick(ruby.dataset.word, ruby.getBoundingClientRect(), extractSentenceContext(doc, ruby, rb), ruby.dataset.surface);
+    onWordClick(ruby.dataset.word, ruby.getBoundingClientRect(), extractSentenceContext(doc, ruby, rb), ruby.dataset.surface,sourceWordCfi(rb));
   });
   let start = performance.now();
   for (const { textNode, words } of nodesToReplace) {
     const fragment = doc.createDocumentFragment();
-
+    let offset=0;
     for (const segment of words) {
       if (performance.now() - start > 12) {
         await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
@@ -149,7 +152,8 @@ export const processNode = async (
         start = performance.now();
       }
       if (!/^[a-zA-Z]/.test(segment)) {
-        if (segment) fragment.appendChild(doc.createTextNode(segment));
+        if(segment){const replacement=doc.createTextNode(segment);inheritSourceText(textNode,replacement,offset);fragment.appendChild(replacement);}
+        offset+=segment.length;
         continue;
       }
       const cleanWord = getLemma(segment, dictionary, knownWords);
@@ -165,6 +169,8 @@ export const processNode = async (
       const rb = doc.createElement('rb');
       rb.className = 'dialect-rb';
       rb.textContent = segment;
+      if(rb.firstChild)inheritSourceText(textNode,rb.firstChild as Text,offset);
+      offset+=segment.length;
 
       ruby.appendChild(rb);
 

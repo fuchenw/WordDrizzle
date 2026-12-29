@@ -9,6 +9,7 @@
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test services/__tests__/*.test.ts",
     "test:browser": "node scripts/test-browser.mjs",
+    "test:corpus": "node scripts/test-corpus-browser.mjs",
     "test:dictionary": "node scripts/test-local-dictionary.mjs",
     "preview": "vite preview"
   },
@@ -18,7 +19,8 @@
     "lucide-react": "0.294.0",
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
-    "react-reader": "2.0.15"
+    "react-reader": "2.0.15",
+    "epubjs": "0.3.93"
   },
   "devDependencies": {
     "@types/node": "^22.14.0",

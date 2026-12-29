@@ -4,6 +4,7 @@ import { db, addBookToLibrary } from '../services/db';
 import { Book as BookIcon, Upload, Trash2, BookOpen } from 'lucide-react';
 import { Book } from '../types';
 import Button from './Button';
+import {bookContentHash} from '../services/bookIdentity';
 
 interface LibraryProps {
   onOpenBook: (book: Book) => void;
@@ -26,11 +27,12 @@ const Library: React.FC<LibraryProps> = ({ onOpenBook }) => {
 
     setIsUploading(true);
     try {
-      // Generate a simple hash (in production use file hash)
-      const hash = `${file.name}-${file.size}`;
+      const hash = await bookContentHash(await file.arrayBuffer());
       const existing = await db.books.where('hash').equals(hash).first();
-
-      if (existing) {
+      // Preserve an old record (and every reading position/bookmark) when a
+      // legacy filename-size identity actually contains these same bytes.
+      const legacy = existing ? undefined : await db.books.where('hash').equals(`${file.name}-${file.size}`).first();
+      if (existing || (legacy && await bookContentHash(legacy.data) === hash)) {
         alert("Book already exists in library.");
         return;
       }
@@ -107,6 +109,7 @@ const Library: React.FC<LibraryProps> = ({ onOpenBook }) => {
                       {book.lastCfi ? 'Continue Reading' : 'Start Reading'}
                    </div>
                    <button
+                    aria-label={`Delete ${book.title}`}
                     onClick={(e) => book.id && handleDelete(e, book.id)}
                     className="p-2 text-gray-400 hover:text-red-500 transition-colors rounded-full hover:bg-red-50"
                    >

@@ -195,7 +195,7 @@ export function mergeContextSentences(existing = '', incoming = '', maxCount = 3
     .replace(/[\uD800-\uDBFF]$/, '');
 }
 
-export type LearningContext = { translation?: string; context?: string; bookId?: number; bookTitle?: string; cfi?: string };
+export type LearningContext = { translation?: string; context?: string; bookId?: number; bookTitle?: string; cfi?: string; bookHash?: string; sourceCfi?: string };
 const contextTables=[db.terms,db.sentences,db.sentence_deletions,db.sentenceLocations,db.books,db.legacyAmbiguities];
 const metaValid=(s:unknown)=>typeof s==='string'&&!!s.trim();
 async function ensureTerm(raw:string) {
@@ -213,8 +213,8 @@ async function saveSentenceInTransaction(term:Term, context:LearningContext, tim
   const old=await db.sentences.get(sentence.id);
   if(old) sentence.created_at_ms=old.created_at_ms===null?time:time===null?old.created_at_ms:Math.min(old.created_at_ms,time);
   await db.sentences.put(sentence);
-  if(book?.hash && book.id!==undefined && context.cfi) await db.sentenceLocations.put({
-    sentence_id:sentence.id,bookId:book.id,bookHash:book.hash,cfi:context.cfi
+  if(book && book.id!==undefined && context.bookHash && /^[0-9a-f]{64}$/.test(context.bookHash) && context.sourceCfi) await db.sentenceLocations.put({
+    sentence_id:sentence.id,bookId:book.id,bookHash:context.bookHash,cfi:context.sourceCfi
   });
   return sentence;
 }

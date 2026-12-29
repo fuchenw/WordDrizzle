@@ -49,8 +49,14 @@ export function sha256Parts(...parts: string[]) {
   const enc = new TextEncoder();
   const chunks = parts.flatMap(part => { const data=enc.encode(part); return [enc.encode(data.length+':'),data]; });
   const size = chunks.reduce((n,b)=>n+b.length,0);
-  const bytes = new Uint8Array(Math.ceil((size+9)/64)*64);
-  let off=0; for (const chunk of chunks) { bytes.set(chunk,off); off+=chunk.length; }
+  const raw = new Uint8Array(size);
+  let off=0; for (const chunk of chunks) {raw.set(chunk,off);off+=chunk.length;}
+  return sha256Bytes(raw);
+}
+export function sha256Bytes(raw:Uint8Array) {
+  const size=raw.length;
+  const bytes=new Uint8Array(Math.ceil((size+9)/64)*64);
+  bytes.set(raw);
   bytes[size]=128;
   const view = new DataView(bytes.buffer);
   view.setUint32(bytes.length-8,Math.floor(size/0x20000000));

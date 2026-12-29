@@ -16,7 +16,7 @@ import {
   updateUserSettings
 } from '../services/db';
 import { exportVocabCsv } from '../services/export';
-import { applyWordDecoration, processNode, truncateDefinition } from '../services/textProcessor';
+import { applyWordDecoration, processNode, truncateDefinition, extractSentenceContext } from '../services/textProcessor';
 import { FrequencyTable, getFrequencyRank, hasFrequencyEntries, loadDictionary, loadFrequencyTable } from '../services/dictionary';
 import { getStarDictStatus, loadStarDict, lookupStarDictDefinition } from '../services/stardict';
 import { ArrowLeft, Bookmark, Download, Highlighter, Languages, X } from 'lucide-react';
@@ -24,24 +24,30 @@ import { AVAILABLE_STARDICTS, DEFAULT_SETTINGS } from '../constants';
 import Button from './Button';
 import { applyDocumentSettings, KNOWN_STATUS_OPTIONS } from '../services/readerStyles';
 import { scheduleRubyLayout } from '../services/rubyLayout';
+import { bookContentHash } from '../services/bookIdentity';
+import { sourceRangeCfi, sourceWordCfi, sourceStartCfi, decoratedSourceStart } from '../services/sourceCfi';
 import { selectionText, extractSelectionWord, extractSelectionContext, trimSelectionRange, getNonWhitespaceRanges } from '../services/selection';
 
 interface ReaderProps {
   book: Book;
   onBack: () => void;
+  corpusCfi?:string;
 }
 
 const PROCESS_PAGE_RANGE = 15;
 const SELECTION_POPUP_DELAY_MS = 500;
 
-const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
+const Reader: React.FC<ReaderProps> = ({ book, onBack, corpusCfi }) => {
   // epubjs works best with 'undefined' or a string CFI for initial location.
-  const [location, setLocation] = useState<string | number | undefined>(book.lastCfi || undefined);
+  const [location, setLocation] = useState<string | number | undefined>(corpusCfi ? sourceStartCfi(corpusCfi) : book.lastCfi || undefined);
+  const pendingCorpusJump=useRef(corpusCfi);
+  const hashPromise=useRef<Promise<string|undefined>|null>(null);
+  if(!hashPromise.current)hashPromise.current=bookContentHash(book.data).catch(()=>undefined);
   const knownWordsRef = useRef<KnownWordsMap>({});
   const knownWordsAppliedRef = useRef<{ map:KnownWordsMap; mode:number; version: number; level: number; dictionary: Record<string, DictEntry> | null; frequencyTable: FrequencyTable | null; rendition: any } | null>(null);
   const [rendition, setRendition] = useState<any>(null);
-  const [selectedWord, setSelectedWord] = useState<{ word: string; rect: DOMRect; context: string; surface?: string } | null>(null);
-  const [selectedPhrase, setSelectedPhrase] = useState<{ text: string; cfiRange: string; word: string; context: string } | null>(null);
+  const [selectedWord, setSelectedWord] = useState<{ word: string; rect: DOMRect; context: string; surface?: string; sourceCfi?:string } | null>(null);
+  const [selectedPhrase, setSelectedPhrase] = useState<{ text: string; cfiRange: string; word: string; context: string; sourceCfi?:string } | null>(null);
   const [selectedDefinition, setSelectedDefinition] = useState<string | null>(null);
   const [definitionStatus, setDefinitionStatus] = useState<'idle' | 'loading' | 'ready' | 'empty' | 'error'>('idle');
   const [bookSource, setBookSource] = useState<string | ArrayBuffer | null>(null);
@@ -83,7 +89,7 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
   const hoveredWordRef = useRef<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const selectionTimerRef = useRef<number | null>(null);
-  const selectionPendingRef = useRef<{ text: string; cfiRange: string; doc: Document; word: string; context: string } | null>(null);
+  const selectionPendingRef = useRef<{ text: string; cfiRange: string; doc: Document; word: string; context: string; sourceCfi?:string } | null>(null);
   const isSelectingRef = useRef(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -291,11 +297,11 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
     }
   };
 
-  const handleWordClick = (word: string, rect: DOMRect, context: string, surface?: string) => {
+  const handleWordClick = (word: string, rect: DOMRect, context: string, surface?: string, sourceCfi?:string) => {
     setSelectedPhrase(null);
     activity.current();
-    void recordLookup(word,{context,bookId:bookIdRef.current,bookTitle:book.title});
-    setSelectedWord({ word, rect, context, surface });
+    void hashPromise.current.then(bookHash=>recordLookup(word,{context,bookId:bookIdRef.current,bookTitle:book.title,bookHash,sourceCfi}));
+    setSelectedWord({ word, rect, context, surface, sourceCfi });
   };
 
   const showToast = (message: string) => {
@@ -353,12 +359,12 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
       selectionPendingRef.current = null;
       setSelectedWord(null);
       activity.current();
-      void recordLookup(pending.text.replace(/\s+/g,' '),{context:pending.context,bookId:bookIdRef.current,bookTitle:book.title,cfi:pending.cfiRange});
+      void hashPromise.current.then(bookHash=>recordLookup(pending.text.replace(/\s+/g,' '),{context:pending.context,bookId:bookIdRef.current,bookTitle:book.title,cfi:pending.cfiRange,bookHash,sourceCfi:pending.sourceCfi}));
       setSelectedPhrase({
         text: pending.text,
         cfiRange: pending.cfiRange,
         word: pending.word,
-        context: pending.context
+        context: pending.context,sourceCfi:pending.sourceCfi
       });
       copyTextToClipboard(pending.text);
       pending.doc.getSelection()?.removeAllRanges();
@@ -402,37 +408,32 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
     return { page: Math.min(locIndex + 1, total), total };
   };
 
-  const extractHoveredContext = (word: string) => {
-    const contentsList = renditionRef.current?.getContents ? renditionRef.current.getContents() : [];
-    for (const contents of contentsList) {
-      const doc: Document | undefined = contents?.document;
-      if (!doc) continue;
-      const hovered = doc.querySelector('.dialect-word:hover') as HTMLElement | null;
-      if (!hovered) continue;
-      if (hovered.dataset.word && hovered.dataset.word !== word) continue;
-      const block = hovered.closest('p, li, blockquote') || hovered.closest('div') || doc.body;
-      if (!block) continue;
-      const clone = block.cloneNode(true) as HTMLElement;
-      clone.querySelectorAll('.dialect-rt, rt').forEach((rt) => rt.remove());
-      const normalized = (clone.textContent || '').replace(/\s+/g, ' ').trim();
-      if (normalized) return normalized.length > 280 ? `${normalized.slice(0, 277)}...` : normalized;
+  const extractHoveredLearning = (word: string):{context:string;sourceCfi?:string} => {
+    for(const contents of renditionRef.current?.getContents?.()??[]){
+      const doc:Document=contents.document;
+      const hovered=doc?.querySelector<HTMLElement>('.dialect-word:hover');
+      if(!hovered||hovered.dataset.word!==word)continue;
+      const rb=hovered.querySelector<HTMLElement>('.dialect-rb');
+      if(rb)return {context:extractSentenceContext(doc,hovered,rb),sourceCfi:sourceWordCfi(rb)};
     }
-    return '';
+    return {context:''};
   };
 
   const updateKnownWordStatus = async (
     word: string,
     status: KnownWordStatus,
-    meta?: { translation?: string; context?: string; cfi?: string }
+    meta?: { translation?: string; context?: string; cfi?: string; sourceCfi?:string }
   ) => {
     activity.current();
     const raw=word;
     word=normalizeWordKey(word.replace(/\s+/g,' '));
     const rawDefinition = meta?.translation ?? dictionaryRef.current?.[word]?.definition ?? '';
     const translation = truncateDefinition(rawDefinition).replace(/,/g, '，');
-    const context = (meta?.context ?? extractHoveredContext(word)).trim();
+    const hovered=meta?.context===undefined?extractHoveredLearning(word):undefined;
+    const context=(meta?.context??hovered?.context??'').trim();
+    const bookHash=await hashPromise.current;
     await syncWordVocabStatus(raw, status, {
-      cfi:meta?.cfi,bookTitle:book.title,
+      cfi:meta?.cfi,bookTitle:book.title,bookHash,sourceCfi:meta?.sourceCfi??hovered?.sourceCfi,
       translation,
       context,
       bookId: bookIdRef.current
@@ -638,9 +639,19 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
           settingsRef.current.userLevel,
           doc,
           dictionaryMap,
-          handleWordClick, settingsRef.current.glossHideMode, frequencyTableRef.current
+          handleWordClick, settingsRef.current.glossHideMode, frequencyTableRef.current,
+          (range)=>contents.cfiFromRange(range)
         );
         if(!doc.defaultView)return;
+        const jump=pendingCorpusJump.current;
+        if(jump){
+          const target=decoratedSourceStart(doc,jump);
+          if(target){
+            pendingCorpusJump.current=undefined;
+            const runtimeCfi=contents.cfiFromRange(target);
+            void renditionRef.current?.display(runtimeCfi);
+          }
+        }
         scheduleOverlapUpdate(doc);
         applyPhraseAnnotationsToContents(contents, { force: true });
       } finally {
@@ -677,12 +688,14 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
       if (!word) return;
       const context = selection ? extractSelectionContext(contents.document, selection) : text;
       let nextCfiRange = cfiRange;
+      let sourceCfi:string|undefined;
       if (selection && selection.rangeCount > 0 && contents.cfiFromRange) {
         const range = selection.getRangeAt(0);
         const trimmed = trimSelectionRange(range, contents.document);
         nextCfiRange = contents.cfiFromRange(trimmed);
+        sourceCfi = sourceRangeCfi(trimmed);
       }
-      selectionPendingRef.current = { text, cfiRange: nextCfiRange, doc: contents.document, word, context };
+      selectionPendingRef.current = { text, cfiRange: nextCfiRange, doc: contents.document, word, context, sourceCfi };
       if (!isSelectingRef.current) {
         schedulePhrasePopup();
       }
@@ -819,7 +832,7 @@ const Reader: React.FC<ReaderProps> = ({ book, onBack }) => {
     const entry = selectedWord?.word || selectedPhrase?.text;
     if (!entry) return;
     await updateKnownWordStatus(entry, status, {
-      cfi:selectedPhrase?.cfiRange,
+      cfi:selectedPhrase?.cfiRange,sourceCfi:selectedWord?.sourceCfi??selectedPhrase?.sourceCfi,
       translation: popupDefinition,
       context: popupContext
     });

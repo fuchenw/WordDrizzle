@@ -5,10 +5,11 @@ import { overdue } from '../services/srs';
 import { csvRows, exportVocabCsv } from '../services/export';
 import { generateHeadwordCandidates } from '../services/lemmatizer';
 import { KNOWN_STATUS_OPTIONS as ratings } from '../services/readerStyles';
-import { KnownWordStatus, VocabWord } from '../types';
+import CorpusExamples from './CorpusExamples';
+import { Book, KnownWordStatus, VocabWord } from '../types';
 import { Speak } from './Preferences';
 
-export default function Vocab() {
+export default function Vocab({onOpenCorpus}:{onOpenCorpus:(book:Book,cfi:string)=>void}) {
   const words = useLiveQuery(readLearningVocab, [], []);
   const settings = useLiveQuery(getUserSettings);
   const [query, search] = useState(''),
@@ -43,7 +44,7 @@ export default function Vocab() {
           (mode === 'Phrases' && w.word.includes(' '))) &&
         (!q ||
           candidates.includes(w.word) ||
-          [w.word, w.contextSentence, w.translation, w.bookTitle].some((t) => t?.toLowerCase().includes(q)))
+          [w.word, w.translation, ...w.learningSentences.flatMap(s=>[s.text,s.source_title]), ...(w.learningSentences.length?[]:[w.contextSentence,w.bookTitle])].some((t) => t?.toLowerCase().includes(q)))
     )
     .sort((a, b) =>
       sort === 'Overdue'
@@ -162,15 +163,9 @@ export default function Vocab() {
           ) : (
             <>
               <p className="my-3">{w.translation}</p>
-              {w.contextSentence && (
-                <details open={quiz}>
-                  <summary>Examples</summary>
-                  {w.learningSentences.length ? w.learningSentences.map(row => (
-                    <p key={row.id}>{row.text}{row.source_title&&<small> · {row.source_title}</small>}</p>
-                  )) : <p>{w.contextSentence}</p>}
-                </details>
-              )}
-              <Speak settings={settings} word={w.word} context={w.contextSentence} />
+              <CorpusExamples cards={w.learningSentences} word={w.word} settings={settings} openInitially={quiz} onOpen={onOpenCorpus}/>
+              {!w.learningSentences.length&&w.contextSentence&&<p className="text-sm">Legacy context: {w.contextSentence}</p>}
+              <Speak settings={settings} word={w.word} />
             </>
           )}
           <div className="flex gap-2">

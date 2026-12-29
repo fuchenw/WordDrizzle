@@ -1,10 +1,11 @@
 import 'fake-indexeddb/auto';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import Dexie from 'dexie';
 import { WordDrizzleDB, db, deleteLearningSentence, readLearningRows, readLearningVocab, recordLookup,
   restoreMigrationBackup, saveLearningSentence,setLearningFavorite,syncWordVocabStatus } from '../db';
-import { makeTerm, makeSentence, legacyEventId, sha256Parts } from '../learning';
+import { makeTerm, makeSentence, legacyEventId, sha256Parts, sha256Bytes } from '../learning';
 import { splitLearningReading } from '../reading';
 import { makeTerm as referenceTerm, makeSentence as referenceSentence, legacyEventId as referenceLegacy,
   validate as validateV3 } from '../../../shared/learning-v3.mjs';
@@ -81,14 +82,16 @@ test('transactional v4 migration rollback then retry, restorable snapshot and in
 test('live API events and sentence identity persist through book deletion, favorite/deletion and reopen',async()=>{
   await db.open();assert.equal(await db.terms.count(),0);
   const id=await db.books.add({title:'Book',hash:'bookhash',data:new ArrayBuffer(0),lastCfi:'orig',addedDate:1});
-  await recordLookup(' New Phrase ',{context:'First context.',bookId:id,cfi:'cfi1'});
-  await syncWordVocabStatus('new phrase','3',{context:'Second context.',bookId:id,cfi:'cfi2'});
+  await recordLookup(' New Phrase ',{context:'First context.',bookId:id,bookHash:'1'.repeat(64),sourceCfi:'source-cfi1',cfi:'cfi1'});
+  await syncWordVocabStatus('new phrase','3',{context:'Second context.',bookId:id,bookHash:'1'.repeat(64),sourceCfi:'source-cfi2',cfi:'cfi2'});
   await syncWordVocabStatus('new phrase','3');
   const rows=await readLearningRows();validateV3(rows);
   assert.equal(rows.terms.length,1);assert.equal(rows.sentences.length,2);assert.equal(rows.lookup_events.length,1);assert.equal(rows.rating_events.length,2);
   assert.equal(rows.lookup_baselines.length,0);
   assert.equal(new Set(rows.rating_events.map(r=>r.id)).size,2);
   assert.equal(await db.sentenceLocations.count(),2);
+  assert.equal((await db.sentenceLocations.toArray())[0].bookHash,'1'.repeat(64));
+  assert.ok((await db.sentenceLocations.toArray()).every(l=>l.cfi.startsWith('source-cfi')));
   await db.books.delete(id);
   const view=await readLearningVocab();assert.equal(view[0].learningSentences.length,2);assert.equal(view[0].lookupCount,1);
   const first=rows.sentences[0];await setLearningFavorite(first.id,true);await deleteLearningSentence(first.id);
@@ -103,4 +106,11 @@ test('reading exact duration and characters split at civil midnight and offset t
   assert.deepEqual(pieces.map(p=>[p.day,p.duration_ms,p.chars_read]),[['2026-12-31',1000,1],['2027-01-01',1000,2]]);
   const shifted=splitLearningReading(1000,4000,5,t=>t<2500?0:60);
   assert.deepEqual(shifted.map(p=>[p.utc_offset_min,p.duration_ms,p.chars_read]),[[0,1500,2],[60,1500,3]]);
+});
+
+test('binary EPUB SHA-256 fallback hashes exact bytes, not name or length',()=>{
+  const a=new Uint8Array([0,1,128,255,7]),b=new Uint8Array([0,1,128,255,8]);
+  assert.equal(sha256Bytes(a),createHash('sha256').update(a).digest('hex'));
+  assert.equal(sha256Bytes(b),createHash('sha256').update(b).digest('hex'));
+  assert.notEqual(sha256Bytes(a),sha256Bytes(b));
 });

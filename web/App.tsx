@@ -10,13 +10,13 @@ const Vocab=lazy(()=>import('./components/Vocab'));
 const Stats=lazy(()=>import('./components/Stats'));
 const Reader = lazy(() => import('./components/Reader'));
 const Settings = lazy(() => import('./components/Settings'));
-type View = 'library' | 'settings' | 'vocab' | 'stats' | Book;
+type View = 'library' | 'settings' | 'vocab' | 'stats' | {book:Book; corpusCfi?:string};
 
 const App: React.FC = () => {
   const [view, setView] = useState<View>('library');
   const due=useLiveQuery(()=>typeof view==='object'?Promise.resolve(0):db.vocab.filter(w=>overdue(w)>=0).count(),[view],0);
   if (typeof view === 'object') {
-    return <Reader book={view} onBack={() => setView('library')} />;
+    return <Reader key={view.book.id} book={view.book} corpusCfi={view.corpusCfi} onBack={() => setView(view.corpusCfi?'vocab':'library')} />;
   }
 
   return (
@@ -55,8 +55,8 @@ const App: React.FC = () => {
       {/* Main Content */}
       <main>
         {view==='stats'&&<Stats/>}
-        {view==='vocab'&&<Vocab/>}
-        {view === 'library' && <Library onOpenBook={setView} />}
+        {view==='vocab'&&<Vocab onOpenCorpus={(book,corpusCfi)=>setView({book,corpusCfi})}/>}
+        {view === 'library' && <Library onOpenBook={book=>setView({book})} />}
         {view === 'settings' && <Settings />}
       </main>
     </div>

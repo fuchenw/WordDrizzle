@@ -116,9 +116,13 @@ jobs:
           cache-dependency-path: |
             tools/package-lock.json
             ios9-native/tests/package-lock.json
+            web/package-lock.json
+      - run: npm ci --prefix web
       - run: npm ci --prefix tools
       - run: npm ci --prefix ios9-native/tests
       - run: node --test shared/learning-v3.test.mjs
+      - run: node --check tools/verify-roundtrip13.mjs
+      - run: python3 tests/migration/check_release_privacy.py
       - run: npm --prefix ios9-native/tests test
 
   package:
@@ -264,6 +268,19 @@ jobs:
             WordDrizzle_CFLAGS="-fobjc-arc -fno-objc-exceptions" \
             THEOS_PACKAGE_SCHEME= FINALPACKAGE=1 PACKAGE_VERSION="$version" \
             TARGET_CODESIGN="$private/ldid" WordDrizzle_CODESIGN_FLAGS="-Cadhoc -Hsha1 -S$private/entitlements.plist"
+
+      - name: Cross-link the production Foundation roundtrip harness (not a device run)
+        run: |
+          private="$RUNNER_TEMP/worddrizzle-ios9-private"
+          clang="$private/theos/toolchain/linux/iphone/bin/clang"
+          sdk="$private/sdks/iPhoneOS9.3.sdk"
+          "$clang" -target arm64-apple-ios9.0 -isysroot "$sdk" -fobjc-arc -fno-objc-exceptions -O2 \
+            ios9-native/tests/V3RoundtripHarness.m ios9-native/Sources/WDV3Exchange.m \
+            ios9-native/Sources/WDLearningStore.m -framework Foundation -lsqlite3 -o "$private/V3RoundtripHarness"
+          "$private/ldid" -Cadhoc -Hsha1 "-S$private/entitlements.plist" "$private/V3RoundtripHarness"
+          file "$private/V3RoundtripHarness" | grep -q 'Mach-O 64-bit arm64'
+          sha256sum "$private/V3RoundtripHarness"
+          echo 'Production V3 harness cross-linked and signed; true iOS/Foundation execution remains pending.' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Audit the exact binary before releasing any package artifact
         run: |

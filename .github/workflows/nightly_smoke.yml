@@ -77,6 +77,8 @@ jobs:
           npm ci --prefix ios9-native/tests
           python -m pip install -r tools/requirements.in
           python tests/migration/test_entrypoints.py
+          python tests/migration/check_release_privacy.py
+          node --check tools/verify-roundtrip13.mjs
           node ios9-native/scripts/smoke-guard.mjs
           node ios9-native/scripts/audit-ios9-deb.mjs --source-only --report "$RUNNER_TEMP/worddrizzle-native-audit.md"
           npm --prefix ios9-native/tests test
@@ -87,14 +89,7 @@ jobs:
           make web
           cd web
           npx playwright install --with-deps chromium
-          node node_modules/vite/bin/vite.js preview --host 127.0.0.1 --port 3000 --strictPort &
-          server=$!
-          trap 'kill "$server" 2>/dev/null || true' EXIT
-          for _ in $(seq 1 40); do
-            curl -fsS http://127.0.0.1:3000 >/dev/null && break
-            sleep 1
-          done
-          BROWSER_CHANNEL=bundled APP_URL=http://127.0.0.1:3000 npm run test:browser
+          BROWSER_CHANNEL=bundled bash scripts/run-browser-gates.sh
   report:
     needs: smoke
     if: always() && needs.smoke.outputs.should_run == 'true'

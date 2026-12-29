@@ -42,18 +42,12 @@ jobs:
       - run: npm --prefix web test
       - run: make web
       - run: python3 tests/migration/test_entrypoints.py
-      - name: Browser smoke on production preview
+      - run: python3 tests/migration/check_release_privacy.py
+      - name: Browser gates (production preview and dev failure fixtures)
         run: |
           cd web
           npx playwright install --with-deps chromium
-          node node_modules/vite/bin/vite.js preview --host 127.0.0.1 --port 3000 --strictPort &
-          server=$!
-          trap 'kill "$server" 2>/dev/null || true' EXIT
-          for _ in $(seq 1 40); do
-            curl -fsS http://127.0.0.1:3000 >/dev/null && break
-            sleep 1
-          done
-          BROWSER_CHANNEL=bundled APP_URL=http://127.0.0.1:3000 npm run test:browser
+          BROWSER_CHANNEL=bundled bash scripts/run-browser-gates.sh
   offline-tools:
     runs-on: ubuntu-latest
     timeout-minutes: 15

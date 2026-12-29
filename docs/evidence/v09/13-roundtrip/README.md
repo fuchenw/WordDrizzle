@@ -59,4 +59,4 @@
    要求 canonical convergence PASS、真实 SHA256、同源只计一次、相同数字 ID 不冲突、同毫秒各事件保留、跨日字数/时长守恒、两端 tombstone 不复活、无私有位置字段。
 5. iPad **App UI** 最终人工验收（harness 不替代）：用独立合成 App 数据，从 Settings 导入实际 Web 文件 → 预览接受/取消各一次 → 导出原生真实文件再还给 Web，重复不增长；反向同样。确认无原书也可看句、评级复习；书架/原 CFI/书签/本机主题设置不变；拒绝 V2；核对本机可恢复备份。核对失败时无部分写入并能使用备份恢复。合成目录／profile 可留存作证，**禁止动正常设备资料**。记录客户端版本、实际文件 SHA 和真实失败恢复结果。仅原生实际输出 + 实机 UI 全部通过后才解除 13 的设备门槛。
 
-云端无需 macOS/iPad 时仍可独立运行：`npm ci --prefix tools`、`npm ci --prefix ios9-native/tests`、`npm test --prefix ios9-native/tests`、`node --test shared/learning-v3.test.mjs`。这些是 Linux host 样本与静态检查，不是生产 Foundation 执行。
+云端无需 macOS/iPad 时仍可独立运行：`npm ci --prefix web`、`npm ci --prefix tools`、`npm ci --prefix ios9-native/tests`、`npm test --prefix ios9-native/tests`、`node --test shared/learning-v3.test.mjs`。这些是 Linux host 样本与静态检查，不是生产 Foundation 执行。

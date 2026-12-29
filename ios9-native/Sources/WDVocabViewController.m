@@ -58,6 +58,245 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     return brief.length ? brief : @"词典未收录，可结合原句复习。";
 }
 
+// Explicit, optional sentence-first session. The existing list/quiz remains
+// unchanged; this screen never calls the ordinary rating writer or lookup event.
+@interface WDSentenceReviewController : UIViewController
+- (instancetype)initWithRows:(NSArray<NSDictionary *> *)rows theme:(NSInteger)theme;
+@end
+
+@interface WDSentenceReviewController ()
+@property(nonatomic,copy) NSArray<NSDictionary *> *rows;
+@property(nonatomic) NSInteger theme;
+@property(nonatomic) NSUInteger index;
+@property(nonatomic) NSUInteger submitted;
+@property(nonatomic) NSUInteger skipped;
+@property(nonatomic) NSUInteger generation;
+@property(nonatomic) BOOL busy;
+@property(nonatomic) BOOL promptReady;
+@property(nonatomic) BOOL revealed;
+@property(nonatomic) BOOL lockedBack;
+@property(nonatomic) BOOL previousPopEnabled;
+@property(nonatomic,copy) NSDictionary *card;
+@property(nonatomic,strong) NSOperationQueue *worker;
+@property(nonatomic,strong) UILabel *progress;
+@property(nonatomic,strong) UILabel *sentence;
+@property(nonatomic,strong) UILabel *source;
+@property(nonatomic,strong) UILabel *target;
+@property(nonatomic,strong) UILabel *definition;
+@property(nonatomic,strong) UILabel *status;
+@property(nonatomic,strong) UIButton *revealButton;
+@property(nonatomic,strong) UIButton *skipButton;
+@property(nonatomic,strong) UISegmentedControl *ratings;
+@property(nonatomic,strong) WDOfflineSpeech *speech;
+@property(nonatomic,strong) UIColor *accent;
+@end
+
+@implementation WDSentenceReviewController
+
+- (instancetype)initWithRows:(NSArray<NSDictionary *> *)rows theme:(NSInteger)theme {
+    self=[super initWithNibName:nil bundle:nil];if(!self)return nil;
+    // Session uses a fixed snapshot of the current filter, deduplicated by
+    // canonical learning ID (legacy aliases must not make duplicate cards).
+    NSMutableArray *items=[NSMutableArray array];NSMutableSet *seen=[NSMutableSet set];
+    for(NSDictionary *row in rows) {
+        NSString *word=WDReviewText(row[@"word_key"]);NSDictionary *term=WDLearningTerm(word);
+        NSString *key=term[@"id"];if(!key||[seen containsObject:key])continue;
+        [seen addObject:key];[items addObject:row];
+    }
+    self.rows=items;self.theme=theme;return self;
+}
+- (UILabel *)labelWithSize:(CGFloat)size color:(UIColor *)color {
+    UILabel *label=[UILabel new];label.numberOfLines=0;label.font=[UIFont systemFontOfSize:size];label.textColor=color;
+    label.lineBreakMode=NSLineBreakByWordWrapping;return label;
+}
+- (UIButton *)buttonWithTitle:(NSString *)title action:(SEL)action {
+    UIButton *button=[UIButton buttonWithType:UIButtonTypeSystem];
+    [button setTitle:title forState:UIControlStateNormal];button.titleLabel.font=[UIFont boldSystemFontOfSize:18];
+    button.tintColor=self.accent;[button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [button.heightAnchor constraintGreaterThanOrEqualToConstant:44].active=YES;return button;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];self.title=@"原句复习";self.automaticallyAdjustsScrollViewInsets=NO;
+    self.view.accessibilityIdentifier=@"wd.review.sentence";
+    BOOL night=self.theme==2;
+    self.view.backgroundColor=night?WDVocabColor(0x111827):WDVocabColor(0xF7F7F7);
+    UIColor *ink=night?WDVocabColor(0xF1F5F9):WDVocabColor(0x17241F);
+    UIColor *secondary=night?WDVocabColor(0x94A3B8):[UIColor darkGrayColor];
+    self.accent=night?WDVocabColor(0x93C5FD):WDVocabColor(0x165C4B);
+    self.worker=[NSOperationQueue new];self.worker.maxConcurrentOperationCount=1;
+    self.worker.qualityOfService=NSQualityOfServiceUserInitiated;
+    self.progress=[self labelWithSize:15 color:secondary];self.progress.accessibilityIdentifier=@"wd.review.progress";
+    self.sentence=[self labelWithSize:25 color:ink];self.sentence.font=[UIFont fontWithName:@"Georgia" size:25]?:[UIFont systemFontOfSize:25];
+    self.sentence.accessibilityIdentifier=@"wd.review.prompt";
+    self.source=[self labelWithSize:15 color:secondary];self.source.accessibilityIdentifier=@"wd.review.source";
+    self.target=[self labelWithSize:20 color:self.accent];self.target.font=[UIFont boldSystemFontOfSize:20];self.target.accessibilityIdentifier=@"wd.review.target";
+    self.definition=[self labelWithSize:19 color:ink];self.definition.accessibilityIdentifier=@"wd.review.definition";
+    self.status=[self labelWithSize:15 color:secondary];self.status.accessibilityIdentifier=@"wd.review.status";
+    self.revealButton=[self buttonWithTitle:@"揭晓释义" action:@selector(reveal)];
+    self.revealButton.accessibilityIdentifier=@"wd.review.reveal";
+    self.skipButton=[self buttonWithTitle:@"跳过 · 下一题" action:@selector(skip)];
+    self.skipButton.accessibilityIdentifier=@"wd.review.skip";
+    self.ratings=[[UISegmentedControl alloc] initWithItems:[WDReviewFilters() subarrayWithRange:NSMakeRange(1,7)]];
+    self.ratings.tintColor=self.accent;self.ratings.selectedSegmentIndex=UISegmentedControlNoSegment;
+    self.ratings.accessibilityIdentifier=@"wd.review.rate";self.ratings.accessibilityLabel=@"提交本次复习评级";
+    [self.ratings addTarget:self action:@selector(submit:) forControlEvents:UIControlEventValueChanged];
+    NSLayoutConstraint *rateHeight=[self.ratings.heightAnchor constraintEqualToConstant:44];rateHeight.priority=999;rateHeight.active=YES;
+    self.speech=[WDOfflineSpeech controlsForWord:@"" sentence:@""];self.speech.tintColor=self.accent;
+    UIStackView *actions=[[UIStackView alloc] initWithArrangedSubviews:@[self.revealButton,self.skipButton]];
+    actions.distribution=UIStackViewDistributionFillEqually;actions.spacing=16;
+    UIStackView *body=[[UIStackView alloc] initWithArrangedSubviews:@[self.progress,self.sentence,self.source,self.target,self.speech,actions,self.definition,self.ratings,self.status]];
+    body.axis=UILayoutConstraintAxisVertical;body.spacing=16;body.translatesAutoresizingMaskIntoConstraints=NO;
+    UIScrollView *scroll=[UIScrollView new];scroll.translatesAutoresizingMaskIntoConstraints=NO;scroll.alwaysBounceVertical=YES;
+    [self.view addSubview:scroll];[scroll addSubview:body];
+    [NSLayoutConstraint activateConstraints:@[
+        [scroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [scroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [scroll.topAnchor constraintEqualToAnchor:self.topLayoutGuide.bottomAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:self.bottomLayoutGuide.topAnchor],
+        [body.leadingAnchor constraintEqualToAnchor:scroll.leadingAnchor constant:20],
+        [body.trailingAnchor constraintEqualToAnchor:scroll.trailingAnchor constant:-20],
+        [body.topAnchor constraintEqualToAnchor:scroll.topAnchor constant:20],
+        [body.bottomAnchor constraintEqualToAnchor:scroll.bottomAnchor constant:-20],
+        [body.widthAnchor constraintEqualToAnchor:scroll.widthAnchor constant:-40]
+    ]];
+    [self loadPrompt];
+}
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];[WDOfflineSpeech stop];
+}
+- (void)dealloc {[_worker cancelAllOperations];}
+- (NSDictionary *)currentRow {return self.index<self.rows.count?self.rows[self.index]:nil;}
+- (NSDictionary *)selectSentence:(NSArray *)cards word:(NSString *)word {
+    NSDictionary *fallback=nil;
+    for(NSDictionary *card in cards) {
+        NSString *text=WDReviewText(card[@"text"]);if(!text.length)continue;
+        if(!fallback)fallback=card;
+        if([text rangeOfString:word options:NSCaseInsensitiveSearch|NSLiteralSearch].location!=NSNotFound)return card;
+    }
+    // A lemmatized target may appear as an inflection; still show the actual stored sentence.
+    return fallback;
+}
+- (void)updateControls {
+    BOOL hasCard=[self currentRow]!=nil;
+    self.revealButton.hidden=self.revealed||!hasCard;
+    self.revealButton.enabled=!self.busy&&self.promptReady;
+    self.skipButton.enabled=!self.busy&&hasCard;self.skipButton.hidden=!hasCard;
+    self.ratings.hidden=!self.revealed||!hasCard;self.ratings.enabled=self.revealed&&!self.busy&&hasCard;
+    self.ratings.accessibilityElementsHidden=self.ratings.hidden;
+    self.definition.hidden=!self.revealed;self.definition.isAccessibilityElement=self.revealed;
+}
+- (void)renderPromptForWord:(NSString *)word card:(NSDictionary *)card {
+    self.card=card;
+    NSString *text=WDReviewText(card[@"text"]),*title=WDReviewText(card[@"source_title"]);
+    self.sentence.attributedText=nil;self.sentence.text=text.length?text:word;
+    self.source.hidden=!text.length;self.source.text=text.length?(title.length?[@"来源：" stringByAppendingString:title]:@"来源：未记录"):nil;
+    self.target.hidden=!text.length;self.target.text=text.length?[@"目标词：" stringByAppendingString:word]:nil;
+    if(text.length) {
+        NSRange match=[text rangeOfString:word options:NSCaseInsensitiveSearch|NSLiteralSearch];
+        if(match.location!=NSNotFound) {
+            NSMutableAttributedString *highlight=[[NSMutableAttributedString alloc] initWithString:text attributes:@{NSFontAttributeName:self.sentence.font,NSForegroundColorAttributeName:self.sentence.textColor}];
+            [highlight addAttributes:@{NSForegroundColorAttributeName:self.accent,NSUnderlineStyleAttributeName:@(NSUnderlineStyleSingle)} range:match];
+            self.sentence.attributedText=highlight;
+        }
+    }
+    self.sentence.accessibilityLabel=text.length?text:[@"单词：" stringByAppendingString:word];
+    [self.speech setWord:word sentence:text];[self.speech identifyVocabularyRow:(NSInteger)self.index];self.speech.hidden=NO;
+}
+- (void)loadPrompt {
+    ++self.generation;[WDOfflineSpeech stop];self.card=nil;self.revealed=NO;self.promptReady=NO;
+    self.definition.text=nil;self.ratings.selectedSegmentIndex=UISegmentedControlNoSegment;
+    NSDictionary *row=[self currentRow];
+    if(!row) {
+        self.busy=NO;self.progress.text=[NSString stringWithFormat:@"已复习 %lu · 跳过 %lu",(unsigned long)self.submitted,(unsigned long)self.skipped];
+        self.sentence.attributedText=nil;self.sentence.text=self.rows.count?@"本轮复习结束":@"当前筛选没有词条";
+        self.sentence.accessibilityLabel=self.sentence.text;self.source.hidden=YES;self.target.hidden=YES;self.speech.hidden=YES;
+        self.status.text=@"返回生词本即可查看最新到期状态。";[self updateControls];return;
+    }
+    self.busy=YES;
+    self.progress.text=[NSString stringWithFormat:@"%lu / %lu · 已提交 %lu · 跳过 %lu",(unsigned long)self.index+1,(unsigned long)self.rows.count,(unsigned long)self.submitted,(unsigned long)self.skipped];
+    self.sentence.attributedText=nil;self.sentence.text=@"正在读取原句…";self.sentence.accessibilityLabel=self.sentence.text;
+    self.source.hidden=YES;self.target.hidden=YES;self.speech.hidden=YES;self.status.text=@"先回忆词义，再揭晓。";[self updateControls];
+    NSString *word=WDReviewText(row[@"word_key"]);NSUInteger generation=self.generation;
+    __weak typeof(self) weakSelf=self;
+    [self.worker addOperationWithBlock:^{
+        NSError *error=nil;NSArray *cards=[WDStorage learningSentencesForWord:word error:&error];
+        [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+            WDSentenceReviewController *screen=weakSelf;if(!screen||screen.generation!=generation)return;
+            screen.busy=NO;
+            if(!cards){screen.sentence.text=@"原句读取失败";screen.sentence.accessibilityLabel=screen.sentence.text;screen.status.text=error.localizedDescription?:@"可跳过本题，不会写入评级。";}
+            else{[screen renderPromptForWord:word card:[screen selectSentence:cards word:word]];screen.promptReady=YES;}
+            [screen updateControls];
+        }];
+    }];
+}
+- (void)reveal {
+    if(self.busy||self.revealed||!self.promptReady||![self currentRow])return;
+    self.busy=YES;[self updateControls];
+    NSDictionary *row=[self currentRow];NSString *word=WDReviewText(row[@"word_key"]),*sentenceID=WDReviewText(self.card[@"id"]);
+    NSString *book=WDReviewText(row[@"book_id"]);NSUInteger generation=self.generation;
+    __weak typeof(self) weakSelf=self;
+    [self.worker addOperationWithBlock:^{
+        // Recheck the actual live sentence before revealing; tombstones or
+        // changed corpus cannot bring a deleted prompt back from an old cache.
+        NSError *error=nil;NSArray *cards=[WDStorage learningSentencesForWord:word error:&error];
+        BOOL exists=!sentenceID.length;
+        for(NSDictionary *card in cards)if([card[@"id"] isEqual:sentenceID]){exists=YES;break;}
+        if(!cards||!exists) {
+            [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+                WDSentenceReviewController *screen=weakSelf;if(!screen||screen.generation!=generation)return;
+                screen.busy=NO;screen.promptReady=cards!=nil;
+                if(cards){[screen renderPromptForWord:word card:[screen selectSentence:cards word:word]];screen.status.text=@"原句已变更，请重新查看后揭晓。";}
+                else screen.status.text=error.localizedDescription?:@"原句读取失败，可跳过。";
+                [screen updateControls];
+            }];return;
+        }
+        // Resolve dictionary by verified local book identity only, never source title.
+        NSURL *url=book.length?[WDStorage existingBookURLForBookID:book]:nil;
+        WDStorage *storage=url?[[WDStorage alloc] initWithBookURL:url error:NULL]:nil;
+        if(!storage||![storage.bookID isEqual:book])storage=[[WDStorage alloc] initWithBookURL:nil error:NULL];
+        NSString *definition=WDReviewDefinition([storage definitionsForWord:word].firstObject);
+        [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+            WDSentenceReviewController *screen=weakSelf;if(!screen||screen.generation!=generation)return;
+            screen.busy=NO;screen.revealed=YES;screen.definition.text=definition;screen.ratings.selectedSegmentIndex=UISegmentedControlNoSegment;
+            screen.status.text=@"选择评级以提交本次复习，或直接跳过（不写入）。";[screen updateControls];
+            UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification,screen.definition);
+        }];
+    }];
+}
+- (void)skip {
+    if(self.busy||![self currentRow])return;
+    ++self.skipped;++self.index;[self loadPrompt];
+}
+- (void)setSubmissionLocked:(BOOL)locked {
+    if(locked&&!self.lockedBack) {
+        self.lockedBack=YES;self.previousPopEnabled=self.navigationController.interactivePopGestureRecognizer.enabled;
+        self.navigationItem.hidesBackButton=YES;self.navigationController.interactivePopGestureRecognizer.enabled=NO;
+    } else if(!locked&&self.lockedBack) {
+        self.lockedBack=NO;self.navigationItem.hidesBackButton=NO;
+        self.navigationController.interactivePopGestureRecognizer.enabled=self.previousPopEnabled;
+    }
+}
+- (void)submit:(UISegmentedControl *)sender {
+    NSInteger index=sender.selectedSegmentIndex;sender.selectedSegmentIndex=UISegmentedControlNoSegment;
+    if(self.busy||!self.revealed||![self currentRow]||index<0||index>=7)return;
+    // Lock before enqueuing so double taps and reused controls submit at most
+    // once. Same rating is allowed: an explicit review advances its history.
+    self.busy=YES;[self setSubmissionLocked:YES];[self updateControls];self.status.text=@"正在保存本次复习…";
+    NSString *word=WDReviewText([self currentRow][@"word_key"]),*rating=WDReviewFilters()[(NSUInteger)index+1];
+    NSUInteger generation=self.generation;
+    __weak typeof(self) weakSelf=self;
+    [self.worker addOperationWithBlock:^{
+        NSError *error=nil;BOOL saved=[WDStorage updateLearningReviewRating:rating forWord:word error:&error];
+        [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+            WDSentenceReviewController *screen=weakSelf;if(!screen||screen.generation!=generation)return;
+            [screen setSubmissionLocked:NO];screen.busy=NO;
+            if(!saved){screen.status.text=error.localizedDescription?:@"复习未保存，可重试或跳过。";[screen updateControls];return;}
+            ++screen.submitted;++screen.index;[screen loadPrompt];
+        }];
+    }];
+}
+@end
+
 // The local location is never inferred from source_title. The book metadata
 // hash, chapter index, exact UTF-16 anchor and collected text must all agree.
 static WDStorage *WDCorpusBook(NSDictionary *location, NSDictionary *card, NSString *word, NSURL *url) {
@@ -687,7 +926,12 @@ static NSArray *WDCorpusVocabularyRows(NSArray *legacy) {
     self.hint.numberOfLines = 0;
     self.hint.lineBreakMode = NSLineBreakByWordWrapping;
     self.hint.text = @"点词条查看个人语料，点右侧调整评级。各组数量为全库统计。";
-    UIStackView *tools = [[UIStackView alloc] initWithArrangedSubviews:@[controls, self.filter, self.hint]];
+    UIButton *sentenceReview=[UIButton buttonWithType:UIButtonTypeSystem];
+    [sentenceReview setTitle:@"原句复习（当前筛选）" forState:UIControlStateNormal];
+    sentenceReview.accessibilityIdentifier=@"wd.vocab.sentenceReview";
+    [sentenceReview addTarget:self action:@selector(openSentenceReview) forControlEvents:UIControlEventTouchUpInside];
+    [sentenceReview.heightAnchor constraintGreaterThanOrEqualToConstant:44].active=YES;
+    UIStackView *tools = [[UIStackView alloc] initWithArrangedSubviews:@[controls, self.filter, sentenceReview, self.hint]];
     tools.axis = UILayoutConstraintAxisVertical;
     tools.spacing = 8;
     tools.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1304,6 +1548,13 @@ static NSArray *WDCorpusVocabularyRows(NSArray *legacy) {
             [review.tableView reloadRowsAtIndexPaths:@[path] withRowAnimation:UITableViewRowAnimationNone];
         }];
     }];
+}
+
+- (void)openSentenceReview {
+    if(self.busy||self.navigationController.topViewController!=self)return;
+    if(!self.visibleRows.count){[self showNotice:@"当前筛选没有可复习词条。"];return;}
+    [self.search resignFirstResponder];[self conceal];[WDOfflineSpeech stop];
+    [self.navigationController pushViewController:[[WDSentenceReviewController alloc] initWithRows:self.visibleRows theme:self.theme] animated:YES];
 }
 
 - (void)openRow:(NSDictionary *)row {

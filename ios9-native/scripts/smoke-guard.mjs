@@ -140,7 +140,7 @@ const requiredNative = [
   nativeRoot + '/Makefile', nativeRoot + '/control', nativeRoot + '/Resources/Info.plist',
   samplePath,
   nativeRoot + '/scripts/audit-ios9-deb.mjs', nativeRoot + '/scripts/smoke-guard.mjs',
-  nativeRoot + '/tests/nativeSync.test.ts', nativeRoot + '/tests/v3-exchange.test.mjs', nativeRoot + '/tests/V3RoundtripHarness.m', nativeRoot + '/tests/learning-storage.test.mjs', nativeRoot + '/tests/reference/v2.ts',
+  nativeRoot + '/tests/nativeSync.test.ts', nativeRoot + '/tests/v3-exchange.test.mjs', nativeRoot + '/tests/sentence-review.test.mjs', nativeRoot + '/tests/V3RoundtripHarness.m', nativeRoot + '/tests/learning-storage.test.mjs', nativeRoot + '/tests/reference/v2.ts',
   nativeRoot + '/tests/package.json', nativeRoot + '/tests/package-lock.json',
   nativeRoot + '/tests/README.md',
   ...nativeSources.map(name => nativeRoot + '/Sources/' + name)

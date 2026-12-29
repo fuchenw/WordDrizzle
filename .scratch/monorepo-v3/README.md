@@ -20,7 +20,7 @@
 | 14 | [Web 个人语料卡片](issues/14-web-corpus.md) | 09 | 云端进行中 |
 | 15 | [iOS 个人语料卡片](issues/15-ios-corpus.md) | 10 | 云端通过；设备待终验 |
 | 16 | [Web 原句优先复习](issues/16-web-review.md) | 14 | 待实施 |
-| 17 | [iOS 原句优先复习](issues/17-ios-review.md) | 15 | 云端进行中 |
+| 17 | [iOS 原句优先复习](issues/17-ios-review.md) | 15 | 云端通过；设备待终验 |
 | 18 | [验收 v0.9 双端交付](issues/18-release.md) | 07、13、16、17 | 待实施 |
 
 ## 执行约定

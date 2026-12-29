@@ -3,6 +3,6 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
-  "scripts": {"test": "node --import tsx --test nativeSync.test.ts learning-storage.test.mjs v3-exchange.test.mjs"},
+  "scripts": {"test": "node --import tsx --test nativeSync.test.ts learning-storage.test.mjs v3-exchange.test.mjs sentence-review.test.mjs"},
   "devDependencies": {"jszip": "3.10.1", "tsx": "4.23.16"}
 }

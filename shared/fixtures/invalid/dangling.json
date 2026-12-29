@@ -1,0 +1,18 @@
+{
+  "format_version": 3,
+  "terms": [],
+  "sentences": [],
+  "rating_events": [],
+  "lookup_baselines": [],
+  "lookup_events": [
+    {
+      "id": "33333333333333333333333333333333",
+      "term_id": "0fd6bf23c267e8de0ed60918c18eb8280a070925a745e31de94bc2eaa656f33d",
+      "at_ms": 1798559999000,
+      "count": 1
+    }
+  ],
+  "reading_events": [],
+  "favorite_events": [],
+  "sentence_deletions": []
+}

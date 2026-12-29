@@ -38,6 +38,7 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - run: npm ci --prefix web
       - run: npm --prefix web run typecheck
+      - run: node --test shared/learning-v3.test.mjs
       - run: npm --prefix web test
       - run: make web
       - run: python3 tests/migration/test_entrypoints.py

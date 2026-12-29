@@ -1,0 +1,348 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "WordDrizzle Learning V3",
+  "type": "object",
+  "properties": {
+    "format_version": {
+      "const": 3
+    },
+    "terms": {
+      "type": "array",
+      "maxItems": 100000,
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "kind": {
+            "enum": [
+              "word",
+              "phrase"
+            ]
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "text"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "sentences": {
+      "type": "array",
+      "maxItems": 100000,
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "term_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32768
+          },
+          "source_title": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "created_at_ms": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 253402300799999
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "term_id",
+          "text",
+          "source_title",
+          "created_at_ms"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "rating_events": {
+      "type": "array",
+      "maxItems": 100000,
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^(?:[0-9a-f]{32}|[0-9a-f]{64})$"
+          },
+          "term_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "at_ms": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 253402300799999
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rating": {
+            "enum": [
+              "1",
+              "2",
+              "3",
+              "4",
+              "5",
+              "w",
+              "i"
+            ]
+          },
+          "kind": {
+            "enum": [
+              "rating",
+              "review",
+              "snapshot"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "term_id",
+          "at_ms",
+          "rating",
+          "kind"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "lookup_baselines": {
+      "type": "array",
+      "maxItems": 100000,
+      "items": {
+        "type": "object",
+        "properties": {
+          "term_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "term_id",
+          "count"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "lookup_events": {
+      "type": "array",
+      "maxItems": 100000,
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^(?:[0-9a-f]{32}|[0-9a-f]{64})$"
+          },
+          "term_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "at_ms": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 253402300799999
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "id",
+          "term_id",
+          "at_ms",
+          "count"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "reading_events": {
+      "type": "array",
+      "maxItems": 100000,
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^(?:[0-9a-f]{32}|[0-9a-f]{64})$"
+          },
+          "at_ms": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 253402300799999
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "day": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "utc_offset_min": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": -840,
+                "maximum": 840
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "duration_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 86400000
+          },
+          "chars_read": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "id",
+          "at_ms",
+          "day",
+          "utc_offset_min",
+          "duration_ms",
+          "chars_read"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "favorite_events": {
+      "type": "array",
+      "maxItems": 100000,
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^(?:[0-9a-f]{32}|[0-9a-f]{64})$"
+          },
+          "sentence_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "at_ms": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 253402300799999
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "favorite": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "sentence_id",
+          "at_ms",
+          "favorite"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "sentence_deletions": {
+      "type": "array",
+      "maxItems": 100000,
+      "items": {
+        "type": "object",
+        "properties": {
+          "sentence_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        "required": [
+          "sentence_id"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "format_version",
+    "terms",
+    "sentences",
+    "rating_events",
+    "lookup_baselines",
+    "lookup_events",
+    "reading_events",
+    "favorite_events",
+    "sentence_deletions"
+  ],
+  "additionalProperties": false
+}

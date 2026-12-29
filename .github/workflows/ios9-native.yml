@@ -118,6 +118,7 @@ jobs:
             ios9-native/tests/package-lock.json
       - run: npm ci --prefix tools
       - run: npm ci --prefix ios9-native/tests
+      - run: node --test shared/learning-v3.test.mjs
       - run: npm --prefix ios9-native/tests test
 
   package:

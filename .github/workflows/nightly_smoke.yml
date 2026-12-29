@@ -82,6 +82,7 @@ jobs:
           npm --prefix ios9-native/tests test
           node tools/test-native-tools.mjs
           python tools/test-python-tools.py
+          node --test shared/learning-v3.test.mjs
           npm --prefix web test
           make web
           cd web

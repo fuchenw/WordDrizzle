@@ -1,0 +1,84 @@
+{
+  "format_version": 3,
+  "terms": [
+    {
+      "id": "0fd6bf23c267e8de0ed60918c18eb8280a070925a745e31de94bc2eaa656f33d",
+      "kind": "word",
+      "text": "café"
+    },
+    {
+      "id": "86bd48fe61f2f76e7d223de8840318a3f277e8df8dd65ebbc36464dc9a45cc26",
+      "kind": "word",
+      "text": "dog"
+    }
+  ],
+  "sentences": [
+    {
+      "id": "ce0d4b6e4325cc5228472989ba7d37bcffb36ccd9d508529ef4b6f66517074c2",
+      "term_id": "0fd6bf23c267e8de0ed60918c18eb8280a070925a745e31de94bc2eaa656f33d",
+      "text": "A 😀 café, 茶。",
+      "source_title": "第二本",
+      "created_at_ms": 1000
+    }
+  ],
+  "rating_events": [
+    {
+      "id": "22222222222222222222222222222222",
+      "term_id": "0fd6bf23c267e8de0ed60918c18eb8280a070925a745e31de94bc2eaa656f33d",
+      "at_ms": 1798559999000,
+      "rating": "1",
+      "kind": "review"
+    },
+    {
+      "id": "f8d8787a7398e862716371bbcf3b3360d8ab4a44d9693c2fdf8a0e99a69342e2",
+      "term_id": "0fd6bf23c267e8de0ed60918c18eb8280a070925a745e31de94bc2eaa656f33d",
+      "at_ms": 1798559999000,
+      "rating": "2",
+      "kind": "rating"
+    }
+  ],
+  "lookup_baselines": [
+    {
+      "term_id": "0fd6bf23c267e8de0ed60918c18eb8280a070925a745e31de94bc2eaa656f33d",
+      "count": 5
+    }
+  ],
+  "lookup_events": [
+    {
+      "id": "33333333333333333333333333333333",
+      "term_id": "0fd6bf23c267e8de0ed60918c18eb8280a070925a745e31de94bc2eaa656f33d",
+      "at_ms": 1798559999000,
+      "count": 1
+    },
+    {
+      "id": "44444444444444444444444444444444",
+      "term_id": "0fd6bf23c267e8de0ed60918c18eb8280a070925a745e31de94bc2eaa656f33d",
+      "at_ms": 1798559999000,
+      "count": 2
+    }
+  ],
+  "reading_events": [
+    {
+      "id": "29a2ab5f3b33358718bc8a776f9fb1160b84b10493af01735b840476bee7170a",
+      "at_ms": null,
+      "day": "2026-12-28",
+      "utc_offset_min": null,
+      "duration_ms": 60000,
+      "chars_read": 20
+    },
+    {
+      "id": "66666666666666666666666666666666",
+      "at_ms": 1798560000000,
+      "day": "2026-12-30",
+      "utc_offset_min": 480,
+      "duration_ms": 1000,
+      "chars_read": 4
+    }
+  ],
+  "favorite_events": [],
+  "sentence_deletions": [
+    {
+      "sentence_id": "c2ed0bda474e2463ecc5a40c9eabad0bb5e2ad9702d3fe2008d7b2ca97cd1277"
+    }
+  ]
+}

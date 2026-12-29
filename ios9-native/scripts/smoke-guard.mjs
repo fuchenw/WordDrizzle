@@ -251,7 +251,8 @@ function verifyNativeMetadata() {
   expect(plist.get('CFBundleIdentifier') === '<string>com.fuchenw.worddrizzle</string>' &&
     plist.get('CFBundleExecutable') === '<string>WordDrizzle</string>' &&
     plist.get('CFBundlePackageType') === '<string>APPL</string>', 'Unexpected native app identity');
-  expect(plist.get('CFBundleShortVersionString') === '<string>' + control.get('version') + '</string>',
+  expect(control.get('version') === '0.9.0' && plist.get('CFBundleVersion') === '<string>11</string>' &&
+    plist.get('CFBundleShortVersionString') === '<string>' + control.get('version') + '</string>',
     'Native bundle and Debian versions must match');
   expect(plist.get('UIDeviceFamily')?.replace(/\s/g, '') === '<array><integer>2</integer></array>',
     'Native app must target the iPad device family');

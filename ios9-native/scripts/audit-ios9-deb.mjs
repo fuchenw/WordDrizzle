@@ -14,7 +14,8 @@ const appID = 'com.fuchenw.worddrizzle';
 const executable = 'WordDrizzle';
 const prefix = 'Applications/WordDrizzle.app';
 const sampleName = 'sample_content.sqlite';
-const version = '0.8.2';
+const version = '0.9.0';
+const buildVersion = '11';
 const preinstSha256 = 'ec7862c050c4cb6029e83cd906b01e6607b4722dca04f88869c21d2faff1420a';
 const maxArchive = 32 * 1024 * 1024;
 const maxPlist = 128 * 1024;
@@ -220,7 +221,7 @@ function appPlist(bytes) {
   const info = plist(bytes);
   check(info.CFBundleIdentifier === appID && info.CFBundleExecutable === executable &&
     info.MinimumOSVersion === '9.0' && info.CFBundlePackageType === 'APPL' &&
-    info.CFBundleShortVersionString === version && Array.isArray(info.UIDeviceFamily) &&
+    info.CFBundleShortVersionString === version && info.CFBundleVersion === buildVersion && Array.isArray(info.UIDeviceFamily) &&
     info.UIDeviceFamily.length === 1 && info.UIDeviceFamily[0] === 2 && info.LSRequiresIPhoneOS === true &&
     info.UIRequiresFullScreen === true,
   'Incorrect app identity, device family or minimum version in Info.plist');
@@ -485,6 +486,7 @@ try {
   const sample = knownSample();
   const lines = [
     '# WordDrizzle iOS 9 static audit', '',
+    '- Release candidate: native ' + version + ' (build ' + buildVersion + ').',
     '- Source metadata: rootful package ' + appID + ', architecture iphoneos-arm, iPad app, iOS 9.0 minimum.',
     '- Source registration: ' + nativeModules.length + ' header/implementation pairs and main.m; each implementation listed once.',
     '- Info.plist: full-screen iPad; no usage-description keys, background modes, ATS overrides or document sharing.',

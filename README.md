@@ -7,7 +7,13 @@
 | [web/](web/README.md) | React/Vite 现代浏览器 |
 | [ios9-native/](ios9-native/tests/README.md) | iOS 9.0 原生 UIKit/TextKit/SQLite App（arm64、rootful） |
 | [tools/](tools/README.md) | 合成样本、离线制库、词典及词频脚本 |
-| shared/（后续工单） | 两客户端共用的学习数据规范与合成样本；当前迁移阶段不引入 V3 |
+| [shared/](shared/README.md) | JSON V3 学习数据协议、参考实现和共用合成样本 |
+
+## 0.9.0 升级说明
+
+Web 和 iOS 9 原生版（build 11）支持独立例句、逐句收藏与原句复习。Web 在生词本自测中启用 Original sentence first，iPad 在生词本选择「原句复习（当前筛选）」。
+
+两端通过 JSON V3 交换学习记录和原句，来源书名可随例句传递。原书、书架、阅读位置、书签和设备偏好留在本机。升级前请备份本地数据库和阅读资料。**新版无法导入 V1/V2 JSON**，如果只保留了旧 JSON，请先用旧客户端恢复到本地库。
 
 ## 开发与验证
 
@@ -36,14 +42,14 @@ make native
 
 `make native` 需要 iPhoneOS 9.3 SDK、兼容 arm64 工具链和 Theos；可通过原生 Makefile 传入 SDK、工具链、打包及签名配置。它不需要 Web npm 依赖。构建后的 .deb 保留 gzip 格式并使用独立静态审计入口（`--deb PATH`）；Linux 审计不等同于 iPad 真机安装或性能验收。原生测试只使用合成数据。
 
-两端独立版本来源：Web 为 `web/package.json`（迁移基线 0.0.0），原生为 `ios9-native/control`（迁移基线 0.8.2，和 Info.plist 一起管理）。未来发布各自使用 `web/vX.Y.Z`、`ios9-native/vX.Y.Z` 标签；这一迁移不改变版本号、不生成发布标签、不执行发布。Web 与原生路径 CI 独立；tools、shared 与根构建/工作流变动由两边验证。授权成员可在指向 main 的同仓 PR 发独立一行 `/smoke` 请求离线回归；不会代表设备验收或正式发布。
+Web 版本由 `web/package.json` 管理，原生版本由 `ios9-native/control` 和 Info.plist 管理。两个客户端可独立构建和发布。Web 与原生路径分别触发 CI，公共工具、共享协议和根构建配置变动由两端验证。
 
 ## 数据与协作
 
 实际个人词书、EPUB、词典、学习库、SDK、输出及本机工单禁止提交。工作区迁移之前先独立备份并演练恢复，勿将学习 JSON 视为整机备份。
 
 - [v0.9 工单看板（01–18）](.scratch/monorepo-v3/README.md)
-- [产品路线图和 V3 边界（08–18）](docs/ROADMAP-proposal.md)。当前迁移阶段保留基线协议；08 定稿前不将 V3 当作现成实现。
+- [产品路线图和 V3 边界](docs/ROADMAP-proposal.md) · [V3 交换规范](shared/README.md)
 - [开发、版本与工作树恢复入口](docs/migration/entrypoints.md)
 - [历史轻量 iPad HTML 的封存与恢复](docs/archive/legacy-ipad-html.md)，不再作为日常构建入口。
 - [01 基线与恢复演练](docs/evidence/v09/01-baseline/README.md)，[03 Web 迁移](docs/evidence/v09/03-web.md)，[04 原生迁移](docs/evidence/v09/04-native/README.md)，[07 迁移总验收](docs/evidence/v09/07-integrate.md)。

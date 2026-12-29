@@ -4,6 +4,8 @@
 #import "WDDictionaryUI.h"
 #import "WDStorage.h"
 #import "WDOfflineSpeech.h"
+#import "WDTextLayout.h"
+#import "WDLearningStore.h"
 
 static UIColor *WDVocabColor(unsigned rgb) {
     return [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
@@ -56,6 +58,298 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     return brief.length ? brief : @"词典未收录，可结合原句复习。";
 }
 
+// The local location is never inferred from source_title. The book metadata
+// hash, chapter index, exact UTF-16 anchor and collected text must all agree.
+static WDStorage *WDCorpusBook(NSDictionary *location, NSDictionary *card, NSString *word, NSURL *url) {
+    NSString *bookID = WDReviewText(location[@"book_id"]);
+    NSNumber *chapter = location[@"chapter_index"], *offset = location[@"char_offset"];
+    if (bookID.length != 64 || ![chapter isKindOfClass:[NSNumber class]] ||
+        ![offset isKindOfClass:[NSNumber class]] || chapter.longLongValue < 0 || offset.longLongValue < 0) return nil;
+    WDStorage *book = [[WDStorage alloc] initWithBookURL:url error:NULL];
+    if (![book.bookID isEqualToString:bookID]) return nil;
+    NSArray *chapters = [book chapters];
+    NSUInteger index = chapter.unsignedIntegerValue, anchor = offset.unsignedIntegerValue;
+    if (index >= chapters.count) return nil;
+    NSDictionary *info = chapters[index];
+    NSUInteger length = [info[@"char_count"] unsignedIntegerValue];
+    if (![info[@"chapter_index"] isEqual:@(index)] || anchor >= length) return nil;
+    WDTextLayout *layout = [[WDTextLayout alloc] initWithParagraphs:[book paragraphsForChapterID:(NSInteger)index] expectedLength:length];
+    NSString *text = layout.text;
+    if (!text || anchor >= text.length || [text rangeOfComposedCharacterSequenceAtIndex:anchor].location != anchor) return nil;
+    NSRange first = [layout wordRangeAtUTF16Index:anchor];
+    if (first.location != anchor || !first.length) return nil;
+
+    NSDictionary *term = WDLearningTerm(word);
+    NSString *expected = term[@"text"];
+    if (!expected.length) return nil;
+    NSRange hit = first;
+    if ([term[@"kind"] isEqual:@"phrase"]) {
+        // Match the actual source span, using the reader's own phrase
+        // normalization. Do not search the chapter for another occurrence.
+        NSRange para = [text paragraphRangeForRange:first];
+        NSUInteger end = MIN(NSMaxRange(para), anchor + MIN(MIN((NSUInteger)4096, expected.length * 4 + 32), text.length - anchor));
+        BOOL found = NO;
+        for (NSUInteger pos = NSMaxRange(first); pos <= end; ++pos) {
+            if (pos < text.length && [text rangeOfComposedCharacterSequenceAtIndex:pos].location != pos) continue;
+            NSString *key = [layout normalizedPhraseKeyForRange:NSMakeRange(anchor,pos-anchor)];
+            if (![WDLearningTerm(key)[@"text"] isEqual:expected]) continue;
+            if (pos < text.length) {
+                NSRange following = [layout wordRangeAtUTF16Index:pos];
+                if (following.location != NSNotFound && following.location < pos && NSMaxRange(following) > pos) continue;
+            }
+            hit = NSMakeRange(anchor,pos-anchor);
+            found = YES;
+            break;
+        }
+        if (!found) return nil;
+    } else {
+        NSString *surface = [layout wordKeyForRange:first];
+        NSString *lemma = [book summaryForWord:surface][@"lemma"];
+        if (![WDLearningTerm(surface)[@"text"] isEqual:expected] &&
+            ![WDLearningTerm(lemma)[@"text"] isEqual:expected]) return nil;
+    }
+    // Replicate the collection path in WDReaderViewController; trim only that
+    // source range and compare NFC, never search by title or by sentence text.
+    NSRange para = [text paragraphRangeForRange:hit];
+    __block NSRange sentence = para;
+    [text enumerateSubstringsInRange:para options:NSStringEnumerationBySentences | NSStringEnumerationSubstringNotRequired
+        usingBlock:^(NSString *substring, NSRange span, NSRange enclosing, BOOL *stop) {
+            if (hit.location >= span.location && NSMaxRange(hit) <= NSMaxRange(span)) {
+                sentence = span; *stop = YES;
+            }
+        }];
+    NSString *actual = [[text substringWithRange:sentence] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (![[actual precomposedStringWithCanonicalMapping] isEqualToString:WDReviewText(card[@"text"])]) return nil;
+    return book;
+}
+
+@interface WDCorpusCell : UITableViewCell
+@property (nonatomic, strong) UILabel *source;
+@property (nonatomic, strong) UILabel *text;
+@property (nonatomic, strong) WDOfflineSpeech *speech;
+@property (nonatomic, strong) UIButton *favorite;
+@property (nonatomic, strong) UIButton *remove;
+@property (nonatomic, strong) UIButton *jump;
+@property (copy) NSString *sentenceID;
+@end
+@implementation WDCorpusCell
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)ident {
+    if (!(self = [super initWithStyle:style reuseIdentifier:ident])) return nil;
+    self.selectionStyle = UITableViewCellSelectionStyleNone;
+    _source = [UILabel new]; _source.numberOfLines = 0; _source.font = [UIFont boldSystemFontOfSize:15];
+    _text = [UILabel new]; _text.numberOfLines = 0;
+    _text.font = [UIFont fontWithName:@"Georgia" size:20] ?: [UIFont systemFontOfSize:20];
+    _speech = [WDOfflineSpeech controlsForWord:@"" sentence:@""];
+    _favorite = [UIButton buttonWithType:UIButtonTypeSystem];
+    _remove = [UIButton buttonWithType:UIButtonTypeSystem];
+    _jump = [UIButton buttonWithType:UIButtonTypeSystem];
+    [_remove setTitle:@"删除原句" forState:UIControlStateNormal];
+    [_jump setTitle:@"返回原文" forState:UIControlStateNormal];
+    UIStackView *actions = [[UIStackView alloc] initWithArrangedSubviews:@[_favorite,_remove,_jump]];
+    actions.distribution = UIStackViewDistributionFillEqually;
+    for (UIButton *button in @[_favorite,_remove,_jump]) {
+        button.titleLabel.adjustsFontSizeToFitWidth = YES;
+        NSLayoutConstraint *height = [button.heightAnchor constraintEqualToConstant:44];
+        height.priority = 999; height.active = YES;
+    }
+    UIStackView *lines = [[UIStackView alloc] initWithArrangedSubviews:@[_source,_text,_speech,actions]];
+    lines.axis = UILayoutConstraintAxisVertical; lines.spacing = 8; lines.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.contentView addSubview:lines];
+    [NSLayoutConstraint activateConstraints:@[
+        [lines.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:12],
+        [lines.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-12],
+        [lines.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:16],
+        [lines.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-16]]];
+    return self;
+}
+@end
+
+@interface WDCorpusViewController : UITableViewController
+- (instancetype)initWithWord:(NSString *)word theme:(NSInteger)theme;
+@property (copy) NSString *word;
+@property NSInteger theme;
+@property (copy) NSArray *cards;
+@property (nonatomic, strong) NSOperationQueue *worker;
+@property (nonatomic, strong) NSMutableDictionary *verified;
+@property (nonatomic, strong) NSMutableSet *pending;
+@property (copy) NSDictionary *catalog;
+@property NSUInteger generation;
+@property BOOL busy;
+@end
+
+@implementation WDCorpusViewController
+- (instancetype)initWithWord:(NSString *)word theme:(NSInteger)theme {
+    if (!(self = [super initWithStyle:UITableViewStylePlain])) return nil;
+    _word = [word copy]; _theme = theme;
+    _worker = [NSOperationQueue new]; _worker.maxConcurrentOperationCount = 1;
+    _verified = [NSMutableDictionary dictionary]; _pending = [NSMutableSet set]; _cards = @[];
+    return self;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = [@"个人语料 · " stringByAppendingString:self.word];
+    [self.tableView registerClass:[WDCorpusCell class] forCellReuseIdentifier:@"corpus"];
+    self.tableView.rowHeight = UITableViewAutomaticDimension; self.tableView.estimatedRowHeight = 150;
+    self.tableView.tableFooterView = [UIView new];
+    if (self.theme == 2) { self.tableView.backgroundColor = WDVocabColor(0x111827); self.tableView.separatorColor = WDVocabColor(0x334155); }
+}
+- (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; if (!self.busy) [self loadCards]; }
+- (void)viewWillDisappear:(BOOL)animated { [super viewWillDisappear:animated]; [WDOfflineSpeech stop]; }
+- (void)dealloc { [_worker cancelAllOperations]; }
+- (void)notice:(NSString *)message {
+    if (self.presentedViewController || self.navigationController.topViewController != self) return;
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"个人语料" message:message preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+- (void)emptyLabel:(NSString *)message {
+    UILabel *label = [UILabel new]; label.text = message; label.numberOfLines = 0; label.textAlignment = NSTextAlignmentCenter;
+    label.textColor = self.theme == 2 ? WDVocabColor(0x94A3B8) : [UIColor darkGrayColor];
+    self.tableView.backgroundView = message ? label : nil;
+}
+- (void)loadCards {
+    self.busy = YES; ++self.generation; [self.worker cancelAllOperations];
+    [self.verified removeAllObjects]; [self.pending removeAllObjects]; [self.tableView reloadData];
+    NSUInteger generation = self.generation;
+    NSString *word = self.word;
+    __weak WDCorpusViewController *weakSelf = self;
+    [self.worker addOperationWithBlock:^{
+        NSArray *cards = [WDStorage learningSentencesForWord:word error:NULL];
+        NSMutableDictionary *books = [NSMutableDictionary dictionary];
+        for (NSDictionary *book in [WDStorage bookCatalogWithError:NULL]) if (book[@"bookID"]) books[book[@"bookID"]] = book;
+        [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+            WDCorpusViewController *self = weakSelf;
+            if (!self || self.generation != generation) return;
+            self.busy = NO;
+            self.cards = cards ?: @[]; self.catalog = books;
+            [self emptyLabel:cards ? (cards.count ? nil : @"暂无原句。阅读时评级即可收录，不要求保留原书。") : @"无法读取原句，请返回后重试。"];
+            [self.tableView reloadData];
+        }];
+    }];
+}
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return self.cards.count; }
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)path {
+    WDCorpusCell *cell = [tableView dequeueReusableCellWithIdentifier:@"corpus" forIndexPath:path];
+    NSDictionary *card = self.cards[path.row];
+    NSString *identifier = card[@"id"];
+    cell.sentenceID = identifier; cell.accessibilityIdentifier = [@"wd.corpus.card." stringByAppendingString:identifier];
+    NSString *title = WDReviewText(card[@"source_title"]);
+    cell.source.text = title.length ? [@"来源：" stringByAppendingString:title] : @"来源：未记录";
+    cell.text.text = WDReviewText(card[@"text"]);
+    [cell.speech setWord:self.word sentence:cell.text.text];
+    [cell.speech identifyVocabularyRow:path.row];
+    BOOL night = self.theme == 2;
+    UIColor *accent = night ? WDVocabColor(0x93C5FD) : WDVocabColor(0x14534A);
+    cell.backgroundColor = night ? WDVocabColor(0x1F2937) : [UIColor whiteColor];
+    cell.source.textColor = accent; cell.text.textColor = night ? WDVocabColor(0xF1F5F9) : [UIColor blackColor];
+    cell.speech.tintColor = accent;
+    [cell.favorite setTitle:[card[@"favorite"] boolValue] ? @"★ 已收藏" : @"☆ 收藏" forState:UIControlStateNormal];
+    cell.favorite.tintColor = accent; cell.remove.tintColor = night ? WDVocabColor(0xFCA5A5) : WDVocabColor(0xA12626);
+    cell.jump.tintColor = accent;
+    for (UIButton *button in @[cell.favorite,cell.remove,cell.jump]) {
+        [button removeTarget:self action:NULL forControlEvents:UIControlEventTouchUpInside];
+        button.enabled = !self.busy;
+    }
+    cell.favorite.accessibilityIdentifier = [@"wd.corpus.favorite." stringByAppendingString:identifier];
+    cell.remove.accessibilityIdentifier = [@"wd.corpus.delete." stringByAppendingString:identifier];
+    cell.jump.accessibilityIdentifier = [@"wd.corpus.jump." stringByAppendingString:identifier];
+    [cell.favorite addTarget:self action:@selector(favorite:) forControlEvents:UIControlEventTouchUpInside];
+    [cell.remove addTarget:self action:@selector(remove:) forControlEvents:UIControlEventTouchUpInside];
+    [cell.jump addTarget:self action:@selector(jump:) forControlEvents:UIControlEventTouchUpInside];
+    // Unverified, missing or stale anchors expose no navigation button.
+    cell.jump.hidden = self.busy || ![self.verified[identifier] isKindOfClass:[NSDictionary class]];
+    if (!self.busy && !self.verified[identifier] && ![self.pending containsObject:identifier]) [self verifyCard:card];
+    return cell;
+}
+- (NSDictionary *)cardForControl:(UIControl *)sender {
+    UIView *view = sender;
+    while (view && ![view isKindOfClass:[WDCorpusCell class]]) view = view.superview;
+    WDCorpusCell *cell = (WDCorpusCell *)view;
+    NSIndexPath *path = cell ? [self.tableView indexPathForCell:cell] : nil;
+    if (!path || path.row >= self.cards.count) return nil;
+    NSDictionary *card = self.cards[path.row];
+    return [card[@"id"] isEqual:cell.sentenceID] ? card : nil;
+}
+- (void)verifyCard:(NSDictionary *)card {
+    NSString *identifier = card[@"id"], *word = self.word;
+    [self.pending addObject:identifier];
+    NSUInteger generation = self.generation; NSDictionary *catalog = self.catalog;
+    __weak WDCorpusViewController *weakSelf = self;
+    [self.worker addOperationWithBlock:^{
+        NSDictionary *verified = nil;
+        for (NSDictionary *location in card[@"local_locations"]) {
+            NSDictionary *book = catalog[location[@"book_id"]];
+            if (!book) continue;
+            NSURL *url = book[@"bookURL"];
+            @autoreleasepool {
+                if (WDCorpusBook(location,card,word,url)) {
+                    verified = @{@"location":location,@"url":url ?: NSNull.null}; break;
+                }
+            }
+        }
+        [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+            WDCorpusViewController *self = weakSelf;
+            if (!self || self.generation != generation) return;
+            [self.pending removeObject:identifier];
+            self.verified[identifier] = verified ?: NSNull.null;
+            for (NSIndexPath *path in self.tableView.indexPathsForVisibleRows) {
+                WDCorpusCell *cell = (WDCorpusCell *)[self.tableView cellForRowAtIndexPath:path];
+                if ([cell.sentenceID isEqual:identifier]) {
+                    cell.jump.hidden = self.busy || verified == nil;
+                    // Revealing a stacked control changes the automatic height.
+                    [self.tableView beginUpdates]; [self.tableView endUpdates];
+                    break;
+                }
+            }
+        }];
+    }];
+}
+- (void)editCard:(NSDictionary *)card deleting:(BOOL)deleting {
+    if (self.busy || !card) return;
+    self.busy = YES; [WDOfflineSpeech stop]; [self.tableView reloadData];
+    NSString *identifier = card[@"id"];
+    BOOL favorite = ![card[@"favorite"] boolValue];
+    __weak WDCorpusViewController *weakSelf = self;
+    [self.worker addOperationWithBlock:^{
+        BOOL saved = deleting ? [WDStorage deleteLearningSentenceID:identifier error:NULL] :
+            [WDStorage setLearningSentenceID:identifier favorite:favorite error:NULL];
+        [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+            WDCorpusViewController *self = weakSelf;
+            if (!self) return;
+            [self loadCards]; if (!saved) [self notice:deleting ? @"未能删除，请重试。" : @"收藏未保存，请重试。"];
+        }];
+    }];
+}
+- (void)favorite:(UIButton *)sender { [self editCard:[self cardForControl:sender] deleting:NO]; }
+- (void)remove:(UIButton *)sender {
+    NSDictionary *card = [self cardForControl:sender];
+    if (self.busy || !card || self.presentedViewController) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"删除此原句？" message:@"此操作同步后也会删除这条例句；不影响词条和评级。" preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    __weak WDCorpusViewController *weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"删除" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action){ [weakSelf editCard:card deleting:YES]; }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)jump:(UIButton *)sender {
+    NSDictionary *card = [self cardForControl:sender];
+    if (self.busy || !card || self.navigationController.topViewController != self) return;
+    NSDictionary *check = self.verified[card[@"id"]];
+    if (![check isKindOfClass:[NSDictionary class]]) return;
+    NSDictionary *location = check[@"location"];
+    NSURL *url = check[@"url"] == NSNull.null ? nil : check[@"url"];
+    // Re-open and validate at the explicit tap, in case the old file was
+    // replaced/deleted while the card was visible. No cached book is reused.
+    WDStorage *book = WDCorpusBook(location,card,self.word,url);
+    WDReaderViewController *reader = book ? [[WDReaderViewController alloc] initWithStorage:book bookID:location[@"book_id"]
+        chapterIndex:[location[@"chapter_index"] unsignedIntegerValue] charOffset:[location[@"char_offset"] unsignedIntegerValue]] : nil;
+    if (!reader) {
+        self.verified[card[@"id"]] = NSNull.null;
+        [self.tableView reloadData]; [self notice:@"本机原书或位置已变更，仍可收藏、朗读和复习。"]; return;
+    }
+    [self.navigationController pushViewController:reader animated:YES];
+}
+@end
+
 @interface WDReviewCell : UITableViewCell
 @property (nonatomic, strong) UILabel *word;
 @property (nonatomic, strong) UILabel *book;
@@ -106,7 +400,7 @@ static NSString *WDReviewDefinition(NSDictionary *entry) {
     _ratings = [[UISegmentedControl alloc] initWithItems:[WDReviewFilters() subarrayWithRange:NSMakeRange(1, 7)]];
     _ratings.tintColor = _word.textColor;
     _jump = [UIButton buttonWithType:UIButtonTypeSystem];
-    [_jump setTitle:@"返回原文" forState:UIControlStateNormal];
+    [_jump setTitle:@"查看个人语料" forState:UIControlStateNormal];
     _answer = [[UIStackView alloc] initWithArrangedSubviews:@[_definition, _ratings, _jump]];
     _answer.axis = UILayoutConstraintAxisVertical;
     _answer.spacing = 0;
@@ -230,6 +524,73 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
     return [items copy];
 }
 
+@interface WDStorage (WDCorpusTermIndex)
++ (nullable NSArray *)learningCorpusTermsWithError:(NSError **)error;
++ (nullable NSArray<NSString *> *)learningCorpusMatchingTermIDsForQuery:(NSString *)query error:(NSError **)error;
+@end
+
+static NSArray *WDCorpusTermIndex(void) {
+    if ([WDStorage respondsToSelector:@selector(learningCorpusTermsWithError:)])
+        return [WDStorage learningCorpusTermsWithError:NULL];
+    NSDictionary *snapshot = [WDStorage learningSnapshotWithError:NULL];
+    if (!snapshot) return nil;
+    NSMutableDictionary *counts = [NSMutableDictionary dictionary];
+    for (NSDictionary *sentence in snapshot[@"sentences"]) {
+        NSString *term = sentence[@"term_id"];
+        counts[term] = @([counts[term] unsignedIntegerValue] + 1);
+    }
+    NSMutableArray *rows = [NSMutableArray array];
+    for (NSDictionary *term in snapshot[@"terms"]) {
+        NSMutableDictionary *row = [term mutableCopy];
+        row[@"sentence_count"] = counts[term[@"id"]] ?: @0;
+        [rows addObject:row];
+    }
+    return rows;
+}
+
+static NSSet *WDCorpusSearch(NSString *query) {
+    if (!query.length) return [NSSet set];
+    if ([WDStorage respondsToSelector:@selector(learningCorpusMatchingTermIDsForQuery:error:)])
+        return [NSSet setWithArray:[WDStorage learningCorpusMatchingTermIDsForQuery:query error:NULL] ?: @[]];
+    NSDictionary *snapshot = [WDStorage learningSnapshotWithError:NULL];
+    NSMutableSet *matches = [NSMutableSet set];
+    for (NSDictionary *sentence in snapshot[@"sentences"]) {
+        if ([WDReviewText(sentence[@"text"]) rangeOfString:query options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [WDReviewText(sentence[@"source_title"]) rangeOfString:query options:NSCaseInsensitiveSearch].location != NSNotFound)
+            [matches addObject:sentence[@"term_id"]];
+    }
+    return matches;
+}
+static NSArray *WDCorpusVocabularyRows(NSArray *legacy) {
+    if (!legacy) return nil;
+    NSArray *index = WDCorpusTermIndex();
+    NSMutableDictionary *terms = [NSMutableDictionary dictionary];
+    for (NSDictionary *term in index) terms[term[@"id"]] = term;
+    NSMutableSet *present = [NSMutableSet set];
+    NSMutableArray *rows = [NSMutableArray array];
+    for (NSDictionary *entry in legacy) {
+        NSMutableDictionary *row = [entry mutableCopy];
+        // The v2 context is a migration source, not an active V3 card. Showing
+        // it would resurrect a deleted sentence in the vocabulary preview.
+        [row removeObjectForKey:@"context_sentence"];
+        [row removeObjectForKey:@"book_title"];
+        NSString *identifier = WDLearningTerm(row[@"word_key"])[@"id"];
+        if (identifier) { [present addObject:identifier]; row[@"corpus_term_id"] = identifier; }
+        row[@"sentence_count"] = (identifier ? terms[identifier][@"sentence_count"] : nil) ?: @0;
+        [rows addObject:row];
+    }
+    for (NSDictionary *term in index) {
+        // Learning-only terms can exist before a rating. Do not invent a grade
+        // (or write anything back to storage); still make their cards reachable.
+        if ([present containsObject:term[@"id"]] || ![term[@"sentence_count"] unsignedIntegerValue]) continue;
+        [rows addObject:@{@"word_key":term[@"text"],@"rating":@"",@"lookup_count":@0,@"sentence_count":term[@"sentence_count"],@"corpus_term_id":term[@"id"]}];
+    }
+    [rows sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [WDReviewText(a[@"word_key"]) compare:WDReviewText(b[@"word_key"]) options:NSCaseInsensitiveSearch];
+    }];
+    return rows;
+}
+
 @interface WDVocabViewController () <UISearchBarDelegate>
 @property (nonatomic, strong) UISearchBar *search;
 @property (nonatomic, strong) UISwitch *quiz;
@@ -256,6 +617,8 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
 @property (nonatomic, strong) NSCache<NSString *, WDStorage *> *dictionaries;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *briefCache;
 @property (nonatomic, strong) NSMutableSet<NSString *> *pendingBriefKeys;
+@property (nonatomic, strong) NSMutableDictionary *corpusPreviews;
+@property (nonatomic, strong) NSMutableSet *pendingCorpusKeys;
 @property (nonatomic, copy) NSString *note;
 @property (nonatomic) BOOL busy;
 @property (nonatomic) CGFloat lastHeaderWidth;
@@ -323,7 +686,7 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
     self.hint.textColor = [UIColor darkGrayColor];
     self.hint.numberOfLines = 0;
     self.hint.lineBreakMode = NSLineBreakByWordWrapping;
-    self.hint.text = @"点词条返回原文，点右侧调整评级。各组数量为全库统计。";
+    self.hint.text = @"点词条查看个人语料，点右侧调整评级。各组数量为全库统计。";
     UIStackView *tools = [[UIStackView alloc] initWithArrangedSubviews:@[controls, self.filter, self.hint]];
     tools.axis = UILayoutConstraintAxisVertical;
     tools.spacing = 8;
@@ -359,6 +722,8 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
     self.answers.countLimit = 32;
     self.briefCache = [NSMutableDictionary dictionary];
     self.pendingBriefKeys = [NSMutableSet set];
+    self.corpusPreviews = [NSMutableDictionary dictionary];
+    self.pendingCorpusKeys = [NSMutableSet set];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(dictionaryCatalogChanged:)
         name:WDDictionaryCatalogChangedNotification object:nil];
 }
@@ -381,6 +746,8 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
     [self.briefQueue cancelAllOperations];
     [self.briefCache removeAllObjects];
     [self.pendingBriefKeys removeAllObjects];
+    [self.corpusPreviews removeAllObjects];
+    [self.pendingCorpusKeys removeAllObjects];
     [self.dictionaries removeAllObjects];
 }
 
@@ -503,7 +870,7 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
         NSMutableDictionary *catalog = [NSMutableDictionary dictionary];
         NSDictionary<NSString *, NSString *> *prefetchedBriefs = nil;
         if (!key) {
-            rows = [WDStorage vocabularyWithError:NULL];
+            rows = WDCorpusVocabularyRows([WDStorage vocabularyWithError:NULL]);
             for (NSDictionary *book in [WDStorage bookCatalogWithError:NULL]) catalog[book[@"bookID"]] = book;
             NSArray<NSDictionary *> *initialItems = WDVocabBriefItemsFromRows(rows, 60);
             prefetchedBriefs = WDVocabPrefetchBriefs(initialItems, catalog, nil);
@@ -572,7 +939,7 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
     if (!self.quiz.on) self.showBrief.on = NO;
     self.showBrief.enabled = self.quiz.on;
     self.hint.text = self.quiz.on ? @"点词条揭晓或收起答案，可直接改评。各组数量为全库统计。"
-                                  : @"点词条返回原文，点右侧调整评级。各组数量为全库统计。";
+                                  : @"点词条查看个人语料，点右侧调整评级。各组数量为全库统计。";
     [self updateHeaderLayoutForWidth:CGRectGetWidth(self.tableView.bounds) force:YES];
     [self conceal];
     [self.tableView reloadData];
@@ -611,6 +978,7 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
     [self.searchQueue addOperationWithBlock:^{
         NSSet<NSString *> *queryCandidates = (query.length && [query rangeOfCharacterFromSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].location == NSNotFound) ?
             [NSSet setWithArray:[WDStorage headwordCandidatesForWord:query]] : nil;
+        NSSet *corpusMatches = WDCorpusSearch(query);
         NSUInteger dueCount = 0;
         NSMutableArray *group = [NSMutableArray array];
         NSMutableArray<NSDictionary *> *dueEntries = (sortMode == WDVocabSortDue) ? [NSMutableArray array] : nil;
@@ -621,7 +989,7 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
             NSString *wordKey = row[@"word_key"];
             if (query.length && [wordKey rangeOfString:query options:NSCaseInsensitiveSearch].location == NSNotFound &&
                 ![queryCandidates containsObject:wordKey] &&
-                [WDReviewText(row[@"context_sentence"]) rangeOfString:query options:NSCaseInsensitiveSearch].location == NSNotFound)
+                ![corpusMatches containsObject:row[@"corpus_term_id"] ?: @""])
                 continue;
             if (sortMode == WDVocabSortDue) {
                 if (overdue < 0.0) continue;
@@ -736,6 +1104,48 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
     [self.briefQueue addOperation:op];
 }
 
+- (void)applyCorpusPreview:(NSDictionary *)preview toCell:(WDReviewCell *)cell row:(NSDictionary *)row path:(NSIndexPath *)path {
+    NSString *key = row[@"word_key"];
+    NSString *sentence = WDReviewText(preview[@"text"]);
+    NSUInteger count = [row[@"sentence_count"] unsignedIntegerValue];
+    cell.sentence.text = sentence.length ? sentence : (count && !preview ? @"正在读取原句…" : @"暂无原句");
+    NSString *title = WDReviewText(preview[@"source_title"]);
+    NSString *source = count ? [NSString stringWithFormat:@"%lu 条原句%@",(unsigned long)count,title.length ? [@" · " stringByAppendingString:title] : @""] : @"暂无原句";
+    NSString *badge = WDSRSBadgeText(row,self.srsNow > 0 ? self.srsNow : [[NSDate date] timeIntervalSince1970]);
+    NSString *lookup = WDReviewText(row[@"rating"]).length ? [NSString stringWithFormat:@"查词 %@ 次",row[@"lookup_count"] ?: @0] : @"未评级";
+    cell.book.text = badge.length ? [NSString stringWithFormat:@"%@ · %@ · %@",badge,lookup,source] : [NSString stringWithFormat:@"%@ · %@",lookup,source];
+    [cell.speech identifyVocabularyRow:path.row];
+    [cell.speech setWord:key sentence:sentence];
+}
+- (void)requestCorpusPreview:(NSDictionary *)row {
+    NSString *word = row[@"word_key"];
+    if (![row[@"sentence_count"] unsignedIntegerValue] || self.corpusPreviews[word] || [self.pendingCorpusKeys containsObject:word]) return;
+    [self.pendingCorpusKeys addObject:word];
+    NSUInteger generation = self.briefGeneration;
+    __weak WDVocabViewController *weakSelf = self;
+    [self.briefQueue addOperationWithBlock:^{
+        NSArray *cards = [WDStorage learningSentencesForWord:word error:NULL];
+        NSDictionary *preview = cards.firstObject ?: @{};
+        [[NSOperationQueue mainQueue] addOperationWithBlock:^{
+            WDVocabViewController *self = weakSelf;
+            if (!self || self.briefGeneration != generation) return;
+            [self.pendingCorpusKeys removeObject:word];
+            if (self.corpusPreviews.count > 200) [self.corpusPreviews removeAllObjects];
+            self.corpusPreviews[word] = preview;
+            for (NSIndexPath *path in self.tableView.indexPathsForVisibleRows) {
+                if (path.row >= self.visibleRows.count) continue;
+                NSDictionary *row = self.visibleRows[path.row];
+                if (![row[@"word_key"] isEqual:word]) continue;
+                WDReviewCell *cell = (WDReviewCell *)[self.tableView cellForRowAtIndexPath:path];
+                if (!cell || ![cell.word.text isEqual:word]) continue;
+                [self applyCorpusPreview:preview toCell:cell row:row path:path];
+                [self.tableView beginUpdates]; [self.tableView endUpdates];
+                break;
+            }
+        }];
+    }];
+}
+
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)path {
     WDReviewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"review" forIndexPath:path];
     [cell applyTheme:self.theme];
@@ -744,22 +1154,11 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
     NSString *bookID = [row[@"book_id"] isKindOfClass:[NSString class]] ? row[@"book_id"] : @"";
     BOOL expanded = self.quiz.on && [key isEqualToString:self.expandedKey];
     BOOL showBrief = !self.quiz.on || (self.showBrief.on && !expanded);
-    NSString *title = WDReviewText(row[@"book_title"]);
-    if (!title.length) title = self.catalog[bookID][@"title"];
-    NSString *sentence = WDReviewText(row[@"context_sentence"]);
     cell.accessibilityIdentifier = [NSString stringWithFormat:@"wd.vocab.row.%ld", (long)path.row];
     cell.word.text = key;
     cell.word.accessibilityLabel = [@"词条：" stringByAppendingString:key];
-    NSString *source = title.length ? title : (bookID.length ? @"原书不在书架" : @"未关联书籍");
-    NSString *srsBadge = WDSRSBadgeText(row, self.srsNow > 0 ? self.srsNow : [[NSDate date] timeIntervalSince1970]);
-    if (srsBadge.length) {
-        cell.book.text = [NSString stringWithFormat:@"%@ · 查词 %@ 次 · %@", srsBadge, row[@"lookup_count"] ?: @0, source];
-    } else {
-        cell.book.text = [NSString stringWithFormat:@"查词 %@ 次 · %@", row[@"lookup_count"] ?: @0, source];
-    }
-    [cell.speech identifyVocabularyRow:path.row];
-    [cell.speech setWord:key sentence:sentence];
-    cell.sentence.text = sentence.length ? sentence : @"暂无原句";
+    [self applyCorpusPreview:self.corpusPreviews[key] toCell:cell row:row path:path];
+    [self requestCorpusPreview:row];
     cell.meaning.hidden = !showBrief;
     cell.meaning.isAccessibilityElement = showBrief;
     cell.meaning.text = nil;
@@ -773,14 +1172,14 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
             [self enqueueBriefPrefetchStartingAtRow:(NSUInteger)path.row];
         }
     }
-    cell.accessoryType = !self.quiz.on && bookID.length ? UITableViewCellAccessoryDisclosureIndicator : UITableViewCellAccessoryNone;
+    cell.accessoryType = !self.quiz.on ? UITableViewCellAccessoryDisclosureIndicator : UITableViewCellAccessoryNone;
     cell.grade.hidden = self.quiz.on;
     cell.grade.isAccessibilityElement = !self.quiz.on;
     cell.grade.accessibilityIdentifier = [NSString stringWithFormat:@"wd.vocab.grade.%ld", (long)path.row];
     cell.grade.accessibilityValue = self.quiz.on ? nil : row[@"rating"];
-    [cell.grade setTitle:[@"评级 " stringByAppendingString:row[@"rating"]] forState:UIControlStateNormal];
+    [cell.grade setTitle:WDReviewText(row[@"rating"]).length ? [@"评级 " stringByAppendingString:row[@"rating"]] : @"未评级" forState:UIControlStateNormal];
     cell.grade.accessibilityLabel = [@"调整评级：" stringByAppendingString:key];
-    cell.word.accessibilityHint = self.quiz.on ? (expanded ? @"点按收起答案" : @"点按揭晓答案") : @"点按返回原文";
+    cell.word.accessibilityHint = self.quiz.on ? (expanded ? @"点按收起答案" : @"点按揭晓答案") : @"点按查看个人语料";
     cell.answer.hidden = !expanded;
     cell.answer.accessibilityElementsHidden = !expanded;
     cell.definition.accessibilityIdentifier = [NSString stringWithFormat:@"wd.vocab.definition.%ld", (long)path.row];
@@ -789,9 +1188,9 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
     cell.definition.text = expanded ? self.definition : nil;
     cell.definition.accessibilityValue = expanded ? self.definition : nil;
     cell.definition.contentOffset = CGPointZero;
-    cell.ratings.selectedSegmentIndex = expanded ? (NSInteger)[WDReviewFilters() indexOfObject:row[@"rating"]] - 1 : UISegmentedControlNoSegment;
+    cell.ratings.selectedSegmentIndex = expanded && [WDReviewFilters() containsObject:row[@"rating"]] ? (NSInteger)[WDReviewFilters() indexOfObject:row[@"rating"]] - 1 : UISegmentedControlNoSegment;
     cell.ratings.accessibilityLabel = [@"直接改评：" stringByAppendingString:key];
-    cell.jump.accessibilityLabel = [@"返回原文：" stringByAppendingString:key];
+    cell.jump.accessibilityLabel = [@"查看个人语料：" stringByAppendingString:key];
     [cell.grade removeTarget:self action:@selector(chooseGrade:) forControlEvents:UIControlEventTouchUpInside];
     [cell.grade addTarget:self action:@selector(chooseGrade:) forControlEvents:UIControlEventTouchUpInside];
     [cell.ratings removeTarget:self action:@selector(rateAnswer:) forControlEvents:UIControlEventValueChanged];
@@ -816,7 +1215,7 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
     NSDictionary *row = [self rowForControl:sender];
     NSInteger grade = sender.selectedSegmentIndex + 1;
     if (!row) return;
-    sender.selectedSegmentIndex = (NSInteger)[WDReviewFilters() indexOfObject:row[@"rating"]] - 1;
+    sender.selectedSegmentIndex = [WDReviewFilters() containsObject:row[@"rating"]] ? (NSInteger)[WDReviewFilters() indexOfObject:row[@"rating"]] - 1 : UISegmentedControlNoSegment;
     if (self.busy || grade < 1 || (NSUInteger)grade >= WDReviewFilters().count ||
         ![self.expandedKey isEqualToString:row[@"word_key"]]) return;
     [self loadRowsUpdatingWord:row[@"word_key"] rating:WDReviewFilters()[grade]];
@@ -909,23 +1308,9 @@ static NSArray<NSDictionary *> *WDVocabBriefItemsFromRows(NSArray<NSDictionary *
 
 - (void)openRow:(NSDictionary *)row {
     if (self.navigationController.topViewController != self) return;
-    NSString *bookID = row[@"book_id"];
-    NSNumber *chapter = row[@"chapter_index"], *offset = row[@"char_offset"];
-    if (![bookID isKindOfClass:[NSString class]] || ![chapter isKindOfClass:[NSNumber class]] ||
-        ![offset isKindOfClass:[NSNumber class]]) {
-        [self showNotice:@"这条记录没有原书位置，仍可复习和调整评级。"];
-        return;
-    }
-    // Do not trust cached handles or filenames after a transfer. A missing URL
-    // may resolve the bundled sample, but only an exact book ID can open it.
-    WDStorage *book = [[WDStorage alloc] initWithBookURL:self.catalog[bookID][@"bookURL"] error:NULL];
-    WDReaderViewController *reader = book ? [[WDReaderViewController alloc] initWithStorage:book bookID:bookID
-        chapterIndex:chapter.unsignedIntegerValue charOffset:offset.unsignedIntegerValue] : nil;
-    if (!reader) {
-        [self showNotice:@"找不到对应版本的书或原文位置。请传入原书后重新打开生词本。"];
-        return;
-    }
+    NSString *word = WDReviewText(row[@"word_key"]);
+    if (!word.length) return;
     [self.dictionaries removeAllObjects];
-    [self.navigationController pushViewController:reader animated:YES];
+    [self.navigationController pushViewController:[[WDCorpusViewController alloc] initWithWord:word theme:self.theme] animated:YES];
 }
 @end

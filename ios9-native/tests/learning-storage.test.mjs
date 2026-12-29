@@ -93,3 +93,85 @@ test('native tables retain independent sources, counts, review events and perman
  assert.throws(()=>db.prepare('INSERT INTO wd3_lookup_events VALUES(?,?,?,?)').run(a.lookup_events[0].id,a.lookup_events[0].term_id,0,1));
  db.close();
 });
+
+test('corpus card query keeps both sources, exact duplicate identity, phrases, no-source, and all historical cards',()=>{
+ const db=new DatabaseSync(':memory:');legacy(db);db.exec(sql(src,'WDL3Schema'));
+ const word=hash(['wd3/term','word','dog']), phrase=hash(['wd3/term','phrase','take off']);
+ for(const [id,kind,text] of [[word,'word','dog'],[phrase,'phrase','take off']])
+   db.prepare('INSERT INTO wd3_terms VALUES(?,?,?)').run(id,kind,text);
+ const card=(term,text,title)=>hash(['wd3/sentence',term,text,title===null?'0':'1',title??'']);
+ const insert=(term,text,title,at=10)=>{const id=card(term,text,title);db.prepare('INSERT OR IGNORE INTO wd3_sentences VALUES(?,?,?,?,?)').run(id,term,text,title,at);return id};
+ const sentence='The dog runs.';
+ const first=insert(word,sentence,'Book A'), second=insert(word,sentence,'Book B'), absent=insert(word,sentence,null);
+ assert.equal(insert(word,sentence,'Book A',30),first);
+ const phraseID=insert(phrase,'We take off now.','Book A');
+ for(let i=0;i<200;i++) insert(word,'Historical dog sentence '+i+'.','Book A',null);
+ const scope=src.slice(src.indexOf('NSArray *WDLearningSentences'),src.indexOf('BOOL WDLearningFavorite'));
+ const readSQL=[...scope.matchAll(/"([^"]*)"/g)].map(x=>x[1]);
+ const query=scope.match(/NSArray \*rows=W3Rows\(db,([\s\S]+?),@\[term/);
+ assert.ok(query);
+ const sqlText=[...query[1].matchAll(/"([^"]*)"/g)].map(x=>x[1]).join('');
+ const cards=term=>db.prepare(sqlText).all(term);
+ assert.equal(cards(word).length,203);
+ assert.deepEqual(new Set(cards(word).filter(x=>x.text===sentence).map(x=>x.source_title)),new Set(['Book A','Book B',null]));
+ assert.equal(cards(phrase)[0].id,phraseID);
+ db.prepare('INSERT INTO wd3_favorite_events VALUES(?,?,?,1)').run('1'.repeat(32),first,100);
+ assert.equal(cards(word)[0].id,first); assert.equal(cards(word)[0].favorite,1);
+ assert.equal(cards(word).find(x=>x.id===absent).source_title,null);
+ // An actual source UI query should never leak legacy raw context or a title guess.
+ assert.ok(readSQL.some(x=>x.includes('SELECT book_id,chapter_index,char_offset FROM wd3_sentence_locations')));
+ db.close();
+});
+
+test('synthetic corpus deletion/collection/locations persist on reopen; UI uses live cards and exact local identity', t=>{
+ const folder=mkdtempSync(join(tmpdir(),'wd-corpus15-'));t.after(()=>rmSync(folder,{recursive:true,force:true}));
+ const path=join(folder,'state.sqlite');let db=new DatabaseSync(path);legacy(db);db.exec(sql(src,'WDL3Schema'));
+ const term=hash(['wd3/term','phrase','take off']);
+ const sentence='We take off now.';const id=hash(['wd3/sentence',term,sentence,'1','Same title']);
+ const a=hash(['synthetic-edition-A']), b=hash(['synthetic-edition-B']);
+ db.prepare('INSERT INTO wd3_terms VALUES(?,?,?)').run(term,'phrase','take off');
+ db.prepare('INSERT INTO wd3_sentences VALUES(?,?,?,?,?)').run(id,term,sentence,'Same title',10);
+ db.prepare('INSERT INTO wd3_sentence_locations VALUES(?,?,?,?)').run(id,a,0,3);
+ db.prepare('INSERT INTO wd3_favorite_events VALUES(?,?,?,1)').run('2'.repeat(32),id,11);
+ db.close(); db=new DatabaseSync(path);
+ // Host-side invariant model only: unlike a real UIKit test, this uses
+ // synthetic chapter records and exact deterministic strings.
+ const card=db.prepare('SELECT * FROM wd3_sentences').get();
+ const loc=db.prepare('SELECT * FROM wd3_sentence_locations').get();
+ const editionA={bookID:a,title:'Same title',chapters:[sentence]};
+ const editionB={bookID:b,title:'Same title',chapters:[sentence]};
+ const canJump=(book,location,card)=>{
+   if(!book||book.bookID!==location.book_id)return false;
+   const text=book.chapters[location.chapter_index], at=location.char_offset;
+   return !!text && at>=0 && at<text.length && text===card.text && text.slice(at).startsWith('take off');
+ };
+ assert.ok(canJump(editionA,loc,card));assert.ok(!canJump(editionB,loc,card));
+ assert.ok(!canJump(null,loc,card));assert.ok(!canJump({...editionA,chapters:['We take on now.']},loc,card));
+ assert.ok(!canJump(editionA,{...loc,char_offset:4},card));
+ assert.equal(db.prepare('SELECT favorite FROM wd3_favorite_events WHERE sentence_id=?').get(id).favorite,1);
+ // Book deletion does not affect example or favorite.
+ db.exec('DELETE FROM book_meta');
+ assert.equal(db.prepare('SELECT COUNT(*) n FROM wd3_sentences').get().n,1);
+ db.exec('BEGIN IMMEDIATE');
+ db.prepare('INSERT INTO wd3_sentence_deletions VALUES(?)').run(id);
+ db.prepare('DELETE FROM wd3_favorite_events WHERE sentence_id=?').run(id);
+ db.prepare('DELETE FROM wd3_sentence_locations WHERE sentence_id=?').run(id);
+ db.prepare('DELETE FROM wd3_sentences WHERE id=?').run(id);
+ db.exec('COMMIT');db.close();db=new DatabaseSync(path);
+ assert.equal(db.prepare('SELECT COUNT(*) n FROM wd3_sentences').get().n,0);
+ assert.equal(db.prepare('SELECT COUNT(*) n FROM wd3_favorite_events').get().n,0);
+ assert.equal(db.prepare('SELECT COUNT(*) n FROM wd3_sentence_locations').get().n,0);
+ assert.equal(db.prepare('SELECT COUNT(*) n FROM wd3_sentence_deletions').get().n,1);
+ assert.equal(db.prepare('SELECT COUNT(*) n FROM wd3_terms').get().n,1);
+ db.close();
+ const ui=readFileSync(new URL('../Sources/WDVocabViewController.m',import.meta.url),'utf8');
+ const speech=readFileSync(new URL('../Sources/WDOfflineSpeech.m',import.meta.url),'utf8');
+ // Static integration pins, not claims of executing UIKit/AVSpeechSynthesizer.
+ assert.ok(ui.includes('learningSentencesForWord')&&ui.includes('setLearningSentenceID')&&ui.includes('deleteLearningSentenceID'));
+ assert.ok(ui.includes('removeObjectForKey:@"context_sentence"'));
+ assert.ok(ui.includes('[book.bookID isEqualToString:bookID]')&&ui.includes('rangeOfComposedCharacterSequenceAtIndex:anchor')&&ui.includes('[actual precomposedStringWithCanonicalMapping]'));
+ assert.ok(ui.includes('cell.jump.hidden = self.busy || ![self.verified[identifier]'));
+ assert.ok(ui.includes('WDCorpusBook(location,card,self.word,url)')); // revalidation at tap
+ assert.ok(ui.includes('[cell.speech setWord:self.word sentence:cell.text.text]'));
+ assert.ok(speech.includes('语音不可用')&&speech.includes('UIAccessibilityAnnouncementNotification'));
+});

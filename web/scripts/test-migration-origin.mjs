@@ -81,11 +81,20 @@ try {
       const r = indexedDB.open('OpenDialectDB'); r.onsuccess = () => ok(r.result); r.onerror = no;
     });
     try {
-      const results = await Promise.all(['books', 'ratings', 'bookmarks'].map(name => new Promise((ok, no) => {
-        const r = db.transaction(name).objectStore(name).getAll(); r.onsuccess = () => ok(r.result); r.onerror = no;
-      })));
-      return {version: db.version, books: results[0].map(b => ({title:b.title, lastCfi:b.lastCfi, hash:b.hash})),
-        ratings: results[1], bookmarks: results[2]};
+      const readRows = name => new Promise((ok,no) => {
+        const r=db.transaction(name).objectStore(name).getAll();r.onsuccess=()=>ok(r.result);r.onerror=no;
+      });
+      const serializeBook=b=>({...b,data:Array.from(new Uint8Array(b.data))});
+      const [books,ratings,bookmarks,settings]=await Promise.all(['books','ratings','bookmarks','settings'].map(readRows));
+      const result={version:db.version,books:books.map(serializeBook),ratings,bookmarks,settings};
+      if(db.objectStoreNames.contains('migrationBackup')){
+        const [backups,terms,sentences,events]=await Promise.all(['migrationBackup','terms','sentences','rating_events'].map(readRows));
+        result.backupBooks=backups.filter(row=>row.table==='books').map(row=>serializeBook(row.row));
+        result.backupRatings=backups.filter(row=>row.table==='ratings').map(row=>row.row);
+        result.backupBookmarks=backups.filter(row=>row.table==='bookmarks').map(row=>row.row);
+        result.terms=terms;result.sentences=sentences;result.events=events;
+      }
+      return result;
     } finally { db.close(); }
   });
 
@@ -124,7 +133,22 @@ try {
   await page.getByText('Migration',{exact:true}).click();
   frame=page.frameLocator('iframe').first();
   await frame.getByText('Evening',{exact:true}).waitFor();
-  assert.deepEqual(await read(),before); // same origin, database version, rating, bookmark and CFI
+  const after=await read();
+  // 18 tests the *actual* old main release rather than only the 03 folder
+  // move. Dexie v4 -> v6 is now intended; the complete old bytes/keys and
+  // original bookmark/CFI must survive both normal storage and backup.
+  assert.equal(before.version,40);assert.equal(after.version,60);
+  assert.deepEqual(after.books,before.books);
+  assert.deepEqual(after.ratings,before.ratings);
+  assert.deepEqual(after.bookmarks,before.bookmarks);
+  assert.deepEqual(after.settings,before.settings);
+  assert.deepEqual(after.backupBooks,before.books);
+  assert.deepEqual(after.backupRatings,before.ratings);
+  assert.deepEqual(after.backupBookmarks,before.bookmarks);
+  const dogTerm=after.terms.find(t=>t.text==='dog');
+  assert.ok(dogTerm);
+  assert.ok(after.events.some(e=>e.term_id===dogTerm.id&&e.rating==='3'));
+  assert.ok(after.sentences.some(e=>e.term_id===dogTerm.id&&e.source_title==='Migration'&&e.text==='The dogs walk along the river.'));
   await page.getByText('Bookmarks',{exact:true}).click();
   assert.equal(await page.getByPlaceholder('Note').inputValue(),'synthetic chapter two');
   await page.getByText('Close',{exact:true}).click();
@@ -153,7 +177,7 @@ try {
   await data(staged,'modern');
   const modern=await fetch(url+'/public/'+dictionary+'.dict',{headers:{Range:'bytes=0-9'}});
   assert.equal(modern.status,206); assert.equal(await modern.text(),'modern dog');
-  console.log('PASS: same-origin prior book, rating, bookmark and CFI restored; real ranged legacy dictionary; new pair preference; partial pair and private export denied');
+  console.log('PASS: same-origin actual v4 to v6 upgrade; original bytes, rating, bookmark, CFI and migration backup preserved; V3 corpus migrated; real ranged legacy dictionary; new pair preference; partial pair and private export denied');
 } finally {
   await browser?.close();
   await stop();

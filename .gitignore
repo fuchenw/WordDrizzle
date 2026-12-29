@@ -24,9 +24,9 @@ dist-ssr
 *.sw?
 
 # Keep local libraries, dictionaries, exports and reading records off GitHub.
-/data/
-/public/
-/dist-ipad/
+data/
+public/
+dist-ipad/
 .env
 .env.*
 *.epub
@@ -65,6 +65,23 @@ dist-ssr
 /AGENTS.md
 /*.md
 !/README.md
-/runtime/
-/local_private/
-/build
+runtime/
+local_private/
+build/
+
+# Developer-local native toolchains and outputs at any nesting depth.
+.theos/
+sdks/
+*.sdk/
+obj/
+ios9-native/packages/
+*.deb
+*.ipa
+__pycache__/
+
+# Only synthetic contract assets belong here. Never add real exchanges.
+!/shared/fixtures/**/*.json
+!/shared/schema/**/*.json
+!/shared/*.schema.json
+# Checked-in, synthetic app resource; never unignore the rest of Resources.
+!/ios9-native/Resources/sample_content.sqlite

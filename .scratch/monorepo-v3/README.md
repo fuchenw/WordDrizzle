@@ -5,10 +5,10 @@
 | 编号 | 工单 | 前置 | 进度 |
 | --- | --- | --- | --- |
 | 01 | [锁定迁移基线和恢复办法](issues/01-baseline.md) | 无 | 云端通过；本机盘点待终验 |
-| 02 | [建立单主干迁移入口](issues/02-expand.md) | 01 | 云端进行中 |
-| 03 | [迁入现代 Web 客户端](issues/03-web.md) | 02 | 待实施 |
-| 04 | [迁入 iOS 9 原生客户端](issues/04-native.md) | 02 | 待实施 |
-| 05 | [迁移离线制库工具](issues/05-tools.md) | 02 | 待实施 |
+| 02 | [建立单主干迁移入口](issues/02-expand.md) | 01 | 云端通过 |
+| 03 | [迁入现代 Web 客户端](issues/03-web.md) | 02 | 云端进行中 |
+| 04 | [迁入 iOS 9 原生客户端](issues/04-native.md) | 02 | 云端进行中 |
+| 05 | [迁移离线制库工具](issues/05-tools.md) | 02 | 云端进行中 |
 | 06 | [封存轻量 HTML 版](issues/06-legacy.md) | 01 | 云端通过；iPad 真机未复验 |
 | 07 | [验收单主干并收回旧入口](issues/07-integrate.md) | 03、04、05、06 | 待实施 |
 | 08 | [锁定 V3 学习数据边界](issues/08-contract.md) | 02 | 待实施 |

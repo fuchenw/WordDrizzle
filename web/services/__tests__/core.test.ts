@@ -2,7 +2,6 @@ import 'fake-indexeddb/auto';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  applyNativeSyncVocab,
   db,
   getLearningWordsByBook,
   getUserSettings,
@@ -10,6 +9,9 @@ import {
   syncWordVocabStatus,
   updateUserSettings
 } from '../db';
+import { makeTerm, makeSentence } from '../learning';
+import { empty } from '../learningWire.mjs';
+import { previewLearningImport, commitLearningImport } from '../learningExchange';
 import { WordLevel, WordStatus } from '../../types';
 import { getFrequencyRank, rankToWordLevel, resolveWordLevel } from '../dictionary';
 import { normalizeSettings } from '../settings';
@@ -37,8 +39,9 @@ test('old settings keep colors and fill missing shortcuts', () => {
   assert.equal(normalized.shortcutShowKnownHighlights, 'd');
 });
 
-test('wordbook supports JSON, phrases and annotated YAML without overwriting on empty import', () => {
-  const words = parseWordbookFile('[{"word":"dogs","level":3},{"term":"New York","status":"W"}]');
+test('wordbook supports phrases and annotated YAML but refuses separate JSON bypass', () => {
+  const words = parseWordbookFile('words:\n  dogs: 3\n  New York: W');
+  assert.throws(()=>parseWordbookFile('[{"word":"dogs","level":3}]'));
   assert.deepEqual(words, { dog: '3', 'New York': 'w' });
   assert.deepEqual(parseWordbookFile(formatWordbookYaml(words)), words);
   assert.deepEqual(parseWordbookFile('words:\n  dogs: 5 # comment'), { dog: '5' });
@@ -171,31 +174,15 @@ test('vocab status sync populates per-book learning exports and updates known/ig
   const stored = await db.vocab.where('word').equals('ephemeral').first();
   assert.equal(stored?.status, WordStatus.Known);
 
-  await applyNativeSyncVocab([
-    {
-      word_key: 'ephemeral',
-      lookup_count: 1,
-      rating: 'i',
-      context_sentence: 'Updated context.',
-      book_id: null,
-      chapter_index: null,
-      char_offset: null,
-      updated_at: 1_760_000_000_000
-    },
-    {
-      word_key: 'brand-new',
-      lookup_count: 0,
-      rating: '1',
-      context_sentence: 'A brand-new word.',
-      book_id: null,
-      chapter_index: null,
-      char_offset: null,
-      updated_at: 1_760_000_001_000
-    }
-  ]);
+  const current=makeTerm('ephemeral'), fresh=makeTerm('brand-new');
+  const incoming={...empty(),terms:[current,fresh],sentences:[makeSentence(current.id,'Updated context.'),makeSentence(fresh.id,'A brand-new word.')],
+    rating_events:[{id:'1'.repeat(32),term_id:current.id,at_ms:Date.now()+100,rating:'i',kind:'rating'},
+      {id:'2'.repeat(32),term_id:fresh.id,at_ms:Date.now()+100,rating:'1',kind:'rating'}]};
+  await commitLearningImport(await previewLearningImport(new TextEncoder().encode(JSON.stringify(incoming))));
   const updated = await db.vocab.where('word').equals('ephemeral').first();
   assert.equal(updated?.status, WordStatus.Ignored);
-  assert.equal(updated?.contextSentence, 'Updated context.');
+  assert.match(updated?.contextSentence, /Updated context\./);
+  assert.match(updated?.contextSentence, /Fame is ephemeral\./);
   const settings = await getUserSettings();
   assert.equal(settings.knownWords.ephemeral, 'i');
   assert.equal(settings.knownWords['brand-new'], '1');

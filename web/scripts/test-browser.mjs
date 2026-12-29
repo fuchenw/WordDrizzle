@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { sampleBook } from './fixture.mjs';
+import { validate, stringify, merge, currentRatings } from '../../shared/learning-v3.mjs';
 
 const chromiumOptions =
   process.env.BROWSER_CHANNEL === 'bundled' ? {} : { channel: process.env.BROWSER_CHANNEL || 'chrome' };
@@ -122,38 +123,43 @@ try {
   await page.getByText('Reading activity').waitFor();
   await page.getByText('Data', { exact: true }).click();
   const exportButton = page.getByText('Export Learning Records (JSON)');
-  const doc = JSON.parse(await download(exportButton));
-  const row = doc.vocab.find((w) => w.word_key === phrase.toLowerCase());
-  assert.equal(row.book_title, 'Morning');
-  assert.equal(row.rating, '4');
-  assert.equal(row.lookup_count, 1);
-  assert.ok(doc.vocab_events.length >= 3);
-  assert.deepEqual(doc.reading_progress, []);
+  const raw = await download(exportButton), doc=validate(JSON.parse(raw));
+  assert.equal(raw,stringify(doc));
+  const term=doc.terms.find(t=>t.text===phrase.toLowerCase());
+  assert.ok(term);
+  assert.equal(currentRatings(doc).get(term.id).rating,'4');
+  assert.ok(doc.sentences.some(s=>s.term_id===term.id&&s.source_title==='Morning'));
+  assert.equal(doc.lookup_events.filter(e=>e.term_id===term.id).length,1);
+  assert.ok(!raw.includes('book_id')&&!raw.includes('char_offset')&&!raw.includes('cfi'));
   const input = page.locator('input[accept=".json,application/json"]');
-  const upload = (payload) =>
-    input.setInputFiles({
-      name: 'sync.json',
-      mimeType: 'application/json',
-      buffer: Buffer.from(JSON.stringify(payload))
-    });
-  await upload({ format_version: 1 });
-  await page.getByText(/不再兼容旧版/).waitFor();
-  doc.reading_sessions.push({
-    id: 121,
-    book_id: 'a'.repeat(64),
-    date_key: '2026-01-01',
-    duration_sec: 60,
-    chars_read: 11
-  });
-  await upload(doc);
-  await page.getByText(/Preview Merge/).waitFor();
-  const backup = JSON.parse(await download(page.getByText('Confirm & Merge')));
-  assert.ok(!backup.reading_sessions.some((s) => s.id === 121));
-  await page.getByText(/Backup saved/).waitFor();
-  const after = JSON.parse(await download(exportButton));
-  assert.ok(after.reading_sessions.some((s) => s.id === 121));
-  assert.deepEqual(after.vocab_events, doc.vocab_events);
-  assert.ok(after.reading_sessions.some((s) => s.duration_sec > 0 && s.book_id === '0'.repeat(64)));
+  const upload = (payload) => input.setInputFiles({name:'sync.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(payload))});
+  await upload({format_version:2});
+  await page.getByText(/only version 3 accepted/).waitFor();
+  const old=JSON.parse(raw);
+  const incoming={...old,reading_events:[...old.reading_events,{
+    id:'aed0'.repeat(8),at_ms:null,day:'2026-01-01',utc_offset_min:null,duration_ms:60000,chars_read:11
+  }]};
+  await upload(incoming);await page.getByText(/Preview Merge/).waitFor();
+  await page.getByRole('button',{name:'Cancel',exact:true}).click();
+  assert.equal(await download(exportButton),raw);
+  await upload(incoming);await page.getByText(/Preview Merge/).waitFor();
+  await page.getByText('Confirm & Merge').click();
+  await page.getByText(/Verified full local backup saved/).waitFor();
+  const after=JSON.parse(await download(exportButton));
+  assert.deepEqual(validate(after),merge(old,incoming));
+  await upload(incoming);await page.getByText(/Preview Merge/).waitFor();
+  await page.getByText('Confirm & Merge').click();
+  await page.getByText(/already merged/).waitFor();
+  await page.getByText('Local full backups (1)').click();
+  const select=page.getByLabel('Select local backup');
+  await select.selectOption({index:1});
+  await page.getByText('Restore local backup',{exact:true}).click();
+  await page.getByText('Cancel restore').click();
+  assert.deepEqual(validate(JSON.parse(await download(exportButton))),validate(after));
+  await page.getByText('Restore local backup',{exact:true}).click();
+  await page.getByText('Confirm full restore').click();
+  await page.getByText(/Restored the full local backup/).waitFor();
+  assert.equal(await download(exportButton),raw);
   console.log('Checking large EPUB');
   await page.getByText('Library', { exact: true }).click();
   await page

@@ -14,9 +14,9 @@
 | 08 | [锁定 V3 学习数据边界](issues/08-contract.md) | 02 | 云端通过 |
 | 09 | [Web 升级本地学习库](issues/09-web-storage.md) | 03、08 | 云端通过 |
 | 10 | [iOS 升级本地学习库](issues/10-ios-storage.md) | 04、08 | 云端通过；设备待终验 |
-| 11 | [Web 仅交换 V3 学习数据](issues/11-web-exchange.md) | 09 | 云端进行中 |
+| 11 | [Web 仅交换 V3 学习数据](issues/11-web-exchange.md) | 09 | 云端通过 |
 | 12 | [iOS 仅交换 V3 学习数据](issues/12-ios-exchange.md) | 10 | 云端通过；设备运行待终验 |
-| 13 | [验证双端离线合并](issues/13-roundtrip.md) | 11、12 | 待实施 |
+| 13 | [验证双端离线合并](issues/13-roundtrip.md) | 11、12 | 云端进行中 |
 | 14 | [Web 个人语料卡片](issues/14-web-corpus.md) | 09 | 云端进行中 |
 | 15 | [iOS 个人语料卡片](issues/15-ios-corpus.md) | 10 | 云端通过；设备待终验 |
 | 16 | [Web 原句优先复习](issues/16-web-review.md) | 14 | 待实施 |

@@ -1,4 +1,4 @@
-import type { VocabEventRow, ReadingSessionRow } from './nativeSync';
+import type { VocabEventRow, ReadingSessionRow } from './legacyLearningRows';
 export type Bookmark = {
   id?: number;
   bookId: number;
@@ -21,9 +21,11 @@ import {
   WordLevel,
   WordStatus
 } from '../types';
-import { normalizeWordKey, type VocabRow } from './nativeSync';
+
 
 export class WordDrizzleDB extends Dexie {
+  exchangeBackupHeaders!: Table<import('./learningExchange').BackupHeader,string>;
+  exchangeBackupRows!: Table<import('./learningExchange').BackupRow,[string,string,number]>;
   terms!: Table<Term,string>;
   sentences!: Table<Sentence,string>;
   rating_events!: Table<RatingEvent,string>;
@@ -104,6 +106,7 @@ export class WordDrizzleDB extends Dexie {
       await migrateLearning(tx);
       if(migrationHook) await migrationHook(tx); // test-only failure injection
     });
+    this.version(6).stores({exchangeBackupHeaders:'id,createdAt',exchangeBackupRows:'[backupId+table+ordinal],backupId,[backupId+table]'});
   }
 }
 
@@ -340,122 +343,6 @@ const ratingToWordLevel = (rating: KnownWordStatus): WordLevel => {
   return WordLevel.Foundational;
 };
 
-export const applyNativeSyncVocab = async (
-  rows: VocabRow[],
-  events: VocabEventRow[] = [],
-  sessions: ReadingSessionRow[] = []
-) => {
-  await db.transaction(
-    'rw',
-    [db.settings, db.ratings, db.vocab, db.books, db.vocabEvents, db.readingSessions],
-    async () => {
-      await db.vocabEvents.bulkPut(events);
-      await db.readingSessions.bulkPut(sessions);
-      const currentSettings = await getUserSettings();
-      const books = await db.books.toArray();
-      const hashToBookId = new Map<string, number>();
-      for (const book of books) {
-        if (typeof book.id === 'number' && book.hash) {
-          hashToBookId.set(book.hash, book.id);
-        }
-      }
-
-      const nextKnownWords: KnownWordsMap = Object.create(null);
-      const normalizedToExistingKeys = new Map<string, string[]>();
-      for (const [key, value] of Object.entries(currentSettings.knownWords)) {
-        nextKnownWords[key] = value;
-        const normalized = normalizeWordKey(key);
-        if (!normalized) continue;
-        const list = normalizedToExistingKeys.get(normalized);
-        if (list) list.push(key);
-        else normalizedToExistingKeys.set(normalized, [key]);
-      }
-
-      const titles = new Map(books.map((b) => [b.id, b.title]));
-      const existingVocab = await db.vocab.toArray();
-      const vocabByExactWord = new Map<string, VocabWord>();
-      const vocabByNormalized = new Map<string, VocabWord>();
-      for (const item of existingVocab) {
-        vocabByExactWord.set(item.word, item);
-        const normalized = normalizeWordKey(item.word);
-        if (normalized && !vocabByNormalized.has(normalized)) {
-          vocabByNormalized.set(normalized, item);
-        }
-      }
-
-      for (const row of rows) {
-        const existingKeys = normalizedToExistingKeys.get(row.word_key);
-        if (existingKeys && existingKeys.length > 0) {
-          for (const existingKey of existingKeys) {
-            nextKnownWords[existingKey] = row.rating;
-          }
-        } else {
-          nextKnownWords[row.word_key] = row.rating;
-        }
-
-        const nextStatus = ratingToWordStatus(row.rating);
-        const nextLevel = ratingToWordLevel(row.rating);
-        const mappedBookId = row.book_id ? hashToBookId.get(row.book_id) : undefined;
-        const existing = vocabByExactWord.get(row.word_key) ?? vocabByNormalized.get(row.word_key);
-        const details = {
-          rating: row.rating,
-          lookupCount: row.lookup_count ?? 0,
-          updatedAt: row.updated_at,
-          bookTitle: row.book_title ?? existing?.bookTitle ?? titles.get(mappedBookId),
-          sourceHash: row.book_id ?? undefined,
-          chapterIndex: row.chapter_index ?? undefined,
-          charOffset: row.char_offset ?? undefined
-        };
-        if (existing?.id) {
-          const nextContext = row.context_sentence !== null ? row.context_sentence : existing.contextSentence;
-          const nextBookId = mappedBookId !== undefined ? mappedBookId : existing.bookId;
-          const nextAddedDate = row.updated_at > 0 ? row.updated_at : existing.addedDate;
-          await db.vocab.update(existing.id, {
-            ...details,
-            status: nextStatus,
-            level: nextLevel,
-            contextSentence: nextContext,
-            bookId: nextBookId,
-            addedDate: nextAddedDate
-          });
-        } else {
-          const added: VocabWord = {
-            word: row.word_key,
-            level: nextLevel,
-            ...details,
-            status: nextStatus,
-            contextSentence: row.context_sentence ?? undefined,
-            bookId: mappedBookId,
-            addedDate: row.updated_at > 0 ? row.updated_at : Date.now()
-          };
-          const id = await db.vocab.add(added);
-          added.id = typeof id === 'number' ? id : undefined;
-          vocabByExactWord.set(added.word, added);
-          vocabByNormalized.set(row.word_key, added);
-        }
-      }
-
-      const plainKnownWords: KnownWordsMap = {};
-      for (const key of Object.keys(nextKnownWords)) {
-        Object.defineProperty(plainKnownWords, key, {
-          value: nextKnownWords[key],
-          enumerable: true,
-          writable: true,
-          configurable: true
-        });
-      }
-
-      const nextSettings = normalizeSettings({
-        ...currentSettings,
-        knownWords: plainKnownWords,
-        knownWordsUpdatedAt: Math.max(Date.now(), currentSettings.knownWordsUpdatedAt + 1)
-      });
-      await db.settings.put(nextSettings);
-      await db.ratings.clear();
-    }
-  );
-};
-
 export const getKnownWordsSet = async (): Promise<Set<string>> => {
   const words = await db.vocab.where('status').equals(WordStatus.Known).toArray();
   return new Set(words.map((w) => w.word));
@@ -555,10 +442,10 @@ export async function refreshLearningCompatibility(tx:Transaction,rows:LearningR
     const exact=exactWords.get(record.word);
     // Keep legacy duplicate raw-word originals, but prefer an existing exact
     // row to avoid the unique word index when canonicalizing an alias.
-    if(exact?.id!==undefined)record.id=exact.id;
+    if(exact?.id!==undefined){record.id=exact.id;for(const key of ['bookId','sourceHash','chapterIndex','charOffset','translation','addedDate'] as const) (record as any)[key]=exact[key];}
     await table.put(record);
   }
-  const settings=normalizeSettings(await tx.table('settings').get(SETTINGS_ID));
+  const settings=await tx.table('settings').get(SETTINGS_ID)??normalizeSettings();
   await tx.table('settings').put({...settings,knownWords});
   await tx.table('ratings').clear();
 }

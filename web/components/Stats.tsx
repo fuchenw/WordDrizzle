@@ -1,13 +1,14 @@
 import React, { useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db } from '../services/db';
-import { stats } from '../services/stats';
+import { db, readLearningRows, projectLearningVocab } from '../services/db';
+import { learningTables } from '../services/learning';
+import { learningStats } from '../services/stats';
 
 export default function Stats() {
   const [range, set] = useState(30);
-  const data = useLiveQuery(async () =>
-    stats(await db.vocab.toArray(), await db.vocabEvents.toArray(), await db.readingSessions.toArray())
-  );
+  const data = useLiveQuery(()=>db.transaction('r',[db.vocab,...learningTables.map(n=>db.table(n))],async()=>{
+    const rows=await readLearningRows();return learningStats(projectLearningVocab(rows,await db.vocab.toArray()),rows);
+  }));
   if (!data) return <p>Loading…</p>;
   const days = data.trend.slice(-range);
   const max = Math.max(1, ...days.flatMap((d) => [d.added, d.mastered]));
@@ -28,6 +29,7 @@ export default function Stats() {
           </div>
         ))}
       </div>
+      {!!data.unknownSeconds&&<p className="text-xs">Includes {Math.floor(data.unknownSeconds/60)} minutes with unknown date (not counted in streak).</p>}
       <h2>Ratings</h2>
       {Object.entries(data.distribution).map(([r, n]) => (
         <div key={r} className="flex gap-3 items-center">

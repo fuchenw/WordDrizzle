@@ -262,7 +262,8 @@ export const formatWordbookYaml = (words: KnownWordsMap) => {
 export const parseWordbookFile = (raw: string, fileName?: string) => {
   const trimmed = raw.trim();
   const json = fileName?.toLowerCase().endsWith('.json') || trimmed.startsWith('{') || trimmed.startsWith('[');
-  const words = parseKnownWords(json ? JSON.parse(trimmed) : parseYamlWordbook(trimmed));
+  if(json) throw new Error('JSON learning files must use the V3 Learning Records entry. Import ratings accepts YAML only.');
+  const words = parseKnownWords(parseYamlWordbook(trimmed));
   if (!Object.keys(words).length) throw new Error('No valid wordbook entries');
   return words;
 };

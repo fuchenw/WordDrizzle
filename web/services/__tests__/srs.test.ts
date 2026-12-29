@@ -9,8 +9,11 @@ import {
   recordLookup,
   syncWordVocabStatus,
   getUserSettings,
-  applyNativeSyncVocab
+  readLearningRows
 } from '../db';
+import { makeTerm } from '../learning';
+import { empty } from '../learningWire.mjs';
+import { previewLearningImport,commitLearningImport } from '../learningExchange';
 import { WordStatus, VocabWord } from '../../types';
 import { KNOWN_STATUS_OPTIONS } from '../readerStyles';
 const w: VocabWord = {
@@ -60,28 +63,16 @@ test('rating writes phrase, CFI, history and count atomically; repeat sync is id
   assert.equal((await getUserSettings()).knownWords[word], 'w');
   const events = await db.vocabEvents.toArray();
   assert.equal(events.length, 2);
-  for (let i = 0; i < 2; i++)
-    await applyNativeSyncVocab(
-      [
-        {
-          word_key: word,
-          rating: 'w',
-          book_id: null,
-          chapter_index: null,
-          char_offset: null,
-          updated_at: 0,
-          context_sentence: null,
-          lookup_count: 9
-        }
-      ],
-      events,
-      [{ id: 1, book_id: 'a'.repeat(64), date_key: '2026-12-21', duration_sec: 60, chars_read: 100 }]
-    );
-  assert.equal(await db.readingSessions.count(), 1);
-  assert.equal(await db.vocabEvents.count(), 2);
-  const saved = await db.vocab.get({ word });
-  assert.equal(saved.bookTitle, '小说');
-  assert.equal(saved.lookupCount, 9);
-  assert.equal(saved.updatedAt, 0);
+  const term=makeTerm(word);
+  const incoming={...empty(),terms:[term],lookup_baselines:[{term_id:term.id,count:9}],
+    reading_events:[{id:'f'.repeat(32),at_ms:null,day:'2026-12-21',utc_offset_min:null,duration_ms:60000,chars_read:100}]};
+  for(let i=0;i<2;i++) await commitLearningImport(await previewLearningImport(new TextEncoder().encode(JSON.stringify(incoming))));
+  const stored=await readLearningRows();
+  assert.equal(stored.reading_events.length,1);
+  assert.equal(stored.rating_events.length,2);
+  const saved=await db.vocab.get({word});
+  assert.equal(saved.bookTitle,'小说');
+  assert.equal(saved.lookupCount,10); // legacy baseline 9 plus independent new lookup event.
+  assert.equal(saved.rating,'w');
   db.close();
 });

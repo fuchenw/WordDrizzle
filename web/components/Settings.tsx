@@ -1,50 +1,20 @@
 import {Preferences} from './Preferences';
 import React, { useEffect, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { applyNativeSyncVocab, db, getUserSettings, updateUserSettings } from '../services/db';
+import { db, getUserSettings, readLearningVocab, updateUserSettings } from '../services/db';
 import { formatWordbookYaml, normalizeWordbookFileName, parseWordbookFile } from '../services/wordbook';
 import { exportVocabCsv } from '../services/export';
-import {
-  mergeNativeSync,
-  normalizeWordKey,
-  parseNativeSync,
-  serializeNativeSync,
-  validateNativeSync,
-  type NativeSyncBackup,
-  type NativeSyncConflict,
-  type NativeSyncDocument,
-  type Rating,
-  type VocabRow
-} from '../services/nativeSync';
+import { exportLearningJson, previewLearningImport, commitLearningImport, listLearningBackups,
+  restoreLearningBackup, type ImportPreview } from '../services/learningExchange';
+import { LIMIT } from '../services/learningWire.mjs';
 import { normalizePaletteColors } from '../services/settings';
 import { AVAILABLE_STARDICTS, DEFAULT_SETTINGS, HIGHLIGHT_PALETTES, KNOWN_HIGHLIGHT_PALETTES } from '../constants';
 import { getStarDictStatus, getStarDictStatusMessage } from '../services/stardict';
 import Button from './Button';
-import { Book, HighlightPalette, UserSettings, VocabWord, WordLevel, WordStatus } from '../types';
+import { HighlightPalette, UserSettings, WordLevel } from '../types';
 
 const FREQUENCY_LEVEL_LABELS = ['1–3k', '3–6k', '6–10k', '10–20k', '20k+ / unlisted'];
 const WORDBOOK_LEVEL_LABELS = ['1', '2', '3', '4', '5', 'w', 'i'];
-const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
-
-const isSyncRating = (value: unknown): value is Rating =>
-  value === '1' || value === '2' || value === '3' || value === '4' ||
-  value === '5' || value === 'w' || value === 'i';
-
-const toSafeTimestamp = (value?: number) =>
-  typeof value === 'number' && Number.isFinite(value) && value >= 0
-    ? Math.min(Math.floor(value), Number.MAX_SAFE_INTEGER)
-    : 0;
-
-const vocabStatusToRating = (entry: VocabWord): Rating => {
-  const level = Number(entry.level);
-  if (entry.status === WordStatus.Ignored) return 'i';
-  if (entry.status === WordStatus.Known) return level === 5 ? '5' : 'w';
-  if (level === 1 || level === 2 || level === 3 || level === 4) {
-    return String(level) as Rating;
-  }
-  return '1';
-};
-
 const downloadJsonFile = (content: string, fileName: string) => {
   const blob = new Blob([content], { type: 'application/json;charset=utf-8' });
   const url = URL.createObjectURL(blob);
@@ -57,92 +27,7 @@ const downloadJsonFile = (content: string, fileName: string) => {
   URL.revokeObjectURL(url);
 };
 
-const buildWebSyncDocument = (
-  currentSettings: UserSettings,
-  vocabEntries: VocabWord[],
-  books: Book[]
-): NativeSyncDocument => {
-  const titles=new Map(books.map(b=>[b.id,b.title]));
-  const bookHashById = new Map<number, string>();
-  for (const book of books) {
-    if (typeof book.id === 'number' && book.hash) {
-      bookHashById.set(book.id, book.hash);
-    }
-  }
-
-  const vocabMetaByKey = new Map<string, VocabWord>();
-  for (const entry of vocabEntries) {
-    const key = normalizeWordKey(entry.word);
-    if (!key) continue;
-    const prev = vocabMetaByKey.get(key);
-    if (!prev || entry.addedDate > prev.addedDate) {
-      vocabMetaByKey.set(key, entry);
-    }
-  }
-
-  const buildRow = (wordKey: string, rating: Rating, meta: VocabWord | undefined, fallbackUpdatedAt: number): VocabRow => {
-    const rawHash = meta?.sourceHash ?? (typeof meta?.bookId === 'number' ? bookHashById.get(meta.bookId) : undefined);
-    const validBookId = rawHash && SHA256_HEX_RE.test(rawHash) ? rawHash : null;
-    const context = typeof meta?.contextSentence === 'string' && meta.contextSentence.length > 0
-      ? meta.contextSentence
-      : null;
-    return {
-      word_key: wordKey,
-      lookup_count: meta?.lookupCount ?? 0,
-      book_title: meta?.bookTitle ?? titles.get(meta?.bookId) ?? null,
-      rating,
-      context_sentence: context,
-      book_id: validBookId,
-      chapter_index: validBookId ? meta?.chapterIndex ?? 0 : null,
-      char_offset: validBookId ? meta?.charOffset ?? 0 : null,
-      updated_at: toSafeTimestamp(meta?.updatedAt ?? meta?.addedDate ?? fallbackUpdatedAt)
-    };
-  };
-
-  const rowsByKey = new Map<string, VocabRow>();
-  const settingsStamp = toSafeTimestamp(currentSettings.knownWordsUpdatedAt);
-
-  for (const [rawWord, rawRating] of Object.entries(currentSettings.knownWords || {})) {
-    const key = normalizeWordKey(rawWord);
-    if (!key || !isSyncRating(rawRating)) continue;
-    const candidate = buildRow(key, rawRating, vocabMetaByKey.get(key), settingsStamp);
-    const existing = rowsByKey.get(key);
-    if (!existing ||
-        candidate.updated_at > existing.updated_at ||
-        (candidate.updated_at === existing.updated_at && !existing.context_sentence && candidate.context_sentence)) {
-      rowsByKey.set(key, candidate);
-    }
-  }
-
-  for (const [key, meta] of vocabMetaByKey.entries()) {
-    if (rowsByKey.has(key)) continue;
-    rowsByKey.set(key, buildRow(key, meta.rating ?? vocabStatusToRating(meta), meta, settingsStamp));
-  }
-
-  return validateNativeSync({
-    format_version: 2,
-    exported_at: new Date().toISOString(),
-    source_platform: 'web',
-    vocab: [...rowsByKey.values()],
-    reading_progress: []
-  });
-};
-
-type PendingSyncImport = {
-  fileName: string;
-  incomingPlatform: string;
-  incomingExportedAt: string;
-  incomingVocabCount: number;
-  newVocabCount: number;
-  mergedVocabCount: number;
-  incomingWinsCount: number;
-  localWinsCount: number;
-  vocabConflictCount: number;
-  progressCount: number;
-  merged: NativeSyncDocument;
-  backup: NativeSyncBackup;
-  conflicts: NativeSyncConflict[];
-};
+type PendingSyncImport = ImportPreview & {fileName:string};
 
 const createPaletteId = () =>
   `custom-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
@@ -176,6 +61,9 @@ const Settings: React.FC = () => {
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [pendingSyncImport, setPendingSyncImport] = useState<PendingSyncImport | null>(null);
+  const backups=useLiveQuery(()=>listLearningBackups(),[],[]);
+  const [restoreId,setRestoreId]=useState('');
+  const [confirmRestore,setConfirmRestore]=useState(false);
   const [vocabCsvMessage, setVocabCsvMessage] = useState<string | null>(null);
 
   useEffect(() => {
@@ -330,7 +218,7 @@ const Settings: React.FC = () => {
   };
 
   const handleExportVocabCsv = async () => {
-    const [vocabEntries, books] = await Promise.all([db.vocab.toArray(), db.books.toArray()]);
+    const [vocabEntries, books] = await Promise.all([readLearningVocab(), db.books.toArray()]);
     if (!vocabEntries.length) {
       setVocabCsvMessage('No vocabulary entries to export.');
       return;
@@ -360,100 +248,53 @@ const Settings: React.FC = () => {
     preview.document.body.append(title, pre);
   };
 
-  const buildCurrentWebSyncDoc = async () => {
-    const [currentSettings, vocabEntries, books] = await Promise.all([
-      getUserSettings(),
-      db.vocab.toArray(),
-      db.books.toArray()
-    ]);
-    return validateNativeSync({...buildWebSyncDocument(currentSettings, vocabEntries, books),
-      vocab_events:await db.vocabEvents.toArray(),reading_sessions:await db.readingSessions.toArray()});
-  };
+  const syncFailure = (error:unknown) => error instanceof Error && /quota/i.test(error.name+' '+error.message)
+    ? 'Storage is full. No changes saved. Free space outside your WordDrizzle data or use another browser profile; existing records and backups were not deleted.'
+    : error instanceof Error ? error.message + ' No changes saved.' : 'Learning exchange failed. No changes saved.';
 
   const handleExportSyncJson = async () => {
-    setSyncError(null);
-    setSyncMessage(null);
-    setSyncBusy(true);
+    setSyncError(null);setSyncMessage(null);setSyncBusy(true);
     try {
-      const doc = await buildCurrentWebSyncDoc();
-      const payload = serializeNativeSync(doc);
-      const dateStamp = new Date().toISOString().slice(0, 10);
-      const fileName = `worddrizzle-web-sync-${dateStamp}.json`;
-      downloadJsonFile(payload, fileName);
-      setSyncMessage(`Exported ${doc.vocab.length} vocab entries to ${fileName}.`);
-    } catch (error) {
-      console.error('Failed to export JSON v2 sync file', error);
-      setSyncError(error instanceof Error ? error.message : 'Failed to export JSON v2 sync file.');
-    } finally {
-      setSyncBusy(false);
-    }
+      const payload=await exportLearningJson();
+      downloadJsonFile(payload,`worddrizzle-learning-v3-${new Date().toISOString().slice(0,10)}.json`);
+      setSyncMessage('Exported V3 learning records. This exchange does not include local books, positions or device preferences.');
+    }catch(error){setSyncError(syncFailure(error));}finally{setSyncBusy(false);}
   };
 
-  const handleSelectSyncImport = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (!file) return;
-    setSyncError(null);
-    setSyncMessage(null);
-    setPendingSyncImport(null);
-    setSyncBusy(true);
-    try {
-      const raw = await file.text();
-      const incoming = parseNativeSync(raw);
-      const local = await buildCurrentWebSyncDoc();
-      const { merged, backup, conflicts } = mergeNativeSync(local, incoming);
-      const localKeys = new Set(local.vocab.map((row) => row.word_key));
-      const newVocabCount = incoming.vocab.filter((row) => !localKeys.has(row.word_key)).length;
-      const vocabConflicts = conflicts.filter((item) => item.table === 'vocab');
-      const incomingWinsCount = vocabConflicts.filter((item) => item.winner === 'incoming').length;
-      const localWinsCount = vocabConflicts.length - incomingWinsCount;
-      setPendingSyncImport({
-        fileName: file.name,
-        incomingPlatform: incoming.source_platform,
-        incomingExportedAt: incoming.exported_at,
-        incomingVocabCount: incoming.vocab.length,
-        newVocabCount,
-        mergedVocabCount: merged.vocab.length,
-        incomingWinsCount,
-        localWinsCount,
-        vocabConflictCount: vocabConflicts.length,
-        progressCount: merged.reading_progress.length,
-        merged,
-        backup,
-        conflicts: vocabConflicts
-      });
-    } catch (error) {
-      console.error('Failed to parse JSON v2 sync file', error);
-      setSyncError(error instanceof Error ? error.message : 'Invalid JSON v2 sync file. No changes applied.');
-    } finally {
-      event.target.value = '';
-      setSyncBusy(false);
-    }
+  const handleSelectSyncImport = async (event:React.ChangeEvent<HTMLInputElement>) => {
+    const file=event.target.files?.[0];if(!file)return;
+    setSyncError(null);setSyncMessage(null);setPendingSyncImport(null);setSyncBusy(true);setConfirmRestore(false);
+    try{
+      if(file.size>LIMIT)throw new Error('JSON exceeds 16 MiB');
+      const plan=await previewLearningImport(await file.arrayBuffer());
+      setPendingSyncImport({...plan,fileName:file.name});
+    }catch(error){setSyncError(syncFailure(error));}
+    finally{event.target.value='';setSyncBusy(false);}
   };
-
-  const handleConfirmSyncImport = async () => {
-    if (!pendingSyncImport) return;
-    setSyncError(null);
-    setSyncBusy(true);
-    try {
-      const dateStamp = new Date().toISOString().slice(0, 10);
-      const backupFileName = `worddrizzle-web-backup-${dateStamp}.json`;
-      downloadJsonFile(serializeNativeSync(pendingSyncImport.backup), backupFileName);
-      await applyNativeSyncVocab(pendingSyncImport.merged.vocab,pendingSyncImport.merged.vocab_events,pendingSyncImport.merged.reading_sessions);
-      setSyncMessage(
-        `Merged ${pendingSyncImport.incomingVocabCount} incoming entries (${pendingSyncImport.newVocabCount} new, ${pendingSyncImport.vocabConflictCount} conflicts). Backup saved to ${backupFileName}.`
-      );
+  const handleConfirmSyncImport=async()=>{
+    if(!pendingSyncImport)return;
+    setSyncError(null);setSyncBusy(true);
+    try{
+      const result=await commitLearningImport(pendingSyncImport);
+      setSyncMessage(result.backupId
+        ? 'Merged V3 learning records. Verified full local backup saved in this browser.'
+        : 'No changes needed; these learning records are already merged.');
       setPendingSyncImport(null);
-    } catch (error) {
-      console.error('Failed to apply JSON v2 sync import', error);
-      setSyncError(error instanceof Error ? error.message : 'Failed to apply sync merge.');
-    } finally {
-      setSyncBusy(false);
-    }
+    }catch(error){setSyncError(syncFailure(error));setPendingSyncImport(null);}
+    finally{setSyncBusy(false);}
   };
-
-  const handleCancelSyncImport = () => {
-    setPendingSyncImport(null);
-    setSyncError(null);
+  const handleCancelSyncImport=()=>{
+    setPendingSyncImport(null);setSyncError(null);setSyncMessage(null);
+  };
+  const handleRestoreBackup=async()=>{
+    if(!restoreId||!confirmRestore)return;
+    setSyncBusy(true);setSyncError(null);setSyncMessage(null);
+    try{
+      await restoreLearningBackup(restoreId);
+      setSyncMessage('Restored the full local backup. A verified undo backup was also retained.');
+      setRestoreId('');
+    }catch(error){setSyncError(syncFailure(error));}
+    finally{setConfirmRestore(false);setSyncBusy(false);}
   };
 
   const levelOptions = [
@@ -718,7 +559,7 @@ const Settings: React.FC = () => {
             Import Ratings (YAML)
             <input
               type="file"
-              accept=".yaml,.yml,.json,application/json,text/yaml,application/x-yaml"
+              accept=".yaml,.yml,text/yaml,application/x-yaml"
               onChange={handleImportKnownWords}
               className="hidden"
             />
@@ -790,7 +631,7 @@ const Settings: React.FC = () => {
       <div className="bg-white rounded-lg shadow-sm border border-gray-200 p-6 mb-6">
         <h2 className="text-lg font-semibold mb-2">Learning Records</h2>
         <p className="text-xs text-gray-500 mb-4">
-          Sync and back up vocabulary data, learning history, and reading time between PC Web and iPad using strict WordDrizzle JSON v2 files. Legacy v1 files are rejected without modifying local data.
+          Exchange vocabulary, independent sentences and learning history using strict WordDrizzle JSON V3 only. V1/V2 and other JSON are refused without modifying local data. This is not a full-device backup.
         </p>
         <div className="flex flex-wrap gap-3 items-center">
           <Button variant="secondary" disabled={syncBusy} onClick={handleExportSyncJson}>
@@ -823,37 +664,22 @@ const Settings: React.FC = () => {
               Preview Merge: {pendingSyncImport.fileName}
             </div>
             <div className="grid gap-1 sm:grid-cols-2 mb-3">
-              <div>Source: <span className="font-medium">{pendingSyncImport.incomingPlatform}</span></div>
-              <div>Exported: <span className="font-medium">{pendingSyncImport.incomingExportedAt}</span></div>
-              <div>Incoming vocab: <span className="font-medium">{pendingSyncImport.incomingVocabCount}</span></div>
-              <div>New entries: <span className="font-medium">{pendingSyncImport.newVocabCount}</span></div>
-              <div>Total after merge: <span className="font-medium">{pendingSyncImport.mergedVocabCount}</span></div>
-              <div>
-                Conflicts: <span className="font-medium">{pendingSyncImport.vocabConflictCount}</span>
-                {pendingSyncImport.vocabConflictCount > 0 && (
-                  <span> ({pendingSyncImport.incomingWinsCount} incoming wins, {pendingSyncImport.localWinsCount} local wins)</span>
-                )}
-              </div>
-              <div>Reading progress records: <span className="font-medium">{pendingSyncImport.progressCount}</span></div>
+              <div>New rows: <b>{pendingSyncImport.totals.added}</b></div>
+              <div>Updated rows: <b>{pendingSyncImport.totals.updated}</b></div>
+              <div>Skipped rows: <b>{pendingSyncImport.totals.skipped}</b></div>
+              <div>Resolved conflicts: <b>{pendingSyncImport.totals.conflicts}</b></div>
+              <div>Removed by sentence deletion: <b>{pendingSyncImport.totals.removed}</b></div>
             </div>
-            {pendingSyncImport.conflicts.length > 0 && (
-              <div className="mb-3 rounded border border-blue-100 bg-white p-2 max-h-28 overflow-y-auto">
-                <div className="text-[11px] font-medium text-gray-600 mb-1">
-                  Sample conflicts ({Math.min(5, pendingSyncImport.conflicts.length)} of {pendingSyncImport.conflicts.length})
-                </div>
-                {pendingSyncImport.conflicts.slice(0, 5).map((conflict) => {
-                  const localRating = conflict.table === 'vocab' ? conflict.local.rating : '';
-                  const incomingRating = conflict.table === 'vocab' ? conflict.incoming.rating : '';
-                  return (
-                    <div key={`${conflict.table}-${conflict.key}`} className="text-[11px] text-gray-600">
-                      <span className="font-medium text-gray-800">{conflict.key}</span>: {localRating} → {incomingRating} ({conflict.winner} wins, {conflict.reason})
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+            <details className="mb-3"><summary>Per-table preview</summary>
+              <table className="w-full text-left">
+                <thead><tr><th>Table</th><th>New</th><th>Updated</th><th>Skipped</th><th>Conflicts</th><th>Removed</th></tr></thead>
+                <tbody>{Object.entries(pendingSyncImport.counts).map(([name,c])=>
+                  <tr key={name}><td>{name}</td><td>{c.added}</td><td>{c.updated}</td><td>{c.skipped}</td><td>{c.conflicts}</td><td>{c.removed}</td></tr>
+                )}</tbody>
+              </table>
+            </details>
             <p className="text-[11px] text-gray-600 mb-3">
-              Confirming will automatically download a read-only local backup snapshot before applying the merge.
+              Confirming writes a verified full local backup (including books and preferences) before the atomic merge. A hard identity collision is rejected outright.
             </p>
             <div className="flex items-center gap-2">
               <Button size="sm" disabled={syncBusy} onClick={handleConfirmSyncImport}>
@@ -865,6 +691,24 @@ const Settings: React.FC = () => {
             </div>
           </div>
         )}
+        <details className="mt-4 text-sm">
+          <summary>Local full backups ({backups.length})</summary>
+          <p className="text-xs text-gray-600 mt-2">Backups stay in this browser. They are not JSON exchange files and include local books, reading positions and device preferences. Keep a separate device backup before clearing browser data.</p>
+          {!!backups.length&&<div className="mt-2">
+            <label>Select local backup
+              <select className="block w-full border p-2" aria-label="Select local backup" value={restoreId} disabled={syncBusy||!!pendingSyncImport} onChange={e=>{setRestoreId(e.target.value);setConfirmRestore(false);}}>
+                <option value="">Choose a backup</option>
+                {backups.map(b=><option value={b.id} key={b.id}>{new Date(b.createdAt).toLocaleString()} · before {b.reason} · {b.id.slice(0,8)}</option>)}
+              </select>
+            </label>
+            <Button variant="secondary" disabled={!restoreId||syncBusy||!!pendingSyncImport} onClick={()=>setConfirmRestore(true)}>Restore local backup</Button>
+            {confirmRestore&&<div className="mt-2 border rounded p-3">
+              <p>This replaces the current local library, learning records and preferences with that backup. An undo backup of the current state will be saved first.</p>
+              <Button disabled={syncBusy} onClick={handleRestoreBackup}>Confirm full restore</Button>
+              <Button variant="secondary" disabled={syncBusy} onClick={()=>setConfirmRestore(false)}>Cancel restore</Button>
+            </div>}
+          </div>}
+        </details>
       </div>
 
       <div className="bg-white rounded-lg shadow-sm border border-gray-200 p-6 mb-6">

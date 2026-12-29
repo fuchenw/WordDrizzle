@@ -1,7 +1,7 @@
 import {useReading} from '../services/reading';
 import {Preferences,Speak} from './Preferences';
 import {themes} from '../services/readerStyles';
-import {normalizeWordKey} from '../services/nativeSync';
+import {normalizeTerm as normalizeWordKey} from '../services/learning';
 import React, { useEffect, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { ReactReader, ReactReaderStyle } from 'react-reader';
